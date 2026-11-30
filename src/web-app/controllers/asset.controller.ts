@@ -4,6 +4,8 @@ import { Op, Sequelize, Includeable, QueryTypes, IncludeOptions } from 'sequeliz
 import {
   Asset,
   AssetCategory,
+  Department,
+  UserDetail,
   AssetItem,
   AssetVendor,
   AssetWarranty,
@@ -1200,29 +1202,46 @@ export const getEmployeesForAssignment = async (req: AuthenticatedRequest, res: 
                 },
               },
             },
+            {
+              model: Department,
+              as: 'department',
+              required: false,
+              attributes: ['id', 'name'],
+            },
           ],
+        },
+        {
+          model: UserDetail,
+          as: 'profile',
+          required: false,
+          attributes: ['firstName', 'lastName'],
         },
       ],
       attributes: ['id', 'username', 'email', 'phone'],
-      order: [['username', 'ASC']],
       limit: 200,
       // Without this, `limit` makes Sequelize push the users into a subquery and the
       // nested Role join then references userLocations.roleId outside its scope.
       subQuery: false,
     })
 
-    const formattedEmployees = employees.map((emp) => {
-      const empData = emp.toJSON() as unknown as Record<string, unknown>
-      const uLocs = (empData.userLocations || []) as Array<Record<string, unknown>>
-      const primaryRole = (uLocs[0]?.role as Record<string, unknown> | undefined)?.name || 'Employee'
-      return {
-        id: empData.id as string,
-        name: (empData.username || empData.email || 'Unknown Employee') as string,
-        email: empData.email,
-        phone: empData.phone,
-        role: primaryRole,
-      }
-    })
+    const formattedEmployees = employees
+      .map((emp) => {
+        const empData = emp.toJSON() as unknown as Record<string, unknown>
+        const uLocs = (empData.userLocations || []) as Array<Record<string, unknown>>
+        const profile = empData.profile as { firstName?: string | null; lastName?: string | null } | undefined
+        const fullName = `${profile?.firstName || ''} ${profile?.lastName || ''}`.trim()
+        const primaryRole = (uLocs[0]?.role as Record<string, unknown> | undefined)?.name || 'Employee'
+        const departmentName = (uLocs[0]?.department as { name?: string } | undefined)?.name || null
+        return {
+          id: empData.id as string,
+          name: (fullName || empData.username || empData.email || 'Unknown Employee') as string,
+          email: empData.email,
+          phone: empData.phone,
+          role: primaryRole,
+          department: departmentName,
+        }
+      })
+      .sort((a, b) => a.name.localeCompare(b.name))
 
     return res.status(200).json(successResponse('Employees fetched successfully', formattedEmployees))
   } catch (error) {
