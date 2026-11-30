@@ -354,7 +354,7 @@ async function buildMedicationGroups(
  */
 export async function listMedicationTasks(params: {
   targetDate: string
-  tab: 'PENDING' | 'COMPLETED' | 'ALL'
+  tab: 'PENDING' | 'COMPLETED' | 'OVERDUE' | 'ALL'
   search: string
   locationId: string | null
   scope: MedicationTaskScope
@@ -376,8 +376,16 @@ export async function listMedicationTasks(params: {
   const completedRowsWhere = completedWhere({ targetDate, locationId, scope, nurseId })
   const completedCount = await ResidentMedicationAdministration.count({ where: completedRowsWhere })
 
+  // Care-task overdue does not apply to medication / insulin doses.
+  if (tab === 'OVERDUE') {
+    return {
+      counts: { pending: pendingCount, completed: completedCount, overdue: 0 },
+      data: [],
+    }
+  }
+
   let completed: ReturnType<typeof formatAdministrationRow>[] = []
-  if (tab !== 'PENDING') {
+  if (tab === 'COMPLETED' || tab === 'ALL') {
     const rows = await ResidentMedicationAdministration.findAll({
       where: completedRowsWhere,
       include: [residentInclude, userInclude('completedByUser'), userInclude('cancelledByUser'), inventoryItemInclude],
@@ -390,7 +398,7 @@ export async function listMedicationTasks(params: {
   }
 
   return {
-    counts: { pending: pendingCount, completed: completedCount },
+    counts: { pending: pendingCount, completed: completedCount, overdue: 0 },
     data: tab === 'COMPLETED' ? completed : groups,
     ...(tab === 'ALL' ? { completed } : {}),
   }

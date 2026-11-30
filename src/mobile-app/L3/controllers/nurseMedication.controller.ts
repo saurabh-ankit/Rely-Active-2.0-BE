@@ -75,7 +75,7 @@ export async function getNurseMedicationTasks(req: AuthenticatedRequest, res: Re
         success: true,
         tab,
         locationId,
-        counts: { pending: 0, completed: 0 },
+        counts: { pending: 0, completed: 0, overdue: 0 },
         data: [],
         message: emptyReason,
       })

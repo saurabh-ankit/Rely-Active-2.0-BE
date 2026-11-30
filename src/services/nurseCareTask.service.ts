@@ -23,6 +23,13 @@ import {
   timeToMinutes,
   type EmployeeShiftScope,
 } from '../mobile-app/L3/controllers/medical.controller.js'
+import {
+  careTaskExtraMinutes,
+  DEFAULT_CARE_TASK_DURATION_MINUTES,
+  formatCareTaskExtraTimeLabel,
+  isCareTaskSlotOverdue,
+  partitionGroupedCareTasksByOverdue,
+} from '../utils/careTaskOverdue.util.js'
 import { syncPackageTasksForResidents } from '../web-app/controllers/careTaskAssignment.controller.js'
 
 /**
@@ -33,7 +40,7 @@ export interface CareTaskScope {
   shifts: EmployeeShiftScope[] | null
 }
 
-export type CareTaskTab = 'PENDING' | 'COMPLETED' | 'ALL'
+export type CareTaskTab = 'PENDING' | 'COMPLETED' | 'OVERDUE' | 'ALL'
 
 interface AssignmentSlotData {
   id: string
@@ -41,6 +48,7 @@ interface AssignmentSlotData {
   frequency: number
   startDate: string | Date
   endDate: string | Date | null
+  durationMinutes: number
   status: string
   isStopped: boolean
   source: string
@@ -104,8 +112,9 @@ interface GroupedCareAssignment {
 }
 
 /**
- * Care tasks for the nurse Tasks tab. PENDING returns assignments grouped by resident and task;
- * any other tab returns completion records.
+ * Care tasks for the nurse Tasks tab.
+ * PENDING / OVERDUE return assignments grouped by resident and task (split by schedule deadline);
+ * COMPLETED returns completion records.
  */
 export async function listNurseCareTasks(params: {
   targetDate: string
@@ -199,11 +208,7 @@ export async function listNurseCareTasks(params: {
     pendingAndConditions.push(locationWhere)
   }
 
-  // 4. Calculate Pending and Completed counts for the header badges
-  const pendingCount = await CareTaskAssignment.count({
-    where: { [Op.and]: pendingAndConditions },
-  })
-
+  // 4. Completed count for header badges (pending/overdue come from partitioned groups)
   const completedCountWhere: Record<string | symbol, unknown> = {
     isDeleted: false,
     status: 'COMPLETED',
@@ -231,8 +236,8 @@ export async function listNurseCareTasks(params: {
     where: completedDayCondition ? { [Op.and]: [completedCountWhere, completedDayCondition] } : completedCountWhere,
   })
 
-  // ── If Tab is PENDING ──
-  if (activeTab === 'PENDING') {
+  // ── If Tab is PENDING or OVERDUE ──
+  if (activeTab === 'PENDING' || activeTab === 'OVERDUE') {
     if (search) {
       const searchPattern = `%${search}%`
       pendingAndConditions.push({
@@ -508,6 +513,7 @@ export async function listNurseCareTasks(params: {
         frequency: Number(json.frequency || 1),
         startDate: json.startDate,
         endDate: json.endDate || null,
+        durationMinutes: Number(json.durationMinutes || DEFAULT_CARE_TASK_DURATION_MINUTES),
         status: String(json.status || 'ACTIVE'),
         isStopped: Boolean(json.isStopped),
         source: String(json.source || 'ADDON'),
@@ -534,19 +540,17 @@ export async function listNurseCareTasks(params: {
         return group
       })
 
-    const resolvedPendingCount =
-      activeShifts && activeShifts.length > 0
-        ? groupedAssignments.reduce((sum, g) => sum + g.slots.length, 0)
-        : pendingCount
-
-    const resolvedCompletedCount = completedCount
+    const pendingGrouped = partitionGroupedCareTasksByOverdue(groupedAssignments, false)
+    const overdueGrouped = partitionGroupedCareTasksByOverdue(groupedAssignments, true)
+    const data = activeTab === 'OVERDUE' ? overdueGrouped : pendingGrouped
 
     return {
       counts: {
-        pending: resolvedPendingCount,
-        completed: resolvedCompletedCount,
+        pending: pendingGrouped.length,
+        completed: completedCount,
+        overdue: overdueGrouped.length,
       },
-      data: groupedAssignments,
+      data,
     }
   }
 
@@ -649,6 +653,7 @@ export async function listNurseCareTasks(params: {
         attributes: [
           'id',
           'time',
+          'durationMinutes',
           'frequency',
           'source',
           'billingType',
@@ -683,6 +688,13 @@ export async function listNurseCareTasks(params: {
     const nurseName = nurseProfile?.firstName
       ? `${nurseProfile.firstName} ${nurseProfile.lastName || ''}`.trim()
       : json.completedByUser?.username || 'Nurse'
+    const extraMinutes = careTaskExtraMinutes(
+      {
+        time: json.assignment?.time,
+        durationMinutes: json.assignment?.durationMinutes,
+      },
+      json.completedAt,
+    )
 
     return {
       id: json.id,
@@ -697,6 +709,8 @@ export async function listNurseCareTasks(params: {
       nurseId: json.completedBy,
       nurseName,
       time: json.assignment?.time || '12:00 PM',
+      extraMinutes,
+      extraTimeLabel: formatCareTaskExtraTimeLabel(extraMinutes),
       source: json.assignment?.source || 'ADDON',
       billingType: json.assignment?.billingType || json.task?.billingType || 'SESSION',
       resident: resObj
@@ -723,57 +737,68 @@ export async function listNurseCareTasks(params: {
 
   const resolvedCompletedCount = search ? formattedCompletions.length : completedCount
 
-  let resolvedPendingCount = pendingCount
-  if (activeShifts && activeShifts.length > 0) {
-    const pendingForCount = await CareTaskAssignment.findAll({
-      where: { [Op.and]: pendingAndConditions },
-      attributes: ['id', 'residentId', 'taskId', 'time'],
-      include: [
-        {
-          model: Resident,
-          as: 'resident',
-          attributes: ['id', 'unitId', 'isResiding'],
-          where: { isDeleted: false, isResiding: true },
-          required: true,
-          include: [
-            {
-              model: PropertyUnit,
-              as: 'unit',
-              attributes: ['id', 'floorId'],
-              include: [
-                {
-                  model: PropertyFloor,
-                  as: 'floor',
-                  attributes: ['id', 'blockId'],
-                },
-              ],
-            },
-          ],
-        },
-      ],
-    })
+  // Build pending groups (shift-filtered) so badge counts split pending vs overdue.
+  const pendingForCount = await CareTaskAssignment.findAll({
+    where: { [Op.and]: pendingAndConditions },
+    attributes: ['id', 'residentId', 'taskId', 'time', 'durationMinutes'],
+    include: [
+      {
+        model: Resident,
+        as: 'resident',
+        attributes: ['id', 'unitId', 'isResiding'],
+        where: { isDeleted: false, isResiding: true },
+        required: true,
+        include: [
+          {
+            model: PropertyUnit,
+            as: 'unit',
+            attributes: ['id', 'floorId'],
+            include: [
+              {
+                model: PropertyFloor,
+                as: 'floor',
+                attributes: ['id', 'blockId'],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  })
 
-    const uniqueSlots = new Set<string>()
-    for (const a of pendingForCount) {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const json = typeof a.toJSON === 'function' ? a.toJSON() : (a as any)
-      const resObj = json.resident
-      const taskTime = json.time ? String(json.time) : null
-      const isMatch = activeShifts.some(
+  const pendingGroupKeys = new Set<string>()
+  const overdueGroupKeys = new Set<string>()
+  for (const a of pendingForCount) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const json = typeof a.toJSON === 'function' ? a.toJSON() : (a as any)
+    const resObj = json.resident
+    const taskTime = json.time ? String(json.time) : null
+    const inShift =
+      !activeShifts ||
+      activeShifts.length === 0 ||
+      activeShifts.some(
         (s) => doesResidentMatchShiftScope(resObj, s) && isTimeInShiftWindow(taskTime, s.startMinutes, s.endMinutes),
       )
-      if (isMatch) {
-        const slotTime = taskTime || '12:00 PM'
-        uniqueSlots.add(`${json.residentId}_${json.taskId}_${slotTime}`)
-      }
+    if (!inShift) continue
+
+    const slotTime = taskTime || '12:00 PM'
+    const groupKey = `${json.residentId}_${json.taskId}`
+    const slot = {
+      time: slotTime,
+      durationMinutes: Number(json.durationMinutes || DEFAULT_CARE_TASK_DURATION_MINUTES),
     }
-    resolvedPendingCount = uniqueSlots.size
+    if (isCareTaskSlotOverdue(slot)) {
+      overdueGroupKeys.add(groupKey)
+    } else {
+      pendingGroupKeys.add(groupKey)
+    }
   }
 
   return {
     counts: {
-      pending: resolvedPendingCount,
+      pending: pendingGroupKeys.size,
       completed: resolvedCompletedCount,
+      overdue: overdueGroupKeys.size,
     },
     data: formattedCompletions,
   }

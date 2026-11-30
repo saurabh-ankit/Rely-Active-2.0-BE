@@ -24,6 +24,12 @@ import type {
   CompleteCareTaskAssignmentInput,
 } from '../../validations/careTaskAssignment.validation.js'
 import { calculateMonthlyProration } from '../../utils/billingProration.util.js'
+import {
+  careTaskExtraMinutes,
+  careTaskTimeToMinutes,
+  formatCareTaskExtraTimeLabel,
+  partitionGroupedCareTasksByOverdue,
+} from '../../utils/careTaskOverdue.util.js'
 
 /**
  * Helper to parse price numbers safely
@@ -722,19 +728,6 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
         }
       })
 
-    // Helper to convert time strings (e.g. "08:00 AM", "12:30 PM") to minutes from midnight
-    const timeToMinutes = (t?: string | null): number => {
-      if (!t) return 0
-      const m = t.match(/(\d{1,2}):(\d{2})\s*(AM|PM)?/i)
-      if (!m || !m[1] || !m[2]) return 0
-      let hrs = parseInt(m[1], 10)
-      const mins = parseInt(m[2], 10)
-      const mer = m[3]?.toUpperCase()
-      if (mer === 'PM' && hrs < 12) hrs += 12
-      if (mer === 'AM' && hrs === 12) hrs = 0
-      return hrs * 60 + mins
-    }
-
     interface AssignmentSlotData {
       id: string
       time: string
@@ -967,15 +960,31 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
     }
 
     const groupedAssignments = Array.from(groupMap.values()).map((group) => {
-      group.slots.sort((a: AssignmentSlotData, b: AssignmentSlotData) => timeToMinutes(a.time) - timeToMinutes(b.time))
+      group.slots.sort(
+        (a: AssignmentSlotData, b: AssignmentSlotData) => careTaskTimeToMinutes(a.time) - careTaskTimeToMinutes(b.time),
+      )
       group.totalSlots = group.slots.length
       return group
     })
 
+    const pendingGrouped = isPending
+      ? partitionGroupedCareTasksByOverdue(groupedAssignments, false)
+      : groupedAssignments
+    const overdueGrouped = isPending ? partitionGroupedCareTasksByOverdue(groupedAssignments, true) : []
+
     res.status(200).json({
       success: true,
-      data: groupedAssignments,
-      grouped: groupedAssignments,
+      data: pendingGrouped,
+      grouped: pendingGrouped,
+      ...(isPending
+        ? {
+            overdueGrouped,
+            counts: {
+              pending: pendingGrouped.length,
+              overdue: overdueGrouped.length,
+            },
+          }
+        : {}),
       pagination: {
         total: count,
         page: pageNum,
@@ -1926,6 +1935,7 @@ export async function getCareTaskCompletions(req: Request, res: Response): Promi
             'billingType',
             'price',
             'time',
+            'durationMinutes',
             'startDate',
             'endDate',
             'carePackageId',
@@ -1949,9 +1959,29 @@ export async function getCareTaskCompletions(req: Request, res: Response): Promi
       distinct: true,
     })
 
+    const data = completions.map((row) => {
+      const json = (typeof row.toJSON === 'function' ? row.toJSON() : row) as {
+        completedAt?: Date | string | null
+        assignment?: { time?: string | null; durationMinutes?: number | null } | null
+      }
+      const assignment = json.assignment
+      const extraMinutes = careTaskExtraMinutes(
+        {
+          time: assignment?.time ?? null,
+          durationMinutes: assignment?.durationMinutes ?? null,
+        },
+        json.completedAt,
+      )
+      return {
+        ...json,
+        extraMinutes,
+        extraTimeLabel: formatCareTaskExtraTimeLabel(extraMinutes),
+      }
+    })
+
     res.status(200).json({
       success: true,
-      data: completions,
+      data,
       pagination: {
         total: count,
         page: pageNum,

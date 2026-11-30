@@ -13,7 +13,7 @@ export const listMedicationTasksQuerySchema = z.object({
     .string()
     .trim()
     .toUpperCase()
-    .pipe(z.enum(['PENDING', 'COMPLETED', 'ALL']))
+    .pipe(z.enum(['PENDING', 'COMPLETED', 'OVERDUE', 'ALL']))
     .optional(),
   targetDate: dateOnlySchema.optional(),
   search: z.string().trim().max(200).optional(),
