@@ -19,6 +19,9 @@ import {
   round1,
   scopedQuery,
 } from '../../services/dashboardQuery.service.js'
+import { getRecentActivity } from '../../services/dashboardActivity.service.js'
+import { getPermissionSet } from '../../services/permission.service.js'
+import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
 
 /**
  * Dashboard statistics for one property (or every property when no location / 'ALL' is given).
@@ -366,30 +369,10 @@ export async function getDashboardStats(req: Request, res: Response): Promise<vo
     const issued = invByMonth(['issue'])
     const received = invByMonth(['purchase', 'receipt', 'grn'])
 
-    // ── Recent activity ───────────────────────────────────────────────────────
-    const activity = await q<{ type: string; title: string; detail: string | null; at: string }>(`
-      (SELECT 'ticket' AS type, CONCAT('Ticket ', ticketNumber, ' raised') AS title, title AS detail, createdAt AS at
-        FROM tickets WHERE ${at('locId')} ORDER BY createdAt DESC LIMIT 5)
-      UNION ALL
-      (SELECT 'ticket_resolved', CONCAT('Ticket ', ticketNumber, ' resolved'), title, COALESCE(resolvedAt, closedAt)
-        FROM tickets WHERE ${at('locId')} AND COALESCE(resolvedAt, closedAt) IS NOT NULL
-        ORDER BY COALESCE(resolvedAt, closedAt) DESC LIMIT 5)
-      UNION ALL
-      (SELECT 'visitor', CONCAT(visitorType, ' at the gate'), visitorName, createdAt
-        FROM gate_entries WHERE ${at('locId')} ORDER BY createdAt DESC LIMIT 5)
-      UNION ALL
-      (SELECT 'payment', CONCAT('Payment ', rc.receiptNumber, ' received'),
-        CONCAT('₹', FORMAT(rc.paidAmount, 0), ' · Flat ', COALESCE(i.billToUnitNumber, '-')), rc.createdAt
-        FROM receipts rc JOIN invoices i ON i.id = rc.invoiceId AND ${at('i.propertyId')}
-        WHERE rc.isDeleted = 0 ORDER BY rc.createdAt DESC LIMIT 5)
-      UNION ALL
-      (SELECT 'invoice', CONCAT('Invoice ', invoiceNumber, ' generated'),
-        CONCAT('₹', FORMAT(discountedAmount, 0), ' · Flat ', COALESCE(billToUnitNumber, '-')), createdAt
-        FROM invoices WHERE isDeleted = 0 AND ${at('propertyId')} ORDER BY createdAt DESC LIMIT 5)
-      UNION ALL
-      (SELECT 'resident', 'Resident onboarded', CONCAT(firstName, ' ', COALESCE(lastName, '')), createdAt
-        FROM residents WHERE isDeleted = 0 AND ${at('locId')} ORDER BY createdAt DESC LIMIT 5)
-      ORDER BY at DESC LIMIT 8`)
+    // ── Recent activity: only modules this user may open ──────────────────────
+    const userId = (req as AuthenticatedRequest).user?.id
+    const perms = userId ? await getPermissionSet(userId, loc) : null
+    const activity = await getRecentActivity(q, at, (module) => Boolean(perms?.can(module, 'view')))
 
     res.status(200).json({
       success: true,
@@ -491,7 +474,7 @@ export async function getDashboardStats(req: Request, res: Response): Promise<vo
             completed: num(dining?.completed),
             dineInAttendanceToday: num(dineInAttendance?.n),
           },
-          recentActivity: activity.map((a) => ({ type: a.type, title: a.title, detail: a.detail, at: a.at })),
+          recentActivity: activity,
         },
         occupancy: {
           totalUnits,
