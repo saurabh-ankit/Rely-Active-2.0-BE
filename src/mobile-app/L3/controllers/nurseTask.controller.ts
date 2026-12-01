@@ -6,7 +6,9 @@ import { listNurseCareTasks, type CareTaskScope, type CareTaskTab } from '../../
 import type { ListNurseTasksQuery } from '../../../validations/nurseTask.validation.js'
 import {
   getEmployeeActiveShifts,
+  NOT_ROSTERED_MESSAGE,
   getStaffCareTeamResidentIds,
+  getStaffCareTeamSubjects,
   getTodayDateStr,
   isAdminOrSuperAdmin,
   resolveUserLocationId,
@@ -46,6 +48,7 @@ export async function getNurseTasks(req: AuthenticatedRequest, res: Response): P
         careTasks: empty,
         medicationTasks: empty,
         message: emptyReason,
+        notRostered: emptyReason === NOT_ROSTERED_MESSAGE,
       })
       return
     }
@@ -120,10 +123,10 @@ export async function getNurseCareTasks(req: Request, res: Response): Promise<vo
       }
       const shifts = await getEmployeeActiveShifts(nurseId, targetDate, locationId)
       if (shifts.length === 0) {
-        sendEmpty('No active shift scheduled for this date')
+        sendEmpty(NOT_ROSTERED_MESSAGE)
         return
       }
-      scope = { residentIds, shifts }
+      scope = { residentIds, shifts, subjects: await getStaffCareTeamSubjects(nurseId, 'NURSE') }
     }
 
     const result = await listNurseCareTasks({

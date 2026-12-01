@@ -7,6 +7,8 @@ import type { User } from './user.model.js'
 
 export interface ResidentConditionLogAttributes extends BaseAttributes {
   residentId: string
+  /** Family member the record is about; null = the resident themselves. */
+  familyMemberId?: string | null
   locationId: string
   condition: DiagnosisCondition
   note?: string | null
@@ -23,6 +25,7 @@ export class ResidentConditionLog
   implements ResidentConditionLogAttributes
 {
   declare residentId: string
+  declare familyMemberId: string | null
   declare locationId: string
   declare condition: DiagnosisCondition
   declare note: string | null
@@ -39,6 +42,11 @@ ResidentConditionLog.init(
       type: DataTypes.UUID,
       allowNull: false,
       comment: 'FK -> residents.id',
+    },
+    familyMemberId: {
+      type: DataTypes.UUID,
+      allowNull: true,
+      comment: 'FK -> resident_family_members.id; null = the resident themselves',
     },
     locationId: {
       type: DataTypes.UUID,

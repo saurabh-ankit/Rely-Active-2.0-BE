@@ -1,3 +1,4 @@
+import { familyMemberOf } from '../../../utils/clinicalSubject.util.js'
 import type { Response } from 'express'
 import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
 import { HttpError } from '../../../middlewares/error/http-error.js'
@@ -44,7 +45,7 @@ export async function addNurseResidentVital(req: AuthenticatedRequest, res: Resp
       throw new HttpError(400, 'Resident ID is required')
     }
 
-    const access = await assertDoctorClinicalAccess(req, residentId)
+    const access = await assertDoctorClinicalAccess(req, residentId, familyMemberOf(res))
     if (!access.ok) {
       res.status(access.status).json({ success: false, message: access.message })
       return
@@ -52,6 +53,7 @@ export async function addNurseResidentVital(req: AuthenticatedRequest, res: Resp
 
     const data = await createResidentVital({
       residentId,
+      familyMemberId: familyMemberOf(res),
       input: req.body as CreateResidentVitalInput,
       userId: req.user?.id ?? null,
     })
@@ -72,7 +74,7 @@ export async function addNurseResidentFluidBalance(req: AuthenticatedRequest, re
       throw new HttpError(400, 'Resident ID is required')
     }
 
-    const access = await assertDoctorClinicalAccess(req, residentId)
+    const access = await assertDoctorClinicalAccess(req, residentId, familyMemberOf(res))
     if (!access.ok) {
       res.status(access.status).json({ success: false, message: access.message })
       return
@@ -80,6 +82,7 @@ export async function addNurseResidentFluidBalance(req: AuthenticatedRequest, re
 
     const data = await createResidentFluidBalance({
       residentId,
+      familyMemberId: familyMemberOf(res),
       input: req.body as CreateResidentFluidBalanceInput,
       userId: req.user?.id ?? null,
     })
@@ -100,14 +103,14 @@ export async function getNurseResidentFluidBalanceHistory(req: AuthenticatedRequ
       throw new HttpError(400, 'Resident ID is required')
     }
 
-    const access = await assertDoctorClinicalAccess(req, residentId)
+    const access = await assertDoctorClinicalAccess(req, residentId, familyMemberOf(res))
     if (!access.ok) {
       res.status(access.status).json({ success: false, message: access.message })
       return
     }
 
     const date = (req.query as ListResidentFluidBalanceQuery).date ?? getTodayDateStr()
-    const data = await listResidentFluidBalanceByDate(residentId, date)
+    const data = await listResidentFluidBalanceByDate(residentId, date, familyMemberOf(res))
     res.status(200).json({ success: true, message: 'Fluid balance history fetched successfully', data })
   } catch (err) {
     sendError(res, err, 'getNurseResidentFluidBalanceHistory')
@@ -125,13 +128,13 @@ export async function getNurseResidentFluidBalanceSummary(req: AuthenticatedRequ
       throw new HttpError(400, 'Resident ID is required')
     }
 
-    const access = await assertDoctorClinicalAccess(req, residentId)
+    const access = await assertDoctorClinicalAccess(req, residentId, familyMemberOf(res))
     if (!access.ok) {
       res.status(access.status).json({ success: false, message: access.message })
       return
     }
 
-    const data = await getResidentFluidBalanceSummary(residentId)
+    const data = await getResidentFluidBalanceSummary(residentId, familyMemberOf(res))
     res.status(200).json({ success: true, message: 'Fluid balance summary fetched successfully', data })
   } catch (err) {
     sendError(res, err, 'getNurseResidentFluidBalanceSummary')
@@ -149,13 +152,13 @@ export async function getNurseResidentIncidents(req: AuthenticatedRequest, res: 
       throw new HttpError(400, 'Resident ID is required')
     }
 
-    const access = await assertDoctorClinicalAccess(req, residentId)
+    const access = await assertDoctorClinicalAccess(req, residentId, familyMemberOf(res))
     if (!access.ok) {
       res.status(access.status).json({ success: false, message: access.message })
       return
     }
 
-    const data = await listResidentIncidents(residentId)
+    const data = await listResidentIncidents(residentId, familyMemberOf(res))
     res.status(200).json({ success: true, message: 'Incidents fetched successfully', data })
   } catch (err) {
     sendError(res, err, 'getNurseResidentIncidents')
@@ -173,7 +176,7 @@ export async function addNurseResidentIncident(req: AuthenticatedRequest, res: R
       throw new HttpError(400, 'Resident ID is required')
     }
 
-    const access = await assertDoctorClinicalAccess(req, residentId)
+    const access = await assertDoctorClinicalAccess(req, residentId, familyMemberOf(res))
     if (!access.ok) {
       res.status(access.status).json({ success: false, message: access.message })
       return
@@ -191,6 +194,7 @@ export async function addNurseResidentIncident(req: AuthenticatedRequest, res: R
 
     const data = await createResidentIncident({
       residentId,
+      familyMemberId: familyMemberOf(res),
       input: req.body as CreateResidentIncidentInput,
       userId: req.user?.id ?? null,
       files: { photos, voiceNotes },
@@ -213,7 +217,7 @@ export async function getNurseIncidentSop(req: AuthenticatedRequest, res: Respon
       throw new HttpError(400, 'Resident ID and incident ID are required')
     }
 
-    const access = await assertDoctorClinicalAccess(req, residentId)
+    const access = await assertDoctorClinicalAccess(req, residentId, familyMemberOf(res))
     if (!access.ok) {
       res.status(access.status).json({ success: false, message: access.message })
       return
@@ -239,7 +243,7 @@ export async function updateNurseIncidentSopStep(req: AuthenticatedRequest, res:
       throw new HttpError(400, 'Resident ID, incident ID and step ID are required')
     }
 
-    const access = await assertDoctorClinicalAccess(req, residentId)
+    const access = await assertDoctorClinicalAccess(req, residentId, familyMemberOf(res))
     if (!access.ok) {
       res.status(access.status).json({ success: false, message: access.message })
       return

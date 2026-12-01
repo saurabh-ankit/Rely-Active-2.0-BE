@@ -5,7 +5,7 @@ import { ResidentVital, VitalSetting } from '../models/index.js'
 import type { ConsultantVitalEntry } from '../models/consultant.model.js'
 import type { CreateResidentVitalInput, UpdateResidentVitalInput } from '../validations/residentVital.validation.js'
 import { patchConsultantEntry } from './consultantEntry.service.js'
-import { formatVitalRow, getClinicalResident } from './residentClinical.service.js'
+import { formatVitalRow, getClinicalResident, appointmentFamilyMemberId } from './residentClinical.service.js'
 
 /**
  * Keep resident_vitals in sync with consultant.vitals JSON for an appointment.
@@ -20,6 +20,7 @@ export async function syncAppointmentVitals(params: {
   transaction?: Transaction
 }): Promise<void> {
   const { residentId, locationId, appointmentId, vitals, userId, transaction } = params
+  const familyMemberId = await appointmentFamilyMemberId(appointmentId, transaction)
   const keepIds = new Set(vitals.map((v) => v.id))
 
   const existing = await ResidentVital.findAll({
@@ -40,6 +41,7 @@ export async function syncAppointmentVitals(params: {
     const recordedAt = new Date(vital.recordedAt)
     const payload = {
       residentId,
+      familyMemberId,
       locationId,
       appointmentId,
       vitalSettingId: vital.vitalSettingId || null,
@@ -158,15 +160,17 @@ async function findResidentVital(residentId: string, id: string): Promise<Reside
 
 export async function createResidentVital(params: {
   residentId: string
+  familyMemberId?: string | null
   input: CreateResidentVitalInput
   userId: string | null
 }) {
-  const { residentId, input, userId } = params
-  const resident = await getClinicalResident(residentId)
+  const { residentId, familyMemberId = null, input, userId } = params
+  const resident = await getClinicalResident(residentId, familyMemberId)
   const values = await resolveVitalValues(input)
 
   const row = await ResidentVital.create({
     residentId,
+    familyMemberId,
     locationId: resident.locId,
     ...values,
     isActive: true,

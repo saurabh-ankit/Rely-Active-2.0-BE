@@ -190,11 +190,14 @@ export async function getAttendanceHistory(req: AuthenticatedRequest, res: Respo
   }
 }
 
-/** GET /guardian/documents — the flat's documents, newest first. */
+/** GET /guardian/documents — the signed-in (or selected) person's documents, newest first. */
 export async function getDocuments(req: AuthenticatedRequest, res: Response) {
   try {
-    const { residentId } = personOf(req)
-    return res.json({ success: true, data: { documents: await listResidentDocumentsForResident(residentId) } })
+    const { residentId, familyMemberId } = personOf(req)
+    return res.json({
+      success: true,
+      data: { documents: await listResidentDocumentsForResident(residentId, familyMemberId) },
+    })
   } catch (error) {
     return fail(res, 500, error instanceof Error ? error.message : 'Failed to load documents')
   }
@@ -206,7 +209,7 @@ export async function getDocuments(req: AuthenticatedRequest, res: Response) {
  */
 export async function uploadDocument(req: AuthenticatedRequest, res: Response) {
   try {
-    const { residentId } = personOf(req)
+    const { residentId, familyMemberId } = personOf(req)
     const files = req.files as { [field: string]: Express.Multer.File[] } | undefined
     const file = files?.file?.[0]
     const name = String(req.body?.name || '').trim()
@@ -235,6 +238,7 @@ export async function uploadDocument(req: AuthenticatedRequest, res: Response) {
     const createdBy = req.user?.guardianId || req.user?.id || null
     const document = await ResidentDocument.create({
       residentId,
+      familyMemberId,
       locationId: resident.locId,
       name,
       fileUrl: uploaded.location,

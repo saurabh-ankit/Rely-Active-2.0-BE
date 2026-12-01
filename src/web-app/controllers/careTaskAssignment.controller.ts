@@ -59,6 +59,12 @@ function formatTimeTo12h(timeStr?: string | null): string {
  * Ensures all care tasks bundled inside active PackageSubscriptions have corresponding
  * CareTaskAssignment rows so they appear seamlessly in the Care Tasks table.
  */
+
+/** `?familyMemberId=` on list endpoints: a member id, 'none' (the resident only), or absent (everyone). */
+function familyMemberFilter(value: unknown): string | null | undefined {
+  if (typeof value !== 'string' || !value.trim()) return undefined
+  return value.trim() === 'none' ? null : value.trim()
+}
 export async function syncPackageTasksForResidents(
   residentId?: string,
   locationId?: string,
@@ -377,6 +383,11 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
 
     if (residentId && typeof residentId === 'string') {
       andConditions.push({ residentId })
+    }
+    // Optional person filter: a family member id, or 'none' for the resident themselves.
+    const personFilter = familyMemberFilter(req.query.familyMemberId)
+    if (personFilter !== undefined) {
+      andConditions.push({ familyMemberId: personFilter })
     }
 
     if (assigneeId) {
@@ -1829,6 +1840,11 @@ export async function getCareTaskCompletions(req: Request, res: Response): Promi
 
     if (residentId && typeof residentId === 'string') {
       andConditions.push({ residentId })
+    }
+    // Optional person filter: a family member id, or 'none' for the resident themselves.
+    const personFilter = familyMemberFilter(req.query.familyMemberId)
+    if (personFilter !== undefined) {
+      andConditions.push({ familyMemberId: personFilter })
     }
 
     if (completerId) {

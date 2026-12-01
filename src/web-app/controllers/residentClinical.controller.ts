@@ -1,3 +1,4 @@
+import { familyMemberOf } from '../../utils/clinicalSubject.util.js'
 import type { Response } from 'express'
 import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
 import { HttpError } from '../../middlewares/error/http-error.js'
@@ -133,6 +134,7 @@ export async function createResidentMedication(req: AuthenticatedRequest, res: R
   try {
     const data = await createMedication({
       residentId: String(req.params.residentId),
+      familyMemberId: familyMemberOf(res),
       input: req.body as CreateResidentMedicationInput,
       userId: req.user?.id ?? null,
     })
@@ -175,6 +177,7 @@ export async function createResidentInsulin(req: AuthenticatedRequest, res: Resp
   try {
     const data = await createInsulin({
       residentId: String(req.params.residentId),
+      familyMemberId: familyMemberOf(res),
       input: req.body as CreateResidentMedicationInput,
       userId: req.user?.id ?? null,
     })
@@ -216,8 +219,13 @@ export async function deleteResidentInsulin(req: AuthenticatedRequest, res: Resp
  */
 export async function getResidentMedicationAdministrations(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
-    const resident = await getClinicalResident(String(req.params.residentId))
-    const data = await listMedicationAdministrations(resident.id, req.query as ListMedicationAdministrationsQuery)
+    const familyMemberId = familyMemberOf(res)
+    const resident = await getClinicalResident(String(req.params.residentId), familyMemberId)
+    const data = await listMedicationAdministrations(
+      resident.id,
+      req.query as ListMedicationAdministrationsQuery,
+      familyMemberId,
+    )
     res.status(200).json({ success: true, message: 'Medication administrations fetched successfully', data })
   } catch (err) {
     sendError(res, err, 'getResidentMedicationAdministrations')
@@ -233,6 +241,7 @@ export async function createResidentVital(req: AuthenticatedRequest, res: Respon
   try {
     const data = await createVital({
       residentId: String(req.params.residentId),
+      familyMemberId: familyMemberOf(res),
       input: req.body as CreateResidentVitalInput,
       userId: req.user?.id ?? null,
     })
@@ -275,6 +284,7 @@ export async function createResidentAllergy(req: AuthenticatedRequest, res: Resp
   try {
     const data = await createAllergy({
       residentId: String(req.params.residentId),
+      familyMemberId: familyMemberOf(res),
       input: req.body as CreateResidentAllergyInput,
       userId: req.user?.id ?? null,
     })
@@ -318,6 +328,7 @@ export async function createResidentLabReport(req: AuthenticatedRequest, res: Re
   try {
     const data = await createLabReport({
       residentId: String(req.params.residentId),
+      familyMemberId: familyMemberOf(res),
       input: req.body as CreateResidentLabReportInput,
       files: labReportFiles(req),
       userId: req.user?.id ?? null,
@@ -370,7 +381,7 @@ export async function getResidentFluidBalanceSummary(req: AuthenticatedRequest, 
       throw new HttpError(400, 'Resident ID is required')
     }
 
-    const data = await getFluidBalanceSummary(residentId)
+    const data = await getFluidBalanceSummary(residentId, familyMemberOf(res))
     res.status(200).json({ success: true, message: 'Fluid balance summary fetched successfully', data })
   } catch (err) {
     sendError(res, err, 'getResidentFluidBalanceSummary')
@@ -389,7 +400,7 @@ export async function getResidentFluidBalanceHistory(req: AuthenticatedRequest, 
     }
 
     const date = (req.query as ListResidentFluidBalanceQuery).date ?? getTodayDateStr()
-    const data = await listResidentFluidBalanceByDate(residentId, date)
+    const data = await listResidentFluidBalanceByDate(residentId, date, familyMemberOf(res))
     res.status(200).json({ success: true, message: 'Fluid balance history fetched successfully', data })
   } catch (err) {
     sendError(res, err, 'getResidentFluidBalanceHistory')
@@ -403,6 +414,7 @@ export async function createResidentFluidBalance(req: AuthenticatedRequest, res:
   try {
     const data = await createFluidBalance({
       residentId: String(req.params.residentId),
+      familyMemberId: familyMemberOf(res),
       input: req.body as CreateResidentFluidBalanceInput,
       userId: req.user?.id ?? null,
     })
@@ -465,6 +477,7 @@ export async function createResidentIncident(req: AuthenticatedRequest, res: Res
   try {
     const data = await createIncident({
       residentId: String(req.params.residentId),
+      familyMemberId: familyMemberOf(res),
       input: req.body as CreateResidentIncidentInput,
       userId: req.user?.id ?? null,
       files: incidentFiles(req),

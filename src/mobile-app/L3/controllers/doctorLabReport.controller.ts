@@ -1,3 +1,5 @@
+import { familyMemberOf } from '../../../utils/clinicalSubject.util.js'
+import { appointmentFamilyMemberId } from '../../../services/residentClinical.service.js'
 import type { Response } from 'express'
 import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
 import { HttpError } from '../../../middlewares/error/http-error.js'
@@ -82,13 +84,13 @@ export async function listResidentLabReports(req: AuthenticatedRequest, res: Res
       throw new HttpError(400, 'Resident ID is required')
     }
 
-    const access = await assertDoctorClinicalAccess(req, residentId)
+    const access = await assertDoctorClinicalAccess(req, residentId, familyMemberOf(res))
     if (!access.ok) {
       res.status(access.status).json({ success: false, message: access.message })
       return
     }
 
-    const reports = await listResidentLabReportsForResident(residentId)
+    const reports = await listResidentLabReportsForResident(residentId, familyMemberOf(res))
 
     res.status(200).json({
       success: true,
@@ -111,7 +113,7 @@ export async function createResidentLabReport(req: AuthenticatedRequest, res: Re
       throw new HttpError(400, 'Resident ID is required')
     }
 
-    const access = await assertDoctorClinicalAccess(req, residentId)
+    const access = await assertDoctorClinicalAccess(req, residentId, familyMemberOf(res))
     if (!access.ok) {
       res.status(access.status).json({ success: false, message: access.message })
       return
@@ -158,6 +160,8 @@ export async function createResidentLabReport(req: AuthenticatedRequest, res: Re
 
     const report = await ResidentLabReport.create({
       residentId,
+      // A report raised from a doctor visit belongs to whoever the visit was for.
+      familyMemberId: input.appointmentId ? await appointmentFamilyMemberId(input.appointmentId) : familyMemberOf(res),
       locationId,
       appointmentId: input.appointmentId || null,
       labTestSettingId: input.labTestSettingId,

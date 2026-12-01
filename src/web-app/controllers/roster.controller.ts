@@ -499,7 +499,7 @@ async function checkShiftAssignmentOverlap(
   newStartTime: string | null,
   newEndTime: string | null,
   newShiftId?: string,
-  excludeAssignmentId?: string,
+  excludeAssignmentId?: string | string[],
   newWorkingDays?: string[] | null,
   _newAreaId?: string | null,
 ): Promise<{
@@ -511,7 +511,11 @@ async function checkShiftAssignmentOverlap(
 } | null> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const where: any = { employeeId, isDeleted: false }
-  if (excludeAssignmentId) where.id = { [Op.ne]: excludeAssignmentId }
+  if (Array.isArray(excludeAssignmentId)) {
+    if (excludeAssignmentId.length) where.id = { [Op.notIn]: excludeAssignmentId }
+  } else if (excludeAssignmentId) {
+    where.id = { [Op.ne]: excludeAssignmentId }
+  }
 
   const existing = await ShiftAssignment.findAll({
     where,
@@ -853,11 +857,52 @@ export const updateEmployeeShift = async (req: AuthenticatedRequest, res: Respon
       return res.status(404).json(errorResponse('Assignment not found'))
     }
 
-    // A roster can be edited only until it starts; after that its days are being worked.
+    // A roster can be edited until its first shift starts (start date + the shift's / slot's start
+    // time); after that its days are being worked.
     const today = todayYmdLocal()
     const currentStart = String(assignment.startDate).slice(0, 10)
-    if (today >= currentStart) {
+    const currentShift = await Shift.findByPk(assignment.shiftId, { attributes: ['startTime', 'endTime'] })
+    const currentWindow = currentShift
+      ? resolveEffectiveShiftWindow(currentShift.startTime, currentShift.endTime, assignment.slotTimeRange)
+      : null
+    const started =
+      today > currentStart ||
+      (today === currentStart &&
+        (!currentWindow?.start || hasWindowStartPassedOnDate(currentStart, currentWindow.start)))
+    if (started) {
       return res.status(400).json(errorResponse(`This roster started on ${currentStart} and can no longer be edited.`))
+    }
+
+    // Several blocks / floors / flats: a roster created for many places is one row per place (its
+    // "group"). With blockIds / floorIds / unitIds the edit applies to the whole group: this row takes
+    // one place, the other rows are kept, removed or added to match the list.
+    let placeTargets: BulkLocationTarget[] | null = null
+    let groupSiblings: ShiftAssignment[] = []
+    if (Array.isArray(payload.blockIds) || Array.isArray(payload.floorIds) || Array.isArray(payload.unitIds)) {
+      const { targets, error: targetError } = await resolveBulkLocationTargets({
+        locationId,
+        blockIds: payload.blockIds,
+        floorIds: payload.floorIds,
+        unitIds: payload.unitIds,
+        operatingUserId: req.user?.id ?? null,
+      })
+      if (targetError) {
+        return res.status(400).json(errorResponse(targetError))
+      }
+      placeTargets = targets.filter((t) => t.blockId || t.floorId || t.unitId)
+      if (placeTargets.length === 0) {
+        return res.status(400).json(errorResponse('Select at least one block'))
+      }
+      groupSiblings = await findRosterGroupSiblings(assignment)
+      const primary = placeTargets.find((t) => placeKey(t) === placeKey(assignment)) || placeTargets[0]!
+      payload.areaId = null
+      payload.amenityId = null
+      payload.blockId = primary.blockId
+      payload.floorId = primary.floorId
+      payload.unitId = primary.unitId
+      delete payload.blockIds
+      delete payload.floorIds
+      delete payload.unitIds
     }
     if (payload.startDate && payload.startDate < today) {
       return res.status(400).json(errorResponse('The start date cannot be in the past.'))
@@ -1052,7 +1097,7 @@ export const updateEmployeeShift = async (req: AuthenticatedRequest, res: Respon
       nextWindow.start,
       nextWindow.end,
       nextShift,
-      employeeShiftId,
+      [employeeShiftId, ...groupSiblings.map((g) => g.id)],
       nextWorkingDays,
       nextAreaId,
     )
@@ -1159,10 +1204,153 @@ export const updateEmployeeShift = async (req: AuthenticatedRequest, res: Respon
       )
     }
 
+    if (placeTargets) {
+      try {
+        await syncRosterGroup(assignment, groupSiblings, placeTargets, locationId, updatedBy)
+      } catch (groupErr) {
+        logger.error({ err: groupErr }, 'Failed to sync roster group places on update')
+        return res.status(500).json(errorResponse('Roster saved, but updating its other places failed'))
+      }
+    }
+
     return res.status(200).json(successResponse('Assignment updated', assignment))
   } catch (error) {
     logger.error({ err: error }, 'updateEmployeeShift failed')
     return res.status(500).json(errorResponse('Failed to update employee shift'))
+  }
+}
+
+// ── Roster groups (one row per block / floor / flat) ─────────────────────────
+
+const placeKey = (p: { blockId?: string | null; floorId?: string | null; unitId?: string | null }) =>
+  `${p.blockId ?? ''}|${p.floorId ?? ''}|${p.unitId ?? ''}`
+
+/** Other rows created with this one for more places: same employee, shift, dates and slot. */
+async function findRosterGroupSiblings(assignment: ShiftAssignment): Promise<ShiftAssignment[]> {
+  if (!assignment.blockId && !assignment.floorId && !assignment.unitId) return []
+  return ShiftAssignment.findAll({
+    where: {
+      id: { [Op.ne]: assignment.id },
+      employeeId: assignment.employeeId,
+      shiftId: assignment.shiftId,
+      locationId: assignment.locationId,
+      startDate: assignment.startDate,
+      endDate: assignment.endDate,
+      slotTimeRange: assignment.slotTimeRange ?? null,
+      isDeleted: false,
+      [Op.or]: [{ blockId: { [Op.ne]: null } }, { floorId: { [Op.ne]: null } }, { unitId: { [Op.ne]: null } }],
+    },
+  })
+}
+
+/** Drop dates outside the range, add missing ones, and mark working / week-off days. */
+async function refreshAssignmentDates(
+  assignment: ShiftAssignment,
+  start: string,
+  end: string,
+  locationId: string,
+  updatedBy: string | null,
+): Promise<void> {
+  const outOfRange = await ShiftDate.findAll({
+    where: {
+      employeeShiftAssignmentId: assignment.id,
+      [Op.or]: [{ date: { [Op.lt]: start } }, { date: { [Op.gt]: end } }],
+      isDeleted: false,
+    },
+    attributes: ['id'],
+  })
+  if (outOfRange.length) {
+    const ids = outOfRange.map((d) => d.id)
+    await ShiftResidentPool.update(
+      { isDeleted: true },
+      { where: { shiftEmployeeDateId: { [Op.in]: ids }, isDeleted: false } },
+    )
+    await ShiftDate.update({ isDeleted: true }, { where: { id: { [Op.in]: ids } } })
+  }
+  await autoGenerateShiftEmployeeDates(assignment, start, end, locationId, updatedBy)
+  const active = await ShiftDate.findAll({
+    where: {
+      employeeShiftAssignmentId: assignment.id,
+      date: { [Op.between]: [start, end] },
+      isDeleted: false,
+      status: { [Op.in]: [ShiftEmployeeDateStatus.UPCOMING, ShiftEmployeeDateStatus.DAY_OFF] },
+    },
+  })
+  for (const d of active) {
+    const working = assignment.isWorkingOn(d.date)
+    const status = working ? ShiftEmployeeDateStatus.UPCOMING : ShiftEmployeeDateStatus.DAY_OFF
+    if (d.status !== status) {
+      await d.update({ status, leaveType: working ? null : 'week_off', updatedBy })
+    }
+  }
+}
+
+/** Soft-delete a roster row with its dates (same as deleting it from the roster screen). */
+async function softDeleteAssignment(assignment: ShiftAssignment, updatedBy: string | null): Promise<void> {
+  await assignment.update({ isDeleted: true, updatedBy })
+  const dates = await ShiftDate.findAll({
+    where: { employeeShiftAssignmentId: assignment.id, isDeleted: false },
+    attributes: ['id'],
+  })
+  if (dates.length) {
+    const ids = dates.map((d) => d.id)
+    await ShiftResidentPool.update(
+      { isDeleted: true, isActive: false, updatedBy },
+      { where: { shiftEmployeeDateId: { [Op.in]: ids }, isDeleted: false } },
+    )
+    await ShiftDate.update({ isDeleted: true, isActive: false, updatedBy }, { where: { id: { [Op.in]: ids } } })
+  }
+}
+
+/**
+ * After the edited row is saved: give the group's other rows the same shift, dates, days, slot and
+ * notes, remove rows whose place was unticked, and add rows for newly ticked places.
+ */
+async function syncRosterGroup(
+  primary: ShiftAssignment,
+  siblings: ShiftAssignment[],
+  targets: BulkLocationTarget[],
+  locationId: string,
+  updatedBy: string | null,
+): Promise<void> {
+  const remaining = new Map(targets.map((t) => [placeKey(t), t]))
+  remaining.delete(placeKey(primary))
+  const start = String(primary.startDate).slice(0, 10)
+  const end = String(primary.endDate).slice(0, 10)
+  const shared = {
+    shiftId: primary.shiftId,
+    startDate: primary.startDate,
+    endDate: primary.endDate,
+    workingDays: primary.workingDays,
+    slotTimeRange: primary.slotTimeRange ?? null,
+    notes: primary.notes ?? null,
+  }
+
+  for (const sibling of siblings) {
+    const key = placeKey(sibling)
+    if (remaining.has(key)) {
+      remaining.delete(key)
+      await sibling.update({ ...shared, updatedBy })
+      await refreshAssignmentDates(sibling, start, end, locationId, updatedBy)
+    } else {
+      await softDeleteAssignment(sibling, updatedBy)
+    }
+  }
+
+  for (const target of remaining.values()) {
+    const created = await ShiftAssignment.create({
+      ...shared,
+      employeeId: primary.employeeId,
+      locationId,
+      areaId: null,
+      amenityId: null,
+      blockId: target.blockId,
+      floorId: target.floorId,
+      unitId: target.unitId,
+      createdBy: updatedBy,
+      updatedBy,
+    })
+    await autoGenerateShiftEmployeeDates(created, start, end, locationId, updatedBy)
   }
 }
 

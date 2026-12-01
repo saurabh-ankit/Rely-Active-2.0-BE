@@ -12,13 +12,14 @@ import {
   PropertyUnit,
   Resident,
   ResidentCareTaskCompletion,
+  ResidentFamilyMember,
   SubscriptionStatus,
   User,
   UserDetail,
 } from '../models/index.js'
 import {
-  doesResidentMatchShiftScope,
   getTodayDateStr,
+  doesResidentMatchShiftScope,
   isTimeInShiftWindow,
   timeToMinutes,
   type EmployeeShiftScope,
@@ -32,12 +33,39 @@ import {
 } from '../utils/careTaskOverdue.util.js'
 import { syncPackageTasksForResidents } from '../web-app/controllers/careTaskAssignment.controller.js'
 
+/** The family member a task is for (null = the resident), for the nurse's patient label. */
+const familyMemberInclude = {
+  model: ResidentFamilyMember,
+  as: 'familyMember',
+  attributes: ['id', 'firstName', 'lastName', 'relation'],
+  required: false,
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function patientOf(json: any): {
+  familyMemberId: string | null
+  familyMember: { id: string; firstName: string; lastName: string | null; relation: string | null } | null
+  patientName: string
+} {
+  const fm = json.familyMember
+  const resident = json.resident
+  const familyMember = fm
+    ? { id: fm.id, firstName: fm.firstName, lastName: fm.lastName || null, relation: fm.relation || null }
+    : null
+  const patientName = familyMember
+    ? `${familyMember.firstName} ${familyMember.lastName || ''}`.trim()
+    : `${resident?.firstName || ''} ${resident?.lastName || ''}`.trim()
+  return { familyMemberId: json.familyMemberId ?? null, familyMember, patientName }
+}
+
 /**
  * Nurse visibility for care tasks. `null` fields mean unrestricted (admin).
  */
 export interface CareTaskScope {
   residentIds: string[] | null
   shifts: EmployeeShiftScope[] | null
+  /** Exact people on the nurse's care team; a family member's tasks need that member on the team. */
+  subjects?: Array<{ residentId: string; familyMemberId: string | null }> | null
 }
 
 export type CareTaskTab = 'PENDING' | 'COMPLETED' | 'OVERDUE' | 'ALL'
@@ -61,6 +89,9 @@ interface AssignmentSlotData {
 interface GroupedCareAssignment {
   groupKey: string
   residentId: string
+  familyMemberId: string | null
+  familyMember: { id: string; firstName: string; lastName: string | null; relation: string | null } | null
+  patientName: string
   taskId: string
   propertyId: string | null
   source: string
@@ -167,6 +198,13 @@ export async function listNurseCareTasks(params: {
       startDate: { [Op.lte]: targetDateStr },
     },
     ...(careTeamResidentIds ? [{ residentId: { [Op.in]: careTeamResidentIds } }] : []),
+    ...(params.scope.subjects
+      ? [
+          {
+            [Op.or]: params.scope.subjects.map((s) => ({ residentId: s.residentId, familyMemberId: s.familyMemberId })),
+          },
+        ]
+      : []),
     Sequelize.literal(`
       EXISTS (
         SELECT 1 FROM residents r 
@@ -252,6 +290,7 @@ export async function listNurseCareTasks(params: {
     const assignments = await CareTaskAssignment.findAll({
       where: { [Op.and]: pendingAndConditions },
       include: [
+        familyMemberInclude,
         {
           model: Resident,
           as: 'resident',
@@ -357,7 +396,7 @@ export async function listNurseCareTasks(params: {
 
     for (const sub of activeSubs) {
       for (const feat of sub.packageSubscriptionFeatures || []) {
-        subFeatureMap.set(`${sub.residentId}_${feat.featureId}`, {
+        subFeatureMap.set(`${sub.residentId}_${sub.familyMemberId ?? ''}_${feat.featureId}`, {
           isIncludedInPackage: true,
           packageName: sub.carePackage?.packageName || 'Care Package',
           packageSubscriptionId: sub.id,
@@ -375,10 +414,12 @@ export async function listNurseCareTasks(params: {
       effectiveAssignments = assignments.filter((a) => {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const json = typeof a.toJSON === 'function' ? a.toJSON() : (a as any)
-        const resObj = json.resident
         const taskTime = json.time ? String(json.time) : null
         return activeShifts!.some(
-          (s) => doesResidentMatchShiftScope(resObj, s) && isTimeInShiftWindow(taskTime, s.startMinutes, s.endMinutes),
+          // On the care team, inside the shift's tower / floor / flat, and within its hours.
+          (s) =>
+            doesResidentMatchShiftScope(json.resident, s) &&
+            isTimeInShiftWindow(taskTime, s.startMinutes, s.endMinutes),
         )
       })
     }
@@ -391,14 +432,16 @@ export async function listNurseCareTasks(params: {
       const json = typeof a.toJSON === 'function' ? a.toJSON() : (a as any)
       const resId = String(json.residentId || '')
       const tId = String(json.taskId || '')
-      const groupKey = `${resId}_${tId}`
+      // Per person: a family member's task never merges into the resident's.
+      const fmId = String(json.familyMemberId || '')
+      const groupKey = `${resId}_${fmId}_${tId}`
 
       const taskObj = json.task
       const resObj = json.resident
       const pkgObj = json.carePackage
       const isPkg = json.source === 'PACKAGE' && Boolean(json.packageSubscriptionId || json.carePackageId)
       const pkgInfo = isPkg
-        ? subFeatureMap.get(`${resId}_${tId}`) || {
+        ? subFeatureMap.get(`${resId}_${fmId}_${tId}`) || {
             isIncludedInPackage: true,
             packageName: pkgObj?.packageName || 'Care Package',
             complimentaryCount: 0,
@@ -425,6 +468,7 @@ export async function listNurseCareTasks(params: {
         groupMap.set(groupKey, {
           groupKey,
           residentId: resId,
+          ...patientOf(json),
           taskId: tId,
           propertyId: json.propertyId || null,
           source: String(json.source || 'ADDON'),
@@ -596,6 +640,7 @@ export async function listNurseCareTasks(params: {
   const completions = await ResidentCareTaskCompletion.findAll({
     where: { [Op.and]: completedAndConditions },
     include: [
+      familyMemberInclude,
       {
         model: Resident,
         as: 'resident',
@@ -713,6 +758,7 @@ export async function listNurseCareTasks(params: {
       extraTimeLabel: formatCareTaskExtraTimeLabel(extraMinutes),
       source: json.assignment?.source || 'ADDON',
       billingType: json.assignment?.billingType || json.task?.billingType || 'SESSION',
+      ...patientOf(json),
       resident: resObj
         ? {
             id: resObj.id,
@@ -740,7 +786,7 @@ export async function listNurseCareTasks(params: {
   // Build pending groups (shift-filtered) so badge counts split pending vs overdue.
   const pendingForCount = await CareTaskAssignment.findAll({
     where: { [Op.and]: pendingAndConditions },
-    attributes: ['id', 'residentId', 'taskId', 'time', 'durationMinutes'],
+    attributes: ['id', 'residentId', 'familyMemberId', 'taskId', 'time', 'durationMinutes'],
     include: [
       {
         model: Resident,
@@ -771,18 +817,19 @@ export async function listNurseCareTasks(params: {
   for (const a of pendingForCount) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const json = typeof a.toJSON === 'function' ? a.toJSON() : (a as any)
-    const resObj = json.resident
     const taskTime = json.time ? String(json.time) : null
     const inShift =
       !activeShifts ||
       activeShifts.length === 0 ||
       activeShifts.some(
-        (s) => doesResidentMatchShiftScope(resObj, s) && isTimeInShiftWindow(taskTime, s.startMinutes, s.endMinutes),
+        // On the care team, inside the shift's tower / floor / flat, and within its hours.
+        (s) =>
+          doesResidentMatchShiftScope(json.resident, s) && isTimeInShiftWindow(taskTime, s.startMinutes, s.endMinutes),
       )
     if (!inShift) continue
 
     const slotTime = taskTime || '12:00 PM'
-    const groupKey = `${json.residentId}_${json.taskId}`
+    const groupKey = `${json.residentId}_${json.familyMemberId || ''}_${json.taskId}`
     const slot = {
       time: slotTime,
       durationMinutes: Number(json.durationMinutes || DEFAULT_CARE_TASK_DURATION_MINUTES),

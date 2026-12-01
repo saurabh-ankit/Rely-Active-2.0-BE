@@ -61,6 +61,7 @@ import {
 } from '../../validations/residentGuardian.validation.js'
 import { upload } from '../../middlewares/upload.js'
 import { authenticate } from '../../middlewares/authenticate.js'
+import { captureFamilyMember } from '../../utils/clinicalSubject.util.js'
 import { validateBody, validateParams, validateQuery } from '../../middlewares/validate/index.js'
 import {
   createResidentLabReportSchema,
@@ -97,6 +98,8 @@ const router = Router()
 
 // Every resident route needs a signed-in user.
 router.use(authenticate)
+// `?familyMemberId=` scopes clinical routes to one family member; read before validateQuery strips it.
+router.use(captureFamilyMember)
 
 const uploadResidentPhoto = upload.fields([
   { name: 'photo', maxCount: 1 },

@@ -8,7 +8,7 @@ import type {
   UpdateResidentIncidentInput,
 } from '../validations/residentIncident.validation.js'
 import { getSopSummaries, type IncidentSopSummary } from './incidentSop.service.js'
-import { getClinicalResident } from './residentClinical.service.js'
+import { getClinicalResident, subjectWhere } from './residentClinical.service.js'
 import { userInclude, userName } from './residentCondition.service.js'
 
 async function uploadIncidentFiles(
@@ -70,12 +70,13 @@ async function formatWithSop(rows: ResidentIncident[]) {
 
 export async function createResidentIncident(params: {
   residentId: string
+  familyMemberId?: string | null
   input: CreateResidentIncidentInput
   userId: string | null
   files: { photos: Express.Multer.File[]; voiceNotes: Express.Multer.File[] }
 }) {
-  const { residentId, input, userId, files } = params
-  const resident = await getClinicalResident(residentId)
+  const { residentId, familyMemberId = null, input, userId, files } = params
+  const resident = await getClinicalResident(residentId, familyMemberId)
   const folder = `resident-incidents/${residentId}`
 
   const [photos, voiceNotes] = await Promise.all([
@@ -85,6 +86,7 @@ export async function createResidentIncident(params: {
 
   const created = await ResidentIncident.create({
     residentId,
+    familyMemberId,
     locationId: resident.locId,
     incidentType: input.incidentType,
     severity: input.severity,
@@ -103,10 +105,10 @@ export async function createResidentIncident(params: {
 }
 
 /** The resident's incidents, newest first. */
-export async function listResidentIncidents(residentId: string) {
-  await getClinicalResident(residentId)
+export async function listResidentIncidents(residentId: string, familyMemberId: string | null = null) {
+  await getClinicalResident(residentId, familyMemberId)
   const rows = await ResidentIncident.findAll({
-    where: { residentId, isDeleted: false },
+    where: { ...subjectWhere(residentId, familyMemberId), isDeleted: false },
     include: [userInclude('creator')],
     order: [
       ['incidentAt', 'DESC'],

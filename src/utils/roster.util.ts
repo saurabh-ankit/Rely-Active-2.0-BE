@@ -417,7 +417,8 @@ export function getDaysUnavailableForAllEmployees(
 
 /**
  * Medical roster location assignment mode derived from employee role + job category.
- * - unit_only: Nurse / In-house Doctor — Unit hierarchy required, Area forbidden
+ * - unit_only: Nurse / In-house Doctor — Unit hierarchy required, Area forbidden. They see the
+ *   residents on their care team ("Manage residents") who live in that hierarchy.
  * - none: Visiting Doctor — no Area or Unit
  * - null: not a Medical special-case role (unrestricted)
  */

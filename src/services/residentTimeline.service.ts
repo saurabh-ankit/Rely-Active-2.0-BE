@@ -169,9 +169,15 @@ function labReportTime(reportDate: string | null | undefined, createdAt: Date | 
   return reportDay.toISOString()
 }
 
-async function loadAllergies(residentId: string, range: DateRange): Promise<PendingEvent[]> {
+/** Whose timeline: the resident (familyMemberId null) or one family member of the household. */
+interface TimelineSubject {
+  residentId: string
+  familyMemberId: string | null
+}
+
+async function loadAllergies(who: TimelineSubject, range: DateRange): Promise<PendingEvent[]> {
   const rows = await ResidentAllergy.findAll({
-    where: { residentId, isDeleted: false, ...anyColumnInRange(['recordedAt'], range) },
+    where: { ...who, isDeleted: false, ...anyColumnInRange(['recordedAt'], range) },
     order: [['recordedAt', 'DESC']],
     limit: SOURCE_ROW_LIMIT,
   })
@@ -187,9 +193,9 @@ async function loadAllergies(residentId: string, range: DateRange): Promise<Pend
   }))
 }
 
-async function loadConditionChanges(residentId: string, range: DateRange): Promise<PendingEvent[]> {
+async function loadConditionChanges(who: TimelineSubject, range: DateRange): Promise<PendingEvent[]> {
   const rows = await ResidentConditionLog.findAll({
-    where: { residentId, isDeleted: false, ...anyColumnInRange(['createdAt'], range) },
+    where: { ...who, isDeleted: false, ...anyColumnInRange(['createdAt'], range) },
     order: [['createdAt', 'DESC']],
     limit: SOURCE_ROW_LIMIT,
   })
@@ -205,9 +211,9 @@ async function loadConditionChanges(residentId: string, range: DateRange): Promi
   }))
 }
 
-async function loadIncidents(residentId: string, range: DateRange): Promise<PendingEvent[]> {
+async function loadIncidents(who: TimelineSubject, range: DateRange): Promise<PendingEvent[]> {
   const rows = await ResidentIncident.findAll({
-    where: { residentId, isDeleted: false, ...anyColumnInRange(['incidentAt'], range) },
+    where: { ...who, isDeleted: false, ...anyColumnInRange(['incidentAt'], range) },
     order: [['incidentAt', 'DESC']],
     limit: SOURCE_ROW_LIMIT,
   })
@@ -223,9 +229,9 @@ async function loadIncidents(residentId: string, range: DateRange): Promise<Pend
   }))
 }
 
-async function loadFluidBalances(residentId: string, range: DateRange): Promise<PendingEvent[]> {
+async function loadFluidBalances(who: TimelineSubject, range: DateRange): Promise<PendingEvent[]> {
   const rows = await ResidentFluidBalance.findAll({
-    where: { residentId, isDeleted: false, ...anyColumnInRange(['recordedAt'], range) },
+    where: { ...who, isDeleted: false, ...anyColumnInRange(['recordedAt'], range) },
     order: [['recordedAt', 'DESC']],
     limit: SOURCE_ROW_LIMIT,
   })
@@ -297,9 +303,9 @@ async function loadFluidBalances(residentId: string, range: DateRange): Promise<
   })
 }
 
-async function loadVitals(residentId: string, range: DateRange): Promise<PendingEvent[]> {
+async function loadVitals(who: TimelineSubject, range: DateRange): Promise<PendingEvent[]> {
   const rows = await ResidentVital.findAll({
-    where: { residentId, isDeleted: false, ...anyColumnInRange(['recordedAt'], range) },
+    where: { ...who, isDeleted: false, ...anyColumnInRange(['recordedAt'], range) },
     order: [['recordedAt', 'DESC']],
     limit: SOURCE_ROW_LIMIT,
   })
@@ -326,13 +332,13 @@ async function loadVitals(residentId: string, range: DateRange): Promise<Pending
 }
 
 async function loadMedications(
-  residentId: string,
+  who: TimelineSubject,
   range: DateRange,
   kind: 'medication' | 'insulin',
 ): Promise<PendingEvent[]> {
   const model = kind === 'medication' ? ResidentMedication : ResidentInsulin
   const rows: Array<ResidentMedication | ResidentInsulin> = await (model as typeof ResidentMedication).findAll({
-    where: { residentId, isDeleted: false, ...anyColumnInRange(['createdAt'], range) },
+    where: { ...who, isDeleted: false, ...anyColumnInRange(['createdAt'], range) },
     order: [['createdAt', 'DESC']],
     limit: SOURCE_ROW_LIMIT,
   })
@@ -393,13 +399,13 @@ async function loadMedications(
 
 /** Doses given or cancelled by nurses; a cancelled dose given later yields both events. */
 async function loadMedicationAdministrations(
-  residentId: string,
+  who: TimelineSubject,
   range: DateRange,
   kind: 'medication' | 'insulin',
 ): Promise<PendingEvent[]> {
   const rows = await ResidentMedicationAdministration.findAll({
     where: {
-      residentId,
+      ...who,
       kind: kind === 'medication' ? MedicationKind.MEDICATION : MedicationKind.INSULIN,
       isDeleted: false,
       ...anyColumnInRange(['completedAt', 'cancelledAt'], range),
@@ -467,7 +473,7 @@ async function loadMedicationAdministrations(
   return events
 }
 
-async function loadLabReports(residentId: string, range: DateRange, startDate?: string, endDate?: string) {
+async function loadLabReports(who: TimelineSubject, range: DateRange, startDate?: string, endDate?: string) {
   const reportDateCond: Record<symbol, string> = {}
   if (startDate) reportDateCond[Op.gte] = startDate
   if (endDate) reportDateCond[Op.lte] = endDate
@@ -477,7 +483,7 @@ async function loadLabReports(residentId: string, range: DateRange, startDate?: 
     : {}
 
   const rows = await ResidentLabReport.findAll({
-    where: { residentId, isDeleted: false, ...rangeWhere },
+    where: { ...who, isDeleted: false, ...rangeWhere },
     include: [{ model: LabTestSetting, as: 'labTestSetting', attributes: ['id', 'name'], required: false }],
     order: [
       ['reportDate', 'DESC'],
@@ -508,10 +514,10 @@ async function loadLabReports(residentId: string, range: DateRange, startDate?: 
   })
 }
 
-async function loadAppointments(residentId: string, range: DateRange): Promise<PendingEvent[]> {
+async function loadAppointments(who: TimelineSubject, range: DateRange): Promise<PendingEvent[]> {
   const rows = await DoctorAppointment.findAll({
     where: {
-      residentId,
+      ...who,
       isDeleted: false,
       ...anyColumnInRange(['bookedAt', 'cancelledAt', 'attendedAt', 'updatedAt'], range),
     },
@@ -595,17 +601,17 @@ async function loadAppointments(residentId: string, range: DateRange): Promise<P
   return events
 }
 
-async function loadCareTasks(residentId: string, range: DateRange): Promise<PendingEvent[]> {
+async function loadCareTasks(who: TimelineSubject, range: DateRange): Promise<PendingEvent[]> {
   const taskInclude = { model: CareTask, as: 'task', attributes: ['id', 'careTaskName'], required: false }
   const [assignments, completions] = await Promise.all([
     CareTaskAssignment.findAll({
-      where: { residentId, isDeleted: false, ...anyColumnInRange(['createdAt', 'stoppedAt'], range) },
+      where: { ...who, isDeleted: false, ...anyColumnInRange(['createdAt', 'stoppedAt'], range) },
       include: [taskInclude],
       order: [['createdAt', 'DESC']],
       limit: SOURCE_ROW_LIMIT,
     }),
     ResidentCareTaskCompletion.findAll({
-      where: { residentId, isDeleted: false, ...anyColumnInRange(['completedAt'], range) },
+      where: { ...who, isDeleted: false, ...anyColumnInRange(['completedAt'], range) },
       include: [taskInclude],
       order: [['completedAt', 'DESC']],
       limit: SOURCE_ROW_LIMIT,
@@ -686,7 +692,9 @@ async function loadUsers(ids: Iterable<string>): Promise<Map<string, ResidentTim
 export async function getResidentTimeline(
   residentId: string,
   query: ResidentTimelineQuery,
+  familyMemberId: string | null = null,
 ): Promise<ResidentTimelineResult> {
+  const who: TimelineSubject = { residentId, familyMemberId }
   const { startDate, endDate, type, types } = query
   const page = query.page ?? 1
   const limit = query.limit ?? 10
@@ -708,18 +716,18 @@ export async function getResidentTimeline(
     incidents,
     fluidBalances,
   ] = await Promise.all([
-    wants('allergy') ? loadAllergies(residentId, range) : [],
-    wants('vital') ? loadVitals(residentId, range) : [],
-    wants('medication') ? loadMedications(residentId, range, 'medication') : [],
-    wants('insulin') ? loadMedications(residentId, range, 'insulin') : [],
-    wants('medication') ? loadMedicationAdministrations(residentId, range, 'medication') : [],
-    wants('insulin') ? loadMedicationAdministrations(residentId, range, 'insulin') : [],
-    wants('lab') ? loadLabReports(residentId, range, startDate, endDate) : [],
-    wants('appointment') ? loadAppointments(residentId, range) : [],
-    wants('care_task') ? loadCareTasks(residentId, range) : [],
-    wants('condition') ? loadConditionChanges(residentId, range) : [],
-    wants('incident') ? loadIncidents(residentId, range) : [],
-    wants('fluid_balance') ? loadFluidBalances(residentId, range) : [],
+    wants('allergy') ? loadAllergies(who, range) : [],
+    wants('vital') ? loadVitals(who, range) : [],
+    wants('medication') ? loadMedications(who, range, 'medication') : [],
+    wants('insulin') ? loadMedications(who, range, 'insulin') : [],
+    wants('medication') ? loadMedicationAdministrations(who, range, 'medication') : [],
+    wants('insulin') ? loadMedicationAdministrations(who, range, 'insulin') : [],
+    wants('lab') ? loadLabReports(who, range, startDate, endDate) : [],
+    wants('appointment') ? loadAppointments(who, range) : [],
+    wants('care_task') ? loadCareTasks(who, range) : [],
+    wants('condition') ? loadConditionChanges(who, range) : [],
+    wants('incident') ? loadIncidents(who, range) : [],
+    wants('fluid_balance') ? loadFluidBalances(who, range) : [],
   ])
 
   const pending = [

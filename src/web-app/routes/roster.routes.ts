@@ -1,5 +1,7 @@
 import { Router } from 'express'
 import { authenticate } from '../../middlewares/authenticate.js'
+import { authorizeResource } from '../../middlewares/authorizeResource.js'
+import { getEmployeeCareTeam, updateEmployeeCareTeam } from '../controllers/employeeCareTeam.controller.js'
 import { validateBody } from '../../middlewares/validate/index.js'
 import {
   bulkCreateEmployeeShiftSchema,
@@ -107,6 +109,10 @@ shiftResidentPoolRouter.delete('/:poolId', deleteShiftResidentPool)
 // ── Areas only (legacy /shift-roster mount) ───────────────────────────────────
 export const shiftRosterRouter = Router({ mergeParams: true })
 shiftRosterRouter.use(authenticate)
+
+// Manage residents (nurses & in-house doctors): the employee's care team.
+shiftRosterRouter.get('/employees/:employeeId/care-team', authorizeResource('ROSTER', 'view'), getEmployeeCareTeam)
+shiftRosterRouter.put('/employees/:employeeId/care-team', authorizeResource('ROSTER', 'update'), updateEmployeeCareTeam)
 
 shiftRosterRouter.post('/area', validateBody(createRosterAreaSchema), createArea)
 shiftRosterRouter.get('/area', getAreas)

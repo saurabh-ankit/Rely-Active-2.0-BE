@@ -8,6 +8,7 @@ import {
   PropertyFloor,
   PropertyUnit,
   Resident,
+  ResidentFamilyMember,
   ResidentInsulin,
   ResidentMedication,
   ResidentMedicationAdministration,
@@ -41,6 +42,52 @@ const TIME_OF_DAY_ORDER: MedicationTimeOfDay[] = ['morning', 'afternoon', 'eveni
 export interface MedicationTaskScope {
   residentIds: string[] | null
   shifts: EmployeeShiftScope[] | null
+  /**
+   * Exact people on the nurse's care team (`careSubjectKey`). When set, a household member's
+   * doses are only visible if that member (not just their household) is on the care team.
+   */
+  subjectKeys?: Set<string> | null
+}
+
+/** Key for one person: the resident (`familyMemberId` null) or one family member of the household. */
+export function careSubjectKey(residentId: string, familyMemberId: string | null | undefined): string {
+  return `${residentId}:${familyMemberId ?? ''}`
+}
+
+function inScope(scope: MedicationTaskScope, row: { residentId: string; familyMemberId?: string | null }): boolean {
+  if (scope.residentIds && !scope.residentIds.includes(row.residentId)) return false
+  if (scope.subjectKeys && !scope.subjectKeys.has(careSubjectKey(row.residentId, row.familyMemberId))) return false
+  return true
+}
+
+const familyMemberInclude = {
+  model: ResidentFamilyMember,
+  as: 'familyMember',
+  attributes: ['id', 'firstName', 'lastName', 'relation', 'photoUrl'],
+  required: false,
+}
+
+interface PatientSummary {
+  id: string
+  firstName: string
+  lastName: string | null
+  relation: string | null
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function toPatientSummary(member: any): PatientSummary | null {
+  if (!member) return null
+  return {
+    id: member.id,
+    firstName: member.firstName,
+    lastName: member.lastName || null,
+    relation: member.relation || null,
+  }
+}
+
+/** Who the dose is for: the family member when set, else the resident. */
+function patientName(resident: ResidentSummary | null, member: PatientSummary | null): string {
+  return member ? `${member.firstName} ${member.lastName || ''}`.trim() : residentName(resident)
 }
 
 export interface MedicationTaskFiles {
@@ -138,6 +185,7 @@ function residentName(resident: ResidentSummary | null): string {
 function isSlotVisible(resident: any, time: string, shifts: EmployeeShiftScope[] | null): boolean {
   if (!shifts) return true
   return shifts.some(
+    // On the care team, inside the shift's tower / floor / flat, and within its hours.
     (s) => doesResidentMatchShiftScope(resident, s) && isTimeInShiftWindow(time, s.startMinutes, s.endMinutes),
   )
 }
@@ -156,11 +204,13 @@ export function formatAdministrationRow(row: ResidentMedicationAdministration) {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const data = (row.toJSON ? row.toJSON() : row) as any
   const resident = toResidentSummary(data.resident)
+  const familyMember = toPatientSummary(data.familyMember)
   return {
     id: data.id,
     kind: data.kind,
     medicationId: data.medicationId,
     residentId: data.residentId,
+    familyMemberId: data.familyMemberId ?? null,
     locationId: data.locationId,
     inventoryItemId: data.inventoryItemId,
     medicineName: data.medicineName,
@@ -189,7 +239,9 @@ export function formatAdministrationRow(row: ResidentMedicationAdministration) {
     packUnit: data.inventoryItem?.packUnit || null,
     isWholePack: isWholePack(data.inventoryItem?.packType),
     resident,
+    familyMember,
     residentName: residentName(resident),
+    patientName: patientName(resident, familyMember),
   }
 }
 
@@ -209,7 +261,7 @@ async function loadActiveMedications(params: {
   }
   const options = {
     where,
-    include: [residentInclude, inventoryItemInclude],
+    include: [residentInclude, inventoryItemInclude, familyMemberInclude],
     order: [['createdAt', 'ASC']] as [string, string][],
   }
   const [medications, insulin] = await Promise.all([
@@ -219,7 +271,7 @@ async function loadActiveMedications(params: {
   return [
     ...medications.map((row) => ({ kind: MedicationKind.MEDICATION, row: row as MedicationRow })),
     ...insulin.map((row) => ({ kind: MedicationKind.INSULIN, row: row as MedicationRow })),
-  ]
+  ].filter(({ row }) => inScope(scope, row))
 }
 
 function completedWhere(params: {
@@ -285,6 +337,7 @@ async function buildMedicationGroups(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const json = row.toJSON() as any
     const resident = toResidentSummary(json.resident)
+    const familyMember = toPatientSummary(json.familyMember)
 
     const slots = selectedTimings(row)
       .filter((t) => isSlotVisible(json.resident, t.time, shifts))
@@ -322,6 +375,7 @@ async function buildMedicationGroups(
       kind,
       medicationId: row.id,
       residentId: row.residentId,
+      familyMemberId: row.familyMemberId ?? null,
       locationId: row.locationId,
       inventoryItemId: row.inventoryItemId,
       medicineName: row.medicineName,
@@ -330,6 +384,8 @@ async function buildMedicationGroups(
       isUntilDischarge: Boolean(row.isUntilDischarge),
       note: row.note || null,
       resident,
+      familyMember,
+      patientName: patientName(resident, familyMember),
       stock: {
         packType: item?.packType || null,
         packUnit: item?.packUnit || null,
@@ -366,8 +422,10 @@ export async function listMedicationTasks(params: {
   const entries = (await loadActiveMedications({ targetDate, locationId, scope })).filter(({ row }) => {
     if (!search) return true
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const resident = toResidentSummary((row.toJSON() as any).resident)
-    return `${residentName(resident)} ${row.medicineName}`.toLowerCase().includes(search)
+    const json = row.toJSON() as any
+    const resident = toResidentSummary(json.resident)
+    const name = patientName(resident, toPatientSummary(json.familyMember))
+    return `${name} ${residentName(resident)} ${row.medicineName}`.toLowerCase().includes(search)
   })
   const allGroups = (await buildMedicationGroups(entries, targetDate, scope.shifts)).filter((g) => g.totalSlots > 0)
   const pendingCount = allGroups.reduce((sum, g) => sum + g.pendingSlots, 0)
@@ -388,13 +446,20 @@ export async function listMedicationTasks(params: {
   if (tab === 'COMPLETED' || tab === 'ALL') {
     const rows = await ResidentMedicationAdministration.findAll({
       where: completedRowsWhere,
-      include: [residentInclude, userInclude('completedByUser'), userInclude('cancelledByUser'), inventoryItemInclude],
+      include: [
+        residentInclude,
+        familyMemberInclude,
+        userInclude('completedByUser'),
+        userInclude('cancelledByUser'),
+        inventoryItemInclude,
+      ],
       order: [['updatedAt', 'DESC']],
       limit: 200,
     })
     completed = rows
+      .filter((r) => inScope(scope, r))
       .map(formatAdministrationRow)
-      .filter((r) => !search || `${r.residentName} ${r.medicineName}`.toLowerCase().includes(search))
+      .filter((r) => !search || `${r.patientName} ${r.residentName} ${r.medicineName}`.toLowerCase().includes(search))
   }
 
   return {
@@ -416,10 +481,10 @@ export async function getMedicationTaskDetail(params: {
   const { kind, medicationId, targetDate, scope } = params
   const row = (await (modelFor(kind) as typeof ResidentMedication).findOne({
     where: { id: medicationId, isDeleted: false },
-    include: [residentInclude, inventoryItemInclude],
+    include: [residentInclude, inventoryItemInclude, familyMemberInclude],
   })) as MedicationRow | null
   if (!row) throw new HttpError(404, 'Medication not found')
-  if (scope.residentIds && !scope.residentIds.includes(row.residentId)) {
+  if (!inScope(scope, row)) {
     throw new HttpError(403, 'This resident is not assigned to your care team')
   }
 
@@ -427,7 +492,12 @@ export async function getMedicationTaskDetail(params: {
   const [group] = await buildMedicationGroups([{ kind, row }], targetDate, null)
   const administrations = await ResidentMedicationAdministration.findAll({
     where: { kind, medicationId, scheduledDate: targetDate, isDeleted: false },
-    include: [userInclude('completedByUser'), userInclude('cancelledByUser'), inventoryItemInclude],
+    include: [
+      userInclude('completedByUser'),
+      userInclude('cancelledByUser'),
+      inventoryItemInclude,
+      familyMemberInclude,
+    ],
     order: [['createdAt', 'ASC']],
   })
 
@@ -625,6 +695,7 @@ export async function cancelMedicationTask(params: {
 function slotAttributes(row: MedicationRow, input: CompleteMedicationTaskInput, timing: MedicationTiming) {
   return {
     residentId: row.residentId,
+    familyMemberId: row.familyMemberId ?? null,
     locationId: row.locationId,
     kind: input.kind,
     medicationId: row.id,
@@ -641,7 +712,13 @@ function slotAttributes(row: MedicationRow, input: CompleteMedicationTaskInput, 
 
 async function loadFormattedAdministration(administration: ResidentMedicationAdministration) {
   const saved = await ResidentMedicationAdministration.findByPk(administration.id, {
-    include: [residentInclude, userInclude('completedByUser'), userInclude('cancelledByUser'), inventoryItemInclude],
+    include: [
+      residentInclude,
+      familyMemberInclude,
+      userInclude('completedByUser'),
+      userInclude('cancelledByUser'),
+      inventoryItemInclude,
+    ],
   })
   return formatAdministrationRow(saved ?? administration)
 }
@@ -680,7 +757,7 @@ async function resolveTaskSlot(params: {
   })) as MedicationRow | null
   if (!row) throw new HttpError(404, 'Medication not found')
 
-  if (scope.residentIds && !scope.residentIds.includes(row.residentId)) {
+  if (!inScope(scope, row)) {
     throw new HttpError(403, 'This resident is not assigned to your care team')
   }
   if (!isActiveOn(row, input.scheduledDate)) {
@@ -704,10 +781,15 @@ async function resolveTaskSlot(params: {
 /**
  * Administration history for a resident (admin Medication tab).
  */
-export async function listMedicationAdministrations(residentId: string, query: ListMedicationAdministrationsQuery) {
+export async function listMedicationAdministrations(
+  residentId: string,
+  query: ListMedicationAdministrationsQuery,
+  familyMemberId: string | null = null,
+) {
   const rows = await ResidentMedicationAdministration.findAll({
     where: {
       residentId,
+      familyMemberId,
       isDeleted: false,
       ...(query.date ? { scheduledDate: query.date } : {}),
       ...(query.kind ? { kind: query.kind } : {}),

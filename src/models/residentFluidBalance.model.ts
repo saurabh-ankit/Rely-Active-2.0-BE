@@ -14,6 +14,8 @@ import type { User } from './user.model.js'
 /** One row per intake, output or bowel movement entry; rows saved together share a batchId. */
 export interface ResidentFluidBalanceAttributes extends BaseAttributes {
   residentId: string
+  /** Family member the record is about; null = the resident themselves. */
+  familyMemberId?: string | null
   locationId: string
   batchId: string
   category: FluidBalanceCategory
@@ -60,6 +62,7 @@ export class ResidentFluidBalance
   implements ResidentFluidBalanceAttributes
 {
   declare residentId: string
+  declare familyMemberId: string | null
   declare locationId: string
   declare batchId: string
   declare category: FluidBalanceCategory
@@ -87,6 +90,11 @@ ResidentFluidBalance.init(
       type: DataTypes.UUID,
       allowNull: false,
       comment: 'FK -> residents.id',
+    },
+    familyMemberId: {
+      type: DataTypes.UUID,
+      allowNull: true,
+      comment: 'FK -> resident_family_members.id; null = the resident themselves',
     },
     locationId: {
       type: DataTypes.UUID,

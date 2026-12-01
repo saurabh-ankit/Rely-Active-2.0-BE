@@ -8,7 +8,7 @@ import type {
   CreateResidentFluidBalanceInput,
   UpdateResidentFluidBalanceInput,
 } from '../validations/residentFluidBalance.validation.js'
-import { getClinicalResident } from './residentClinical.service.js'
+import { getClinicalResident, subjectWhere } from './residentClinical.service.js'
 import { userInclude, userName } from './residentCondition.service.js'
 
 const SUMMARY_WINDOW_MS = 24 * 60 * 60 * 1000
@@ -60,16 +60,18 @@ async function findResidentFluidBalanceEntry(residentId: string, id: string) {
 
 export async function createResidentFluidBalance(params: {
   residentId: string
+  familyMemberId?: string | null
   input: CreateResidentFluidBalanceInput
   userId: string | null
 }) {
-  const { residentId, input, userId } = params
-  const resident = await getClinicalResident(residentId)
+  const { residentId, familyMemberId = null, input, userId } = params
+  const resident = await getClinicalResident(residentId, familyMemberId)
   const batchId = randomUUID()
   const recordedAt = input.recordedAt ? new Date(input.recordedAt) : new Date()
 
   const base = {
     residentId,
+    familyMemberId,
     locationId: resident.locId,
     batchId,
     recordedAt,
@@ -116,14 +118,18 @@ export async function createResidentFluidBalance(params: {
 }
 
 /** Every entry recorded on `date` (YYYY-MM-DD, server local day), newest first. */
-export async function listResidentFluidBalanceByDate(residentId: string, date: string) {
-  await getClinicalResident(residentId)
+export async function listResidentFluidBalanceByDate(
+  residentId: string,
+  date: string,
+  familyMemberId: string | null = null,
+) {
+  await getClinicalResident(residentId, familyMemberId)
   const dayStart = new Date(`${date}T00:00:00`)
   const dayEnd = new Date(`${date}T23:59:59.999`)
 
   const rows = await ResidentFluidBalance.findAll({
     where: {
-      residentId,
+      ...subjectWhere(residentId, familyMemberId),
       isDeleted: false,
       recordedAt: { [Op.between]: [dayStart, dayEnd] },
     },
@@ -138,10 +144,10 @@ export async function listResidentFluidBalanceByDate(residentId: string, date: s
 }
 
 /** All non-deleted fluid-balance entries for a resident, newest first. */
-export async function listResidentFluidBalances(residentId: string) {
-  await getClinicalResident(residentId)
+export async function listResidentFluidBalances(residentId: string, familyMemberId: string | null = null) {
+  await getClinicalResident(residentId, familyMemberId)
   const rows = await ResidentFluidBalance.findAll({
-    where: { residentId, isDeleted: false },
+    where: { ...subjectWhere(residentId, familyMemberId), isDeleted: false },
     include: [userInclude('creator')],
     order: [
       ['recordedAt', 'DESC'],
@@ -238,14 +244,14 @@ export async function deleteResidentFluidBalanceEntry(params: {
 }
 
 /** Intake, output and net totals (ml) over the last 24 hours. */
-export async function getResidentFluidBalanceSummary(residentId: string) {
-  await getClinicalResident(residentId)
+export async function getResidentFluidBalanceSummary(residentId: string, familyMemberId: string | null = null) {
+  await getClinicalResident(residentId, familyMemberId)
   const windowEnd = new Date()
   const windowStart = new Date(windowEnd.getTime() - SUMMARY_WINDOW_MS)
 
   const rows = await ResidentFluidBalance.findAll({
     where: {
-      residentId,
+      ...subjectWhere(residentId, familyMemberId),
       isDeleted: false,
       recordedAt: { [Op.between]: [windowStart, windowEnd] },
     },
