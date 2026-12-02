@@ -8,6 +8,16 @@ const dateOnlySchema = z
   .regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be in YYYY-MM-DD format')
   .refine((value) => !Number.isNaN(new Date(`${value}T00:00:00.000Z`).getTime()), 'Invalid date')
 
+/**
+ * resident_medications / resident_insulin ids come from the diagnosis entry ids, which older clients
+ * sent as non-UUID strings (e.g. "med-1790663091350"). Accept any id that fits the CHAR(36) column.
+ */
+const medicationIdSchema = z
+  .string()
+  .trim()
+  .min(1, 'Valid medication is required')
+  .max(36, 'Valid medication is required')
+
 export const listMedicationTasksQuerySchema = z.object({
   tab: z
     .string()
@@ -23,7 +33,7 @@ export const listMedicationTasksQuerySchema = z.object({
 
 export const medicationTaskParamsSchema = z.object({
   kind: z.enum(MedicationKind, { message: 'Invalid medication kind' }),
-  medicationId: z.string().uuid('Valid medication is required'),
+  medicationId: medicationIdSchema,
 })
 
 export const medicationTaskDetailQuerySchema = z.object({
@@ -32,7 +42,7 @@ export const medicationTaskDetailQuerySchema = z.object({
 
 export const completeMedicationTaskSchema = z.object({
   kind: z.enum(MedicationKind, { message: 'Invalid medication kind' }),
-  medicationId: z.string().uuid('Valid medication is required'),
+  medicationId: medicationIdSchema,
   timeOfDay: z.enum(MEDICATION_TIMES_OF_DAY, { message: 'Invalid time of day' }),
   scheduledDate: dateOnlySchema,
   notes: z
@@ -50,7 +60,7 @@ export const cancelMedicationTaskSchema = completeMedicationTaskSchema
 export const listMedicationAdministrationsQuerySchema = z.object({
   date: dateOnlySchema.optional(),
   kind: z.enum(MedicationKind).optional(),
-  medicationId: z.string().uuid().optional(),
+  medicationId: medicationIdSchema.optional(),
   limit: z.coerce.number().int().min(1).max(500).optional(),
 })
 
