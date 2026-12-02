@@ -390,7 +390,7 @@ async function escalateLocked(ticket: Ticket, offersMade: number, transaction: T
       actor: SYSTEM_ACTOR,
       dedupeKey: `ticket-auto-escalated:${ticket.id}`,
       payload: { reason, escalatedAt, autoAssign: true },
-      extraRecipients: await listLocationStaffRecipients(ticket.locId),
+      extraRecipients: await listLocationStaffRecipients(ticket.locId, ticket.departmentId),
     })
   }
 }

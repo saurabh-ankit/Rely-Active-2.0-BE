@@ -4,7 +4,8 @@ import {
   NotificationRecipientType,
   type NotificationSeverity,
 } from '../../enums/notification.enum.js'
-import { TicketFeedback, UserLocation, type Ticket } from '../../models/index.js'
+import { Op } from 'sequelize'
+import { Department, TicketFeedback, UserLocation, type Ticket } from '../../models/index.js'
 import type { NotificationActorInput } from './notificationAudience.service.js'
 import { createNotificationEvent, type NotificationRecipientInput } from './notification.service.js'
 
@@ -25,14 +26,31 @@ export interface PublishTicketNotificationInput {
   severity?: NotificationSeverity
 }
 
-/** Staff mapped to the ticket's property (web app admins and L3), e.g. for a new or escalated ticket. */
+/** Departments that work on tickets; their staff get the property-wide ticket notifications. */
+const TICKET_DEPARTMENT_CODES = ['RNM', 'CON']
+
+/**
+ * Staff at the ticket's property who should hear about a new or escalated ticket:
+ * property admins (mapped without a department) and staff of the ticket's department
+ * (any ticket department when the ticket has none). Other departments such as
+ * Gate & Security, F&B, Housekeeping and Medical do not get ticket notifications.
+ */
 export async function listLocationStaffRecipients(
   locId: string | null | undefined,
+  departmentId?: string | null,
 ): Promise<NotificationRecipientInput[]> {
   if (!locId) return []
   const locationStaff = await UserLocation.findAll({
-    where: { locId, isDeleted: false },
+    where: {
+      locId,
+      isDeleted: false,
+      [Op.or]: [
+        { departmentId: null },
+        departmentId ? { departmentId } : { '$department.code$': { [Op.in]: TICKET_DEPARTMENT_CODES } },
+      ],
+    },
     attributes: ['userId'],
+    include: [{ model: Department, as: 'department', attributes: [], required: false }],
   })
   const userIds = new Set(
     locationStaff

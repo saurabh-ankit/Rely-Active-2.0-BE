@@ -637,7 +637,7 @@ export async function createResidentTicket(req: AuthenticatedRequest, res: Respo
       attachments: ticketAttachments,
     })
 
-    const locationUserRecipients = await listLocationStaffRecipients(resident.locId)
+    const locationUserRecipients = await listLocationStaffRecipients(resident.locId, newTicket.departmentId)
     // Auto-assigned tickets reach staff as an Accept / Reject offer, so the Staff App skips its "View Ticket" popup
     const autoAssignSetting = await getAutoAssignSetting(resident.locId, newTicket.departmentId).catch(() => null)
     const isAutoAssign = Boolean(autoAssignSetting?.isEnabled)
@@ -915,7 +915,7 @@ export async function escalateTicket(req: AuthenticatedRequest, res: Response): 
         escalatedAt: ticket.escalatedAt,
       },
       // Property staff (web app admins and L3) need to see an escalation, not only those already on the ticket
-      extraRecipients: await listLocationStaffRecipients(ticket.locId),
+      extraRecipients: await listLocationStaffRecipients(ticket.locId, ticket.departmentId),
     })
 
     res.status(200).json({
