@@ -8,7 +8,8 @@ export const residentIdParamSchema = z.object({
 
 export const residentClinicalItemParamSchema = z.object({
   residentId: z.string().uuid('Valid resident ID is required'),
-  id: z.string().uuid('Valid record ID is required'),
+  // Clinical entry ids are client-supplied and may be legacy non-UUID strings; must fit CHAR(36).
+  id: z.string().trim().min(1, 'Valid record ID is required').max(36, 'Valid record ID is required'),
 })
 
 const todayYmdLocal = (): string => {
