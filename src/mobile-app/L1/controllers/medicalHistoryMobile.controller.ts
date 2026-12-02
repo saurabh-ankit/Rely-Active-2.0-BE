@@ -31,11 +31,20 @@ const formatDoctorName = (doctor?: ConsultantWithRelations['doctor']): string =>
 const isActiveMedication = (row: { isUntilDischarge: boolean; endDate: string | null }, today: string): boolean =>
   row.isUntilDischarge || (Boolean(row.endDate) && String(row.endDate).slice(0, 10) >= today)
 
-async function listDiagnosisDates(residentId: string): Promise<string[]> {
+async function listDiagnosisDates(residentId: string, familyMemberId: string | null): Promise<string[]> {
   const rows = (await Consultant.findAll({
     where: { residentId, status: DiagnosisStatus.COMPLETED, isDeleted: false },
     attributes: ['id'],
-    include: [{ model: DoctorAppointment, as: 'appointment', attributes: ['id', 'appointmentDate'], required: true }],
+    include: [
+      {
+        model: DoctorAppointment,
+        as: 'appointment',
+        attributes: ['id', 'appointmentDate'],
+        // Only visits for this person: the resident (null) or the signed-in family member.
+        where: { familyMemberId },
+        required: true,
+      },
+    ],
   })) as ConsultantWithRelations[]
 
   const dates = new Set<string>()
@@ -60,8 +69,8 @@ export async function getMyMedicalHistory(req: AuthenticatedRequest, res: Respon
     }
 
     const [chart, diagnosisDates] = await Promise.all([
-      getResidentClinicalChart(ctx.residentId),
-      listDiagnosisDates(ctx.residentId),
+      getResidentClinicalChart(ctx.residentId, ctx.familyMemberId),
+      listDiagnosisDates(ctx.residentId, ctx.familyMemberId),
     ])
 
     const seenVitalTypes = new Set<string>()
@@ -118,7 +127,7 @@ export async function getMyMedicalHistoryByDate(req: AuthenticatedRequest, res: 
           model: DoctorAppointment,
           as: 'appointment',
           attributes: ['id', 'appointmentDate', 'slotTimeRange', 'attendedAt'],
-          where: { appointmentDate: date, isDeleted: false },
+          where: { appointmentDate: date, familyMemberId: ctx.familyMemberId, isDeleted: false },
           required: true,
         },
         doctorInclude,

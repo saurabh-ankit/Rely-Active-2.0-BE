@@ -8,7 +8,7 @@ import type {
   UpdateResidentAllergyInput,
 } from '../validations/residentAllergy.validation.js'
 import { patchConsultantEntry } from './consultantEntry.service.js'
-import { formatAllergyRow, getClinicalResident } from './residentClinical.service.js'
+import { formatAllergyRow, getClinicalResident, appointmentFamilyMemberId } from './residentClinical.service.js'
 
 /**
  * Keep resident_allergies in sync with consultant.allergies JSON for an appointment.
@@ -22,6 +22,7 @@ export async function syncAppointmentAllergies(params: {
   transaction?: Transaction
 }): Promise<void> {
   const { residentId, locationId, appointmentId, allergies, userId, transaction } = params
+  const familyMemberId = await appointmentFamilyMemberId(appointmentId, transaction)
   const keepIds = new Set(allergies.map((a) => a.id))
 
   const existing = await ResidentAllergy.findAll({
@@ -42,6 +43,7 @@ export async function syncAppointmentAllergies(params: {
     const recordedAt = new Date(allergy.recordedAt)
     const payload = {
       residentId,
+      familyMemberId,
       locationId,
       appointmentId,
       name: allergy.name,
@@ -92,14 +94,16 @@ async function findResidentAllergy(residentId: string, id: string): Promise<Resi
 
 export async function createResidentAllergy(params: {
   residentId: string
+  familyMemberId?: string | null
   input: CreateResidentAllergyInput
   userId: string | null
 }) {
-  const { residentId, input, userId } = params
-  const resident = await getClinicalResident(residentId)
+  const { residentId, familyMemberId = null, input, userId } = params
+  const resident = await getClinicalResident(residentId, familyMemberId)
 
   const row = await ResidentAllergy.create({
     residentId,
+    familyMemberId,
     locationId: resident.locId,
     name: input.name.trim(),
     note: input.note?.trim() || null,

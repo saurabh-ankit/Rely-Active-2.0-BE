@@ -1,4 +1,4 @@
-import { Op, type Includeable, type WhereOptions } from 'sequelize'
+import { Op, type Includeable, type Transaction, type WhereOptions } from 'sequelize'
 import {
   Consultant,
   DoctorAppointment,
@@ -9,6 +9,7 @@ import {
   ResidentLabReport,
   ResidentMedication,
   Resident,
+  ResidentFamilyMember,
   ResidentVital,
   User,
   UserDetail,
@@ -44,9 +45,27 @@ function numOrNull(value: number | string | null | undefined): number | null {
 }
 
 /**
- * Resident a web clinical write applies to; rows inherit the resident's location.
+ * Who a clinical record is about. `residentId` is always the household (owner/tenant) record;
+ * `familyMemberId` names a family member of that household, or is null for the resident themselves.
  */
-export async function getClinicalResident(residentId: string): Promise<{ id: string; locId: string }> {
+export interface ClinicalSubject {
+  residentId: string
+  familyMemberId: string | null
+}
+
+/** Where clause for one person's clinical rows (`familyMemberId: null` matches the resident only). */
+export function subjectWhere(residentId: string, familyMemberId?: string | null) {
+  return { residentId, familyMemberId: familyMemberId ?? null }
+}
+
+/**
+ * Resident a web clinical write applies to; rows inherit the resident's location.
+ * With a familyMemberId, also checks the member belongs to this resident's household.
+ */
+export async function getClinicalResident(
+  residentId: string,
+  familyMemberId?: string | null,
+): Promise<{ id: string; locId: string; familyMemberId: string | null }> {
   const resident = await Resident.findOne({
     where: { id: residentId, isDeleted: false },
     attributes: ['id', 'locId'],
@@ -57,7 +76,34 @@ export async function getClinicalResident(residentId: string): Promise<{ id: str
   if (!resident.locId) {
     throw new HttpError(400, 'Resident is not assigned to a location')
   }
-  return { id: resident.id, locId: resident.locId }
+  if (familyMemberId) {
+    await assertFamilyMemberOf(residentId, familyMemberId)
+  }
+  return { id: resident.id, locId: resident.locId, familyMemberId: familyMemberId ?? null }
+}
+
+/** 404 unless the family member exists, is not deleted, and belongs to the resident's household. */
+export async function assertFamilyMemberOf(residentId: string, familyMemberId: string): Promise<void> {
+  const member = await ResidentFamilyMember.findOne({
+    where: { id: familyMemberId, residentId, isDeleted: false },
+    attributes: ['id'],
+  })
+  if (!member) {
+    throw new HttpError(404, 'Family member not found in this household')
+  }
+}
+
+/** The family member a doctor appointment is for (null = the resident), so synced rows land on that person. */
+export async function appointmentFamilyMemberId(
+  appointmentId: string,
+  transaction?: Transaction,
+): Promise<string | null> {
+  const appointment = await DoctorAppointment.findOne({
+    where: { id: appointmentId },
+    attributes: ['id', 'familyMemberId'],
+    ...(transaction ? { transaction } : {}),
+  })
+  return appointment?.familyMemberId ?? null
 }
 
 export function formatAllergyRow(row: ResidentAllergy) {
@@ -68,6 +114,7 @@ export function formatAllergyRow(row: ResidentAllergy) {
     note: data.note || null,
     recordedAt: toIso(data.recordedAt),
     residentId: data.residentId,
+    familyMemberId: data.familyMemberId ?? null,
     locationId: data.locationId,
     appointmentId: data.appointmentId || null,
     createdById: data.createdBy || null,
@@ -88,6 +135,7 @@ export function formatVitalRow(row: ResidentVital) {
     note: data.note || null,
     recordedAt: toIso(data.recordedAt),
     residentId: data.residentId,
+    familyMemberId: data.familyMemberId ?? null,
     locationId: data.locationId,
     appointmentId: data.appointmentId || null,
     createdById: data.createdBy || null,
@@ -112,6 +160,7 @@ export function formatMedicationRow(row: ResidentMedication | ResidentInsulin) {
     timings: Array.isArray(data.timings) ? data.timings : [],
     note: data.note || null,
     residentId: data.residentId,
+    familyMemberId: data.familyMemberId ?? null,
     locationId: data.locationId,
     appointmentId: data.appointmentId || null,
     createdById: data.createdBy || null,
@@ -126,6 +175,7 @@ export function formatLabReport(report: ResidentLabReport): Record<string, unkno
   return {
     id: report.id,
     residentId: report.residentId,
+    familyMemberId: report.familyMemberId ?? null,
     locationId: report.locationId,
     appointmentId: report.appointmentId,
     labTestSettingId: report.labTestSettingId,
@@ -168,32 +218,33 @@ export const labReportInclude: Includeable[] = [
  * Aggregates allergies / vitals / medications / insulin from dedicated tables,
  * completed doctor notes (text, attachments, voice notes) from consultants, and the current condition.
  */
-export async function getResidentClinicalChart(residentId: string) {
+export async function getResidentClinicalChart(residentId: string, familyMemberId: string | null = null) {
+  const who = subjectWhere(residentId, familyMemberId)
   // Dynamic imports avoid a static cycle with fluid/incident services (they use getClinicalResident).
   const [allergyRows, medicationRows, insulinRows, vitalRows, fluidBalances, incidents, consultants, currentCondition] =
     await Promise.all([
       ResidentAllergy.findAll({
-        where: { residentId, isDeleted: false },
+        where: { ...who, isDeleted: false },
         include: [userInclude('creator')],
         order: [['recordedAt', 'DESC']],
       }),
       ResidentMedication.findAll({
-        where: { residentId, isDeleted: false },
+        where: { ...who, isDeleted: false },
         include: [userInclude('creator'), medicationInventoryInclude],
         order: [['createdAt', 'DESC']],
       }),
       ResidentInsulin.findAll({
-        where: { residentId, isDeleted: false },
+        where: { ...who, isDeleted: false },
         include: [userInclude('creator'), medicationInventoryInclude],
         order: [['createdAt', 'DESC']],
       }),
       ResidentVital.findAll({
-        where: { residentId, isDeleted: false },
+        where: { ...who, isDeleted: false },
         include: [userInclude('creator')],
         order: [['recordedAt', 'DESC']],
       }),
-      import('./residentFluidBalance.service.js').then((m) => m.listResidentFluidBalances(residentId)),
-      import('./residentIncident.service.js').then((m) => m.listResidentIncidents(residentId)),
+      import('./residentFluidBalance.service.js').then((m) => m.listResidentFluidBalances(residentId, familyMemberId)),
+      import('./residentIncident.service.js').then((m) => m.listResidentIncidents(residentId, familyMemberId)),
       Consultant.findAll({
         where: { residentId, isDeleted: false, status: DiagnosisStatus.COMPLETED },
         include: [
@@ -205,15 +256,17 @@ export async function getResidentClinicalChart(residentId: string) {
             include: [{ model: UserDetail, as: 'profile', attributes: ['firstName', 'lastName'], required: false }],
           },
           {
+            // Doctor notes belong to whoever the appointment was for.
             model: DoctorAppointment,
             as: 'appointment',
-            attributes: ['id', 'appointmentDate'],
-            required: false,
+            attributes: ['id', 'appointmentDate', 'familyMemberId'],
+            where: { familyMemberId: familyMemberId ?? null },
+            required: true,
           },
         ],
         order: [['updatedAt', 'DESC']],
       }),
-      getResidentCurrentCondition(residentId),
+      getResidentCurrentCondition(residentId, familyMemberId),
     ])
 
   const allergies = allergyRows.map(formatAllergyRow)
@@ -256,9 +309,11 @@ export async function getResidentClinicalChart(residentId: string) {
  * all allergies, the latest reading per vital type, and only active medications / insulin.
  */
 export async function getResidentPreviousClinical(residentId: string, excludeAppointmentId: string) {
+  // The appointment says whose chart this is: the resident or one of their family members.
+  const familyMemberId = await appointmentFamilyMemberId(excludeAppointmentId)
   const previousRows: WhereOptions = {
     [Op.and]: [
-      { residentId, isDeleted: false },
+      { ...subjectWhere(residentId, familyMemberId), isDeleted: false },
       { [Op.or]: [{ appointmentId: null }, { appointmentId: { [Op.ne]: excludeAppointmentId } }] },
     ],
   }
@@ -306,9 +361,9 @@ export async function getResidentPreviousClinical(residentId: string, excludeApp
   }
 }
 
-export async function listResidentLabReportsForResident(residentId: string) {
+export async function listResidentLabReportsForResident(residentId: string, familyMemberId: string | null = null) {
   const rows = await ResidentLabReport.findAll({
-    where: { residentId, isDeleted: false },
+    where: { ...subjectWhere(residentId, familyMemberId), isDeleted: false },
     include: labReportInclude,
     order: [
       ['reportDate', 'DESC'],

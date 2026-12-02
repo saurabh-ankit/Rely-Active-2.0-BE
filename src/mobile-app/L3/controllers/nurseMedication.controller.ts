@@ -7,6 +7,7 @@ import {
   getMedicationTaskDetail,
   listMedicationTasks,
   type MedicationTaskScope,
+  careSubjectKey,
 } from '../../../services/medicationTask.service.js'
 import type {
   CancelMedicationTaskInput,
@@ -17,7 +18,9 @@ import type {
 } from '../../../validations/medicationTask.validation.js'
 import {
   getEmployeeActiveShifts,
+  NOT_ROSTERED_MESSAGE,
   getStaffCareTeamResidentIds,
+  getStaffCareTeamSubjects,
   getTodayDateStr,
   isAdminOrSuperAdmin,
   resolveUserLocationId,
@@ -50,13 +53,21 @@ export async function resolveScope(
   if (residentIds.length === 0) {
     return { scope: { residentIds, shifts: [] }, nurseId, emptyReason: 'No residents assigned to nurse care team' }
   }
-  if (!withShifts) return { scope: { residentIds, shifts: null }, nurseId, emptyReason: null }
+  // A household member's doses are only visible when that member is on the nurse's care team.
+  const subjectKeys = new Set(
+    (await getStaffCareTeamSubjects(nurseId, 'NURSE')).map((s) => careSubjectKey(s.residentId, s.familyMemberId)),
+  )
+  if (!withShifts) return { scope: { residentIds, shifts: null, subjectKeys }, nurseId, emptyReason: null }
 
   const shifts = await getEmployeeActiveShifts(nurseId, targetDate, locationId)
   if (shifts.length === 0) {
-    return { scope: { residentIds, shifts }, nurseId, emptyReason: 'No active shift scheduled for this date' }
+    return {
+      scope: { residentIds, shifts, subjectKeys },
+      nurseId,
+      emptyReason: NOT_ROSTERED_MESSAGE,
+    }
   }
-  return { scope: { residentIds, shifts }, nurseId, emptyReason: null }
+  return { scope: { residentIds, shifts, subjectKeys }, nurseId, emptyReason: null }
 }
 
 /**

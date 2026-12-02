@@ -5,6 +5,8 @@ import type { Resident } from './resident.model.js'
 
 export interface ResidentDocumentAttributes extends BaseAttributes {
   residentId: string
+  /** Family member the record is about; null = the resident themselves. */
+  familyMemberId?: string | null
   locationId: string
   name: string
   fileUrl: string
@@ -34,6 +36,7 @@ export class ResidentDocument
   implements ResidentDocumentAttributes
 {
   declare residentId: string
+  declare familyMemberId: string | null
   declare locationId: string
   declare name: string
   declare fileUrl: string
@@ -53,6 +56,11 @@ ResidentDocument.init(
       type: DataTypes.UUID,
       allowNull: false,
       comment: 'FK -> residents.id',
+    },
+    familyMemberId: {
+      type: DataTypes.UUID,
+      allowNull: true,
+      comment: 'FK -> resident_family_members.id; null = the resident themselves',
     },
     locationId: {
       type: DataTypes.UUID,

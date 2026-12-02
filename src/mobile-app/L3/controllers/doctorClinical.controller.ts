@@ -1,3 +1,4 @@
+import { familyMemberOf } from '../../../utils/clinicalSubject.util.js'
 import type { Response } from 'express'
 import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
 import { HttpError } from '../../../middlewares/error/http-error.js'
@@ -8,6 +9,7 @@ import {
   PropertyFloor,
   PropertyUnit,
   Resident,
+  ResidentFamilyMember,
 } from '../../../models/index.js'
 import { getResidentClinicalChart } from '../../../services/residentClinical.service.js'
 import { deleteResidentAllergy, updateResidentAllergy } from '../../../services/residentAllergy.service.js'
@@ -17,7 +19,12 @@ import { deleteResidentInsulin, updateResidentInsulin } from '../../../services/
 import type { UpdateResidentAllergyInput } from '../../../validations/residentAllergy.validation.js'
 import type { UpdateResidentVitalInput } from '../../../validations/residentVital.validation.js'
 import type { UpdateResidentMedicationInput } from '../../../validations/residentMedication.validation.js'
-import { getStaffCareTeamResidentIds, isAdminOrSuperAdmin } from './medical.controller.js'
+import {
+  getStaffCareTeamSubjects,
+  getTodayDateStr,
+  isAdminOrSuperAdmin,
+  rosterGateMessage,
+} from './medical.controller.js'
 
 function formatResidentProfile(resident: Resident) {
   const unit = resident.unit as
@@ -102,25 +109,39 @@ async function loadResidentWithUnit(residentId: string): Promise<Resident | null
 export async function assertDoctorClinicalAccess(
   req: AuthenticatedRequest,
   residentId: string,
+  familyMemberId: string | null = null,
 ): Promise<{ ok: true } | { ok: false; status: number; message: string }> {
   const doctorId = req.user?.id
   if (!doctorId) {
     return { ok: false, status: 401, message: 'Unauthorized' }
   }
 
+  if (familyMemberId) {
+    const member = await ResidentFamilyMember.findOne({
+      where: { id: familyMemberId, residentId, isDeleted: false },
+      attributes: ['id'],
+    })
+    if (!member) return { ok: false, status: 404, message: 'Family member not found in this household' }
+  }
+
   if (await isAdminOrSuperAdmin(req)) {
     return { ok: true }
   }
 
-  const careTeamIds = await getStaffCareTeamResidentIds(doctorId)
-  if (careTeamIds.includes(String(residentId))) {
-    return { ok: true }
+  // Care is per person: a family member's chart needs that member (not just the household) on the team.
+  const subjects = await getStaffCareTeamSubjects(doctorId)
+  if (subjects.some((s) => s.residentId === String(residentId) && s.familyMemberId === familyMemberId)) {
+    // In-house doctors reach their care team only on rostered days.
+    const resident = await Resident.findByPk(String(residentId), { attributes: ['locId'] })
+    const notRostered = await rosterGateMessage(doctorId, resident?.locId, getTodayDateStr())
+    if (!notRostered) return { ok: true }
   }
 
   const booking = await DoctorAppointment.findOne({
     where: {
       doctorId,
       residentId,
+      familyMemberId,
       isDeleted: false,
     },
     attributes: ['id'],
@@ -148,7 +169,7 @@ export async function getResidentClinical(req: AuthenticatedRequest, res: Respon
       return
     }
 
-    const access = await assertDoctorClinicalAccess(req, residentId)
+    const access = await assertDoctorClinicalAccess(req, residentId, familyMemberOf(res))
     if (!access.ok) {
       res.status(access.status).json({ success: false, message: access.message })
       return
@@ -160,13 +181,42 @@ export async function getResidentClinical(req: AuthenticatedRequest, res: Respon
       return
     }
 
-    const chart = await getResidentClinicalChart(residentId)
+    const familyMemberId = familyMemberOf(res)
+    const chart = await getResidentClinicalChart(residentId, familyMemberId)
+
+    // A family member's chart shows their own identity; the flat stays the household's.
+    let profile = {
+      ...formatResidentProfile(resident),
+      familyMemberId: null as string | null,
+      relation: null as string | null,
+      householdName: null as string | null,
+    }
+    if (familyMemberId) {
+      const fm = await ResidentFamilyMember.findOne({ where: { id: familyMemberId, residentId, isDeleted: false } })
+      if (fm) {
+        profile = {
+          ...profile,
+          familyMemberId: fm.id,
+          relation: fm.relation || null,
+          householdName: profile.fullName,
+          firstName: fm.firstName,
+          lastName: fm.lastName || '',
+          fullName: `${fm.firstName} ${fm.lastName || ''}`.trim(),
+          gender: fm.gender || null,
+          dob: fm.dob || null,
+          phone: fm.phone || null,
+          email: null,
+          bloodGroup: fm.bloodGroup || null,
+          photoUrl: fm.photoUrl || null,
+        }
+      }
+    }
 
     res.status(200).json({
       success: true,
       message: 'Resident clinical chart fetched successfully',
       data: {
-        profile: formatResidentProfile(resident),
+        profile,
         ...chart,
       },
     })
@@ -205,7 +255,7 @@ async function withDoctorClinicalItem(
 ): Promise<void> {
   try {
     const residentId = String(req.params.residentId)
-    const access = await assertDoctorClinicalAccess(req, residentId)
+    const access = await assertDoctorClinicalAccess(req, residentId, familyMemberOf(res))
     if (!access.ok) {
       res.status(access.status).json({ success: false, message: access.message })
       return

@@ -20,6 +20,8 @@ export interface MedicationTiming {
 
 export interface ResidentMedicationAttributes extends BaseAttributes {
   residentId: string
+  /** Family member the record is about; null = the resident themselves. */
+  familyMemberId?: string | null
   locationId: string
   appointmentId?: string | null
   inventoryItemId: string
@@ -52,6 +54,7 @@ export class ResidentMedication
   implements ResidentMedicationAttributes
 {
   declare residentId: string
+  declare familyMemberId: string | null
   declare locationId: string
   declare appointmentId: string | null
   declare inventoryItemId: string
@@ -77,6 +80,11 @@ ResidentMedication.init(
       type: DataTypes.UUID,
       allowNull: false,
       comment: 'FK -> residents.id',
+    },
+    familyMemberId: {
+      type: DataTypes.UUID,
+      allowNull: true,
+      comment: 'FK -> resident_family_members.id; null = the resident themselves',
     },
     locationId: {
       type: DataTypes.UUID,

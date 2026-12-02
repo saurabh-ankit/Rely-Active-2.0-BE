@@ -7,7 +7,12 @@ import type {
   UpdateResidentLabReportInput,
 } from '../validations/residentLabReport.validation.js'
 import { invoicedSourceIds } from './billing/invoicedSources.js'
-import { formatLabReport, getClinicalResident, labReportInclude } from './residentClinical.service.js'
+import {
+  appointmentFamilyMemberId,
+  formatLabReport,
+  getClinicalResident,
+  labReportInclude,
+} from './residentClinical.service.js'
 
 const REPORT_FOLDER = 'resident-lab-reports/reports'
 const RECEIPT_FOLDER = 'resident-lab-reports/receipts'
@@ -44,6 +49,7 @@ async function assertNotInvoiced(report: ResidentLabReport): Promise<void> {
 
 export async function createResidentLabReport(params: {
   residentId: string
+  familyMemberId?: string | null
   input: CreateResidentLabReportInput
   files: LabReportFiles
   userId: string | null
@@ -58,7 +64,11 @@ export async function createResidentLabReport(params: {
     throw new HttpError(400, 'Receipt file is required when already paid')
   }
 
-  const resident = await getClinicalResident(residentId)
+  // A report raised from a doctor visit belongs to whoever the visit was for.
+  const familyMemberId = input.appointmentId
+    ? await appointmentFamilyMemberId(input.appointmentId)
+    : (params.familyMemberId ?? null)
+  const resident = await getClinicalResident(residentId, familyMemberId)
   await assertActiveLabTest(input.labTestSettingId)
 
   const [reportUpload, receiptUpload] = await Promise.all([
@@ -68,6 +78,7 @@ export async function createResidentLabReport(params: {
 
   const report = await ResidentLabReport.create({
     residentId,
+    familyMemberId,
     locationId: input.locationId?.trim() || resident.locId,
     appointmentId: input.appointmentId || null,
     labTestSettingId: input.labTestSettingId,

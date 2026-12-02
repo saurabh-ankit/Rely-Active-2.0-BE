@@ -8,6 +8,8 @@ import type { User } from './user.model.js'
 
 export interface ResidentIncidentAttributes extends BaseAttributes {
   residentId: string
+  /** Family member the record is about; null = the resident themselves. */
+  familyMemberId?: string | null
   locationId: string
   incidentType: IncidentType
   severity: IncidentSeverity
@@ -28,6 +30,7 @@ export class ResidentIncident
   implements ResidentIncidentAttributes
 {
   declare residentId: string
+  declare familyMemberId: string | null
   declare locationId: string
   declare incidentType: IncidentType
   declare severity: IncidentSeverity
@@ -48,6 +51,11 @@ ResidentIncident.init(
       type: DataTypes.UUID,
       allowNull: false,
       comment: 'FK -> residents.id',
+    },
+    familyMemberId: {
+      type: DataTypes.UUID,
+      allowNull: true,
+      comment: 'FK -> resident_family_members.id; null = the resident themselves',
     },
     locationId: {
       type: DataTypes.UUID,

@@ -1,6 +1,5 @@
 import type { Response } from 'express'
-import { Op, Sequelize, type WhereOptions } from 'sequelize'
-import sequelize from '../../../config/db/index.js'
+import { Op } from 'sequelize'
 import { AppointmentStatus } from '../../../enums/appointment.enum.js'
 import { ShiftEmployeeDateStatus } from '../../../enums/roster.enum.js'
 import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
@@ -19,7 +18,7 @@ import {
   UserDetail,
 } from '../../../models/index.js'
 import { todayYmdLocal } from '../../../utils/roster.util.js'
-import { resolveUserLocationId } from './medical.controller.js'
+import { getStaffCareTeamSubjects, resolveUserLocationId } from './medical.controller.js'
 import { doctorConsultationFee } from '../../../services/billing/consultationFee.js'
 
 const ACTIVE_BOOKING_STATUSES = [AppointmentStatus.PENDING, AppointmentStatus.CONFIRMED, AppointmentStatus.ATTENDED]
@@ -196,23 +195,6 @@ function assignmentIncludeForLocation() {
       required: false,
     },
   ]
-}
-
-function buildUnitScopeWhere(assignment: AssignmentWithRelations): WhereOptions | null {
-  if (assignment.unitId) {
-    return { unitId: assignment.unitId }
-  }
-  if (assignment.floorId) {
-    return Sequelize.literal(
-      `EXISTS (SELECT 1 FROM property_units pu WHERE pu.id = Resident.unitId AND pu.floorId = ${sequelize.escape(assignment.floorId)} AND pu.isDeleted = false)`,
-    ) as unknown as WhereOptions
-  }
-  if (assignment.blockId) {
-    return Sequelize.literal(
-      `EXISTS (SELECT 1 FROM property_units pu JOIN property_floors pf ON pf.id = pu.floorId WHERE pu.id = Resident.unitId AND pf.blockId = ${sequelize.escape(assignment.blockId)} AND pu.isDeleted = false AND pf.isDeleted = false)`,
-    ) as unknown as WhereOptions
-  }
-  return null
 }
 
 async function loadDoctorShiftDate(
@@ -572,6 +554,43 @@ export async function getDoctorShiftBookings(req: AuthenticatedRequest, res: Res
  * GET /api/v1/mobile/l3/medical/doctor/shifts/:shiftEmployeeDateId/residents
  * Residents living in the shift assignment's tower/floor/flat scope (in-house).
  */
+/** Whether the resident's flat is inside the roster's tower / floor / flat (no place = everywhere). */
+function inAssignmentScope(
+  resident: Resident & { unit?: (PropertyUnit & { floor?: PropertyFloor | null }) | null },
+  assignment: AssignmentWithRelations,
+): boolean {
+  const unit = resident.unit
+  if (assignment.unitId) return resident.unitId === assignment.unitId
+  if (assignment.floorId) return unit?.floorId === assignment.floorId
+  if (assignment.blockId) return unit?.floor?.blockId === assignment.blockId
+  return true
+}
+
+/** One person on an in-house doctor's shift list (`id` is the household's resident id). */
+interface ShiftPerson {
+  id: string
+  familyMemberId: string | null
+  relation: string | null
+  householdName: string | null
+  firstName: string
+  lastName: string
+  fullName: string
+  phone: string | null
+  email: string | null
+  photoUrl: string | null
+  gender: string | null
+  dob: string | Date | null
+  unit: {
+    id: string
+    unitNumber: string
+    unitType: string | null | undefined
+    floorNumber: number | null
+    floorName: string | null
+    blockName: string | null
+  } | null
+  locationLabel: string | null
+}
+
 export async function getDoctorShiftResidents(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const doctorId = req.user?.id
@@ -608,118 +627,56 @@ export async function getDoctorShiftResidents(req: AuthenticatedRequest, res: Re
       return
     }
 
-    const scopeWhere = buildUnitScopeWhere(assignment)
-    const andConditions: WhereOptions[] = [{ isDeleted: false }, { isResiding: true }, { locId: locationId }]
-
-    if (scopeWhere) {
-      andConditions.push(scopeWhere)
-    } else {
-      // No unit hierarchy on assignment → empty list (visiting should use bookings)
-      res.status(200).json({
-        success: true,
-        message: 'Shift residents fetched successfully',
-        data: {
-          shift: {
-            shiftEmployeeDateId: shiftDate.id,
-            date: shiftDate.date,
-            status: shiftDate.status,
-            shiftName: assignment.shift?.name || 'Shift',
-            timeRange: resolveShiftTimeRange(assignment),
-            ...formatAssignmentLocation(assignment),
-          },
-          residents: [],
-          pagination: {
-            currentPage: 1,
-            totalPages: 1,
-            totalCount: 0,
-            limit,
-            hasNextPage: false,
-            hasPrevPage: false,
-          },
-        },
-      })
-      return
-    }
-
-    if (search) {
-      const escaped = sequelize.escape(`%${search}%`)
-      andConditions.push({
-        [Op.or]: [
-          { firstName: { [Op.like]: `%${search}%` } },
-          { lastName: { [Op.like]: `%${search}%` } },
-          { phone: { [Op.like]: `%${search}%` } },
-          { email: { [Op.like]: `%${search}%` } },
-          Sequelize.literal(
-            `EXISTS (SELECT 1 FROM property_units pu WHERE pu.id = Resident.unitId AND pu.unit_number LIKE ${escaped})`,
-          ),
-        ],
-      })
-    }
-
-    const where = { [Op.and]: andConditions }
-    const total = await Resident.count({ where })
-    const totalPages = Math.max(1, Math.ceil(total / limit) || 1)
-    const safePage = Math.min(page, totalPages)
-    const offset = (safePage - 1) * limit
-
-    const residents = await Resident.findAll({
-      where,
-      include: [
-        {
-          model: PropertyUnit,
-          as: 'unit',
-          attributes: ['id', 'unit_number', 'unit_type', 'floorId'],
+    // In-house doctors see the people on their care team (Shift & Roster → Manage residents) who
+    // live in this shift's tower / floor / flat.
+    const subjects = await getStaffCareTeamSubjects(doctorId, 'DOCTOR')
+    const residentIds = [...new Set(subjects.map((s) => s.residentId))]
+    const households = residentIds.length
+      ? await Resident.findAll({
+          where: { id: { [Op.in]: residentIds }, isDeleted: false, isResiding: true, locId: locationId },
           include: [
             {
-              model: PropertyFloor,
-              as: 'floor',
-              attributes: ['id', 'floor_number', 'floor_name', 'blockId', 'is_virtual'],
+              model: ResidentFamilyMember,
+              as: 'familyMembers',
+              required: false,
+              where: { isDeleted: false },
+            },
+            {
+              model: PropertyUnit,
+              as: 'unit',
+              attributes: ['id', 'unit_number', 'unit_type', 'floorId'],
               include: [
                 {
-                  model: PropertyBlock,
-                  as: 'block',
-                  attributes: ['id', 'block_name'],
+                  model: PropertyFloor,
+                  as: 'floor',
+                  attributes: ['id', 'floor_number', 'floor_name', 'blockId', 'is_virtual'],
+                  include: [{ model: PropertyBlock, as: 'block', attributes: ['id', 'block_name'], required: false }],
                   required: false,
                 },
               ],
               required: false,
             },
           ],
-          required: false,
-        },
-      ],
-      order: [
-        ['firstName', 'ASC'],
-        ['lastName', 'ASC'],
-      ],
-      limit,
-      offset,
-    })
+        })
+      : []
+    const byId = new Map(households.map((r) => [r.id, r]))
 
-    const formatted = residents.map((r) => {
-      const unit = r.unit as
-        | (PropertyUnit & {
-            floor?: (PropertyFloor & { block?: PropertyBlock | null }) | null
+    const people = subjects.flatMap((subject): ShiftPerson[] => {
+      const r = byId.get(subject.residentId) as
+        | (Resident & {
+            familyMembers?: ResidentFamilyMember[]
+            unit?: (PropertyUnit & { floor?: (PropertyFloor & { block?: PropertyBlock | null }) | null }) | null
           })
-        | null
         | undefined
-
+      if (!r || !inAssignmentScope(r, assignment)) return []
+      const unit = r.unit
       const unitParts = [
         unit?.floor?.block?.block_name || null,
         unit?.floor?.floor_name || (unit?.floor?.floor_number != null ? `Floor ${unit.floor.floor_number}` : null),
         unit?.unit_number || null,
       ].filter(Boolean)
-
-      return {
+      const base = {
         id: r.id,
-        firstName: r.firstName,
-        lastName: r.lastName || '',
-        fullName: `${r.firstName} ${r.lastName || ''}`.trim(),
-        phone: r.phone || null,
-        email: r.email || null,
-        photoUrl: r.photoUrl || null,
-        gender: r.gender || null,
-        dob: r.dob || null,
         unit: unit
           ? {
               id: unit.id,
@@ -732,7 +689,61 @@ export async function getDoctorShiftResidents(req: AuthenticatedRequest, res: Re
           : null,
         locationLabel: unitParts.length ? unitParts.join(' · ') : null,
       }
+      const householdName = `${r.firstName} ${r.lastName || ''}`.trim()
+      if (!subject.familyMemberId) {
+        return [
+          {
+            ...base,
+            familyMemberId: null,
+            relation: null,
+            householdName: null,
+            firstName: r.firstName,
+            lastName: r.lastName || '',
+            fullName: householdName,
+            phone: r.phone || null,
+            email: r.email || null,
+            photoUrl: r.photoUrl || null,
+            gender: r.gender || null,
+            dob: r.dob || null,
+          },
+        ]
+      }
+      const fm = (r.familyMembers || []).find((m) => m.id === subject.familyMemberId)
+      if (!fm || fm.isResiding === false) return []
+      return [
+        {
+          ...base,
+          familyMemberId: fm.id,
+          relation: fm.relation || null,
+          householdName,
+          firstName: fm.firstName,
+          lastName: fm.lastName || '',
+          fullName: `${fm.firstName} ${fm.lastName || ''}`.trim(),
+          phone: fm.phone || null,
+          email: null,
+          photoUrl: fm.photoUrl || null,
+          gender: fm.gender || null,
+          dob: fm.dob || null,
+        },
+      ]
     })
+
+    const q = search.toLowerCase()
+    const matching = (
+      q
+        ? people.filter(
+            (p) =>
+              p.fullName.toLowerCase().includes(q) ||
+              (p.phone || '').includes(q) ||
+              (p.unit?.unitNumber || '').toLowerCase().includes(q),
+          )
+        : people
+    ).sort((x, y) => x.fullName.localeCompare(y.fullName))
+
+    const total = matching.length
+    const totalPages = Math.max(1, Math.ceil(total / limit) || 1)
+    const safePage = Math.min(page, totalPages)
+    const formatted = matching.slice((safePage - 1) * limit, safePage * limit)
 
     const shift = assignment.shift
     const location = formatAssignmentLocation(assignment)
@@ -803,26 +814,35 @@ export async function ensureDoctorShiftAppointment(req: AuthenticatedRequest, re
       return
     }
 
-    const scopeWhere = buildUnitScopeWhere(assignment)
-    const andConditions: WhereOptions[] = [
-      { id: residentId },
-      { isDeleted: false },
-      { isResiding: true },
-      { locId: locationId },
-    ]
-    if (scopeWhere) {
-      andConditions.push(scopeWhere)
-    } else {
-      res.status(400).json({
-        success: false,
-        message: 'This shift has no unit assignment; use booked appointments instead',
-      })
+    // The visit is for one person: the resident, or a family member (?familyMemberId= / body).
+    const rawMember = (req.body?.familyMemberId ?? req.query.familyMemberId) as unknown
+    const familyMemberId = typeof rawMember === 'string' && rawMember.trim() ? rawMember.trim() : null
+
+    const resident = await Resident.findOne({
+      where: { id: residentId, isDeleted: false, isResiding: true, locId: locationId },
+    })
+    if (!resident) {
+      res.status(404).json({ success: false, message: 'Resident not found' })
       return
     }
 
-    const resident = await Resident.findOne({ where: { [Op.and]: andConditions } })
-    if (!resident) {
-      res.status(404).json({ success: false, message: 'Resident not found in this shift scope' })
+    const subjects = await getStaffCareTeamSubjects(doctorId, 'DOCTOR')
+    if (!subjects.some((s) => s.residentId === residentId && s.familyMemberId === familyMemberId)) {
+      res.status(403).json({ success: false, message: 'This person is not on your care team' })
+      return
+    }
+    const withUnit = await Resident.findByPk(residentId, {
+      include: [
+        {
+          model: PropertyUnit,
+          as: 'unit',
+          attributes: ['id', 'floorId'],
+          include: [{ model: PropertyFloor, as: 'floor', attributes: ['id', 'blockId'] }],
+        },
+      ],
+    })
+    if (!withUnit || !inAssignmentScope(withUnit, assignment)) {
+      res.status(403).json({ success: false, message: "This person is outside this shift's tower / floor / flat" })
       return
     }
 
@@ -830,6 +850,7 @@ export async function ensureDoctorShiftAppointment(req: AuthenticatedRequest, re
       where: {
         shiftEmployeeDateId,
         residentId,
+        familyMemberId,
         doctorId,
         locationId,
         isDeleted: false,
@@ -864,6 +885,7 @@ export async function ensureDoctorShiftAppointment(req: AuthenticatedRequest, re
       locationId,
       shiftEmployeeDateId,
       residentId,
+      familyMemberId,
       doctorId,
       appointmentDate: shiftDate.date,
       slotTimeRange: timeRange,

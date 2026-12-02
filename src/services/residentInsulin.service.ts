@@ -8,7 +8,7 @@ import type {
   UpdateResidentMedicationInput,
 } from '../validations/residentMedication.validation.js'
 import { patchConsultantEntry } from './consultantEntry.service.js'
-import { formatMedicationRow, getClinicalResident } from './residentClinical.service.js'
+import { formatMedicationRow, getClinicalResident, appointmentFamilyMemberId } from './residentClinical.service.js'
 import {
   type MedicationValues,
   resolveMedicationValues,
@@ -30,6 +30,7 @@ export async function syncAppointmentInsulin(params: {
   transaction?: Transaction
 }): Promise<void> {
   const { residentId, locationId, appointmentId, insulin, userId, transaction } = params
+  const familyMemberId = await appointmentFamilyMemberId(appointmentId, transaction)
   const keepIds = new Set(insulin.map((m) => m.id))
 
   const existing = await ResidentInsulin.findAll({
@@ -49,6 +50,7 @@ export async function syncAppointmentInsulin(params: {
   for (const entry of insulin) {
     const payload = {
       residentId,
+      familyMemberId,
       locationId,
       appointmentId,
       inventoryItemId: entry.inventoryItemId,
@@ -106,11 +108,12 @@ async function findResidentInsulin(residentId: string, id: string): Promise<Resi
 
 export async function createResidentInsulin(params: {
   residentId: string
+  familyMemberId?: string | null
   input: CreateResidentMedicationInput
   userId: string | null
 }) {
-  const { residentId, input, userId } = params
-  const resident = await getClinicalResident(residentId)
+  const { residentId, familyMemberId = null, input, userId } = params
+  const resident = await getClinicalResident(residentId, familyMemberId)
   const values = await resolveMedicationValues({
     locationId: resident.locId,
     input,
@@ -120,6 +123,7 @@ export async function createResidentInsulin(params: {
 
   const row = await ResidentInsulin.create({
     residentId,
+    familyMemberId,
     locationId: resident.locId,
     ...values,
     isActive: true,

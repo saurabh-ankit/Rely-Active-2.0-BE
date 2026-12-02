@@ -1,3 +1,4 @@
+import { captureFamilyMember } from '../../../utils/clinicalSubject.util.js'
 import { Router, type NextFunction, type Request, type Response } from 'express'
 import multer from 'multer'
 import { authenticate } from '../../../middlewares/authenticate.js'
@@ -180,6 +181,8 @@ function handleIncidentUpload(req: Request, res: Response, next: NextFunction): 
 
 // Require authentication for L3 medical staff endpoints
 router.use(authenticate)
+// `?familyMemberId=` scopes resident clinical routes to one family member of the household.
+router.use(captureFamilyMember)
 
 // ── Nurse Endpoints ──────────────────────────────────────────────────────────
 router.get('/nurse/tasks', validateQuery(listNurseTasksQuerySchema), getNurseTasks)

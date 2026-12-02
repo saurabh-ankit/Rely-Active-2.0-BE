@@ -220,6 +220,10 @@ export const updateEmployeeShiftSchema = z
     floorId: optionalLocationRef,
     amenityId: amenityRef,
     slotTimeRange: slotTimeRangeSchema,
+    /** Several places: the edit applies to the roster's whole group (one row per place). */
+    blockIds: optionalUuidList,
+    floorIds: optionalUuidList,
+    unitIds: optionalUuidList,
   })
   .superRefine((data, ctx) => {
     const hasArea = data.areaId && data.areaId !== 'none'

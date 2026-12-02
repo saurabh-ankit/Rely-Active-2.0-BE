@@ -4,6 +4,7 @@ export function formatResidentDocument(doc: ResidentDocument): Record<string, un
   return {
     id: doc.id,
     residentId: doc.residentId,
+    familyMemberId: doc.familyMemberId ?? null,
     locationId: doc.locationId,
     name: doc.name,
     fileUrl: doc.fileUrl,
@@ -16,9 +17,9 @@ export function formatResidentDocument(doc: ResidentDocument): Record<string, un
   }
 }
 
-export async function listResidentDocumentsForResident(residentId: string) {
+export async function listResidentDocumentsForResident(residentId: string, familyMemberId: string | null = null) {
   const rows = await ResidentDocument.findAll({
-    where: { residentId, isDeleted: false },
+    where: { residentId, familyMemberId, isDeleted: false },
     order: [['createdAt', 'DESC']],
   })
   return rows.map(formatResidentDocument)

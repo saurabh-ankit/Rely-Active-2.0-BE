@@ -1,8 +1,10 @@
+import { familyMemberOf } from '../../../utils/clinicalSubject.util.js'
 import type { Request, Response } from 'express'
 import { Op, Sequelize, type WhereOptions } from 'sequelize'
 import sequelize from '../../../config/db/index.js'
 import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
 import { ShiftEmployeeDateStatus } from '../../../enums/roster.enum.js'
+import { resolveResidentCareRole } from '../../../utils/residentCareRole.util.js'
 import {
   CareTask,
   CareTaskAssignment,
@@ -87,7 +89,44 @@ export async function isAdminOrSuperAdmin(authReq: AuthenticatedRequest): Promis
 }
 
 /**
+ * Exact people on a Doctor's or Nurse's care team: the resident (`familyMemberId` null) or one
+ * family member of their household. Only people who live in the flat are returned.
+ */
+export async function getStaffCareTeamSubjects(
+  userId: string,
+  role?: 'DOCTOR' | 'NURSE',
+): Promise<Array<{ residentId: string; familyMemberId: string | null }>> {
+  const rows = await ResidentCareTeam.findAll({
+    where: { userId, isActive: true, isDeleted: false, ...(role ? { role } : {}) },
+    attributes: ['residentId', 'familyMemberId'],
+    include: [
+      {
+        model: Resident,
+        as: 'resident',
+        attributes: ['id', 'isResiding'],
+        where: { isDeleted: false },
+        required: true,
+      },
+      {
+        model: ResidentFamilyMember,
+        as: 'familyMember',
+        attributes: ['id', 'isResiding', 'isDeleted'],
+        required: false,
+      },
+    ],
+  })
+  return rows
+    .filter((r) =>
+      r.familyMemberId
+        ? !!r.familyMember && !r.familyMember.isDeleted && r.familyMember.isResiding !== false
+        : !!r.resident?.isResiding,
+    )
+    .map((r) => ({ residentId: r.residentId, familyMemberId: r.familyMemberId ?? null }))
+}
+
+/**
  * Resolves active resident IDs assigned to a Doctor or Nurse via ResidentCareTeam.
+ * These are households; use getStaffCareTeamSubjects for the exact people.
  */
 export async function getStaffCareTeamResidentIds(userId: string, role?: 'DOCTOR' | 'NURSE'): Promise<string[]> {
   const where: WhereOptions = {
@@ -257,6 +296,55 @@ export async function getEmployeeActiveShifts(
   }
 
   return activeScopes
+}
+
+export const NOT_ROSTERED_MESSAGE = "You're not rostered today"
+
+/**
+ * Nurses and in-house doctors see their care team only on days they are rostered (not on a day off
+ * or absent); callers then narrow to the roster's tower / floor / flat with shiftScopeWhere /
+ * doesResidentMatchShiftScope. Returns null when access is fine, or the message to show.
+ * Visiting doctors (and other staff) have no roster requirement.
+ */
+export async function rosterGateMessage(
+  staffId: string,
+  locationId: string | null | undefined,
+  dateStr: string,
+): Promise<string | null> {
+  if (!locationId || locationId === 'all' || locationId === 'global') return null
+  const careRole = await resolveResidentCareRole(staffId, locationId)
+  if (!careRole) return null
+  const shifts = await getEmployeeActiveShifts(staffId, dateStr, locationId)
+  return shifts.length > 0 ? null : NOT_ROSTERED_MESSAGE
+}
+
+/**
+ * Resident `where` for the towers / floors / flats of the given shifts (OR of them), or null when
+ * none of the shifts is limited to a place.
+ */
+export function shiftScopeWhere(shifts: EmployeeShiftScope[]): WhereOptions | null {
+  const ors: WhereOptions[] = []
+  for (const shift of shifts) {
+    if (shift.unitId) {
+      ors.push({ unitId: shift.unitId })
+    } else if (shift.floorId) {
+      ors.push(
+        Sequelize.literal(
+          `EXISTS (SELECT 1 FROM property_units pu WHERE pu.id = Resident.unitId AND pu.floorId = ${sequelize.escape(shift.floorId)})`,
+        ),
+      )
+    } else if (shift.blockId) {
+      ors.push(
+        Sequelize.literal(
+          `EXISTS (SELECT 1 FROM property_units pu JOIN property_floors pf ON pf.id = pu.floorId WHERE pu.id = Resident.unitId AND pf.blockId = ${sequelize.escape(shift.blockId)})`,
+        ),
+      )
+    } else {
+      // A shift without a place covers the whole property.
+      return null
+    }
+  }
+  return ors.length ? { [Op.or]: ors } : null
 }
 
 /**
@@ -454,10 +542,16 @@ async function listCareTeamResidents(req: Request, res: Response, role: 'DOCTOR'
       andConditions.push({ locId })
     }
 
+    // Exact people on the staff member's care team (null = admin: everyone who lives here).
+    let careTeamSubjectKeys: Set<string> | null = null
+
     if (!isAdmin) {
       const staffIdParam = role === 'NURSE' ? req.query.nurseId : req.query.doctorId
       const targetStaffId = (staffIdParam as string) || authReq.user?.id || null
       if (targetStaffId) {
+        careTeamSubjectKeys = new Set(
+          (await getStaffCareTeamSubjects(targetStaffId, role)).map((s) => `${s.residentId}:${s.familyMemberId ?? ''}`),
+        )
         // 1. Resident Care Team Filter
         const careTeamResidentIds = await getStaffCareTeamResidentIds(targetStaffId, role)
         if (careTeamResidentIds.length === 0) {
@@ -481,35 +575,25 @@ async function listCareTeamResidents(req: Request, res: Response, role: 'DOCTOR'
 
         andConditions.push({ id: { [Op.in]: careTeamResidentIds } })
 
-        // 2. Shift & Roster Filter
-        const todayStr = getTodayDateStr()
+        // 2. Roster: nurses and in-house doctors see their care team only on rostered days, and only
+        //    the people living in the roster's tower / floor / flat.
         const targetDateStr =
-          typeof req.query.targetDate === 'string' && req.query.targetDate ? req.query.targetDate : todayStr
-        const staffShifts = await getEmployeeActiveShifts(targetStaffId, targetDateStr, locId)
-
-        if (staffShifts.length > 0) {
-          const shiftOrConditions: WhereOptions[] = []
-          for (const shift of staffShifts) {
-            if (shift.unitId) {
-              shiftOrConditions.push({ unitId: shift.unitId })
-            } else if (shift.floorId) {
-              shiftOrConditions.push(
-                Sequelize.literal(
-                  `EXISTS (SELECT 1 FROM property_units pu WHERE pu.id = Resident.unitId AND pu.floorId = ${sequelize.escape(shift.floorId)})`,
-                ),
-              )
-            } else if (shift.blockId) {
-              shiftOrConditions.push(
-                Sequelize.literal(
-                  `EXISTS (SELECT 1 FROM property_units pu JOIN property_floors pf ON pf.id = pu.floorId WHERE pu.id = Resident.unitId AND pf.blockId = ${sequelize.escape(shift.blockId)})`,
-                ),
-              )
-            }
-          }
-          if (shiftOrConditions.length > 0) {
-            andConditions.push({ [Op.or]: shiftOrConditions })
-          }
+          typeof req.query.targetDate === 'string' && req.query.targetDate ? req.query.targetDate : getTodayDateStr()
+        const notRostered = await rosterGateMessage(targetStaffId, locId, targetDateStr)
+        if (notRostered) {
+          res.status(200).json({
+            success: true,
+            message: notRostered,
+            notRostered: true,
+            data: [],
+            pagination: { page: 1, limit: 10, total: 0, totalPages: 1, hasNextPage: false, hasPrevPage: false },
+            total: 0,
+            locationId: locId,
+          })
+          return
         }
+        const scope = shiftScopeWhere(await getEmployeeActiveShifts(targetStaffId, targetDateStr, locId))
+        if (scope) andConditions.push(scope)
       }
     }
 
@@ -579,7 +663,25 @@ async function listCareTeamResidents(req: Request, res: Response, role: 'DOCTOR'
           model: CareTaskAssignment,
           as: 'careTaskAssignments',
           where: { isDeleted: false, status: 'ACTIVE', isStopped: false },
-          attributes: ['id'],
+          attributes: ['id', 'familyMemberId'],
+          required: false,
+        },
+        {
+          model: ResidentFamilyMember,
+          as: 'familyMembers',
+          where: { isDeleted: false },
+          attributes: [
+            'id',
+            'firstName',
+            'lastName',
+            'relation',
+            'gender',
+            'dob',
+            'phone',
+            'bloodGroup',
+            'photoUrl',
+            'isResiding',
+          ],
           required: false,
         },
       ],
@@ -588,9 +690,11 @@ async function listCareTeamResidents(req: Request, res: Response, role: 'DOCTOR'
         ['lastName', 'ASC'],
       ],
       ...(isAll ? {} : { limit, offset }),
+      // Two hasMany includes with limit: keep the LIMIT on residents, not the joined rows.
+      subQuery: !isAll,
     })
 
-    const formattedResidents = residents.map((r) => {
+    const householdRows = residents.map((r) => {
       const unit = r.unit as
         | (PropertyUnit & {
             floor?: (PropertyFloor & { block?: PropertyBlock | null }) | null
@@ -642,10 +746,55 @@ async function listCareTeamResidents(req: Request, res: Response, role: 'DOCTOR'
       }
     })
 
+    // One row per person: the resident, then each family member living in the flat. Care is per person,
+    // so staff only see the people on their own care team. `id` stays the household's resident id;
+    // `familyMemberId` says which family member a row is (null = the resident).
+    const formattedResidents = householdRows.flatMap((row, index) => {
+      const r = residents[index]!
+      const tasks = (r.careTaskAssignments || []) as unknown as Array<{ id: string; familyMemberId: string | null }>
+      const visible = (familyMemberId: string | null) =>
+        !careTeamSubjectKeys || careTeamSubjectKeys.has(`${r.id}:${familyMemberId ?? ''}`)
+      const people = []
+      if (visible(null)) {
+        people.push({
+          ...row,
+          familyMemberId: null,
+          relation: null,
+          activeTasksCount: tasks.filter((t) => !t.familyMemberId).length,
+        })
+      }
+      for (const fm of r.familyMembers || []) {
+        if (fm.isResiding === false || !visible(fm.id)) continue
+        people.push({
+          ...row,
+          familyMemberId: fm.id,
+          relation: fm.relation || null,
+          householdName: row.fullName,
+          firstName: fm.firstName,
+          lastName: fm.lastName || '',
+          fullName: `${fm.firstName} ${fm.lastName || ''}`.trim(),
+          gender: fm.gender || null,
+          dob: fm.dob || null,
+          phone: fm.phone || null,
+          email: null,
+          bloodGroup: fm.bloodGroup || null,
+          photoUrl: fm.photoUrl || null,
+          carePackage: null,
+          activeTasksCount: tasks.filter((t) => t.familyMemberId === fm.id).length,
+        })
+      }
+      return people
+    })
+
+    // Pages are whole households, but each family member is their own row: with `limit=all` the
+    // total is the number of people listed, so "3 residents" matches the 3 cards shown.
+    const peopleTotal = isAll ? formattedResidents.length : total
+
     const paginationData = {
       page: safePage,
-      limit: isAll ? total : limit,
-      total,
+      limit: isAll ? formattedResidents.length : limit,
+      total: peopleTotal,
+      householdTotal: total,
       totalPages,
       hasNextPage: safePage < totalPages,
       hasPrevPage: safePage > 1,
@@ -656,7 +805,7 @@ async function listCareTeamResidents(req: Request, res: Response, role: 'DOCTOR'
       message: 'Location residents fetched successfully',
       data: formattedResidents,
       pagination: paginationData,
-      total,
+      total: peopleTotal,
       locationId: locId,
     })
   } catch (error) {
@@ -777,12 +926,20 @@ export async function getDoctorResidentDetails(req: Request, res: Response): Pro
     const authReq = req as AuthenticatedRequest
     const isAdmin = await isAdminOrSuperAdmin(authReq)
 
+    // `?familyMemberId=`: the profile of that family member of the household.
+    const familyMemberId = familyMemberOf(res)
+    const member = familyMemberId ? (resident.familyMembers || []).find((fm) => fm.id === familyMemberId) : null
+    if (familyMemberId && !member) {
+      res.status(404).json({ success: false, message: 'Family member not found in this household' })
+      return
+    }
+
     if (!isAdmin) {
       const targetStaffId = (req.query.doctorId as string) || (req.query.nurseId as string) || authReq.user?.id || null
       if (targetStaffId) {
-        const careTeamResidentIds = await getStaffCareTeamResidentIds(targetStaffId)
+        const subjects = await getStaffCareTeamSubjects(targetStaffId)
         const residentIdStr = String(id)
-        if (!careTeamResidentIds.includes(residentIdStr)) {
+        if (!subjects.some((s) => s.residentId === residentIdStr && s.familyMemberId === familyMemberId)) {
           res.status(403).json({
             success: false,
             message: 'Resident is not assigned to your care team',
@@ -790,20 +947,17 @@ export async function getDoctorResidentDetails(req: Request, res: Response): Pro
           return
         }
 
-        const todayStr = getTodayDateStr()
         const targetDateStr =
-          typeof req.query.targetDate === 'string' && req.query.targetDate ? req.query.targetDate : todayStr
+          typeof req.query.targetDate === 'string' && req.query.targetDate ? req.query.targetDate : getTodayDateStr()
+        const notRostered = await rosterGateMessage(targetStaffId, resident.locId, targetDateStr)
+        if (notRostered) {
+          res.status(403).json({ success: false, message: notRostered })
+          return
+        }
         const staffShifts = await getEmployeeActiveShifts(targetStaffId, targetDateStr, resident.locId)
-
-        if (staffShifts.length > 0) {
-          const matchesAnyShift = staffShifts.some((s) => doesResidentMatchShiftScope(resident, s))
-          if (!matchesAnyShift) {
-            res.status(403).json({
-              success: false,
-              message: 'Resident is outside your assigned shift area for today',
-            })
-            return
-          }
+        if (staffShifts.length > 0 && !staffShifts.some((s) => doesResidentMatchShiftScope(resident, s))) {
+          res.status(403).json({ success: false, message: 'Resident is outside your assigned shift area for today' })
+          return
         }
       }
     }
@@ -818,6 +972,7 @@ export async function getDoctorResidentDetails(req: Request, res: Response): Pro
     const activeTasksCount = await CareTaskAssignment.count({
       where: {
         residentId: id,
+        familyMemberId,
         isDeleted: false,
         status: 'ACTIVE',
         isStopped: false,
@@ -897,10 +1052,32 @@ export async function getDoctorResidentDetails(req: Request, res: Response): Pro
       },
     }
 
+    // A family member's profile: their own identity, sharing the household's flat and property.
+    const data = member
+      ? {
+          ...formattedResident,
+          familyMemberId: member.id,
+          relation: member.relation || null,
+          householdName: formattedResident.fullName,
+          firstName: member.firstName,
+          lastName: member.lastName || '',
+          fullName: `${member.firstName} ${member.lastName || ''}`.trim(),
+          gender: member.gender || 'Not specified',
+          dob: member.dob || null,
+          phone: member.phone || null,
+          email: member.email || null,
+          bloodGroup: member.bloodGroup || 'Not specified',
+          photoUrl: member.photoUrl || null,
+          isResiding: member.isResiding !== false,
+          carePackage: null,
+          activeSubscription: null,
+        }
+      : { ...formattedResident, familyMemberId: null, relation: null }
+
     res.status(200).json({
       success: true,
       message: 'Resident details fetched successfully',
-      data: formattedResident,
+      data,
     })
   } catch (error) {
     console.error('Error fetching resident details:', error)
@@ -936,12 +1113,22 @@ export async function getDoctorResidentCareTasks(req: Request, res: Response): P
     if (!isAdmin) {
       const targetStaffId = (req.query.doctorId as string) || (req.query.nurseId as string) || authReq.user?.id || null
       if (targetStaffId) {
-        const careTeamResidentIds = await getStaffCareTeamResidentIds(targetStaffId)
-        if (!careTeamResidentIds.includes(residentId)) {
+        const familyMemberId = familyMemberOf(res)
+        const subjects = await getStaffCareTeamSubjects(targetStaffId)
+        if (!subjects.some((s) => s.residentId === residentId && s.familyMemberId === familyMemberId)) {
           res.status(403).json({
             success: false,
             message: 'Resident is not assigned to your care team',
           })
+          return
+        }
+        const notRostered = await rosterGateMessage(
+          targetStaffId,
+          await resolveUserLocationId(authReq),
+          typeof req.query.targetDate === 'string' && req.query.targetDate ? req.query.targetDate : getTodayDateStr(),
+        )
+        if (notRostered) {
+          res.status(403).json({ success: false, message: notRostered })
           return
         }
       }
@@ -963,6 +1150,8 @@ export async function getDoctorResidentCareTasks(req: Request, res: Response): P
     const assignments = await CareTaskAssignment.findAll({
       where: {
         residentId,
+        // Care tasks are per person: the resident (no ?familyMemberId) or that family member.
+        familyMemberId: familyMemberOf(res),
         isDeleted: false,
         status: 'ACTIVE',
         isStopped: false,

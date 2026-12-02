@@ -88,8 +88,9 @@ export async function getMyCareTeam(req: AuthenticatedRequest, res: Response): P
       return
     }
 
+    // Care is per person: a family member sees their own care team, not the resident's.
     const assigned = await ResidentCareTeam.findAll({
-      where: { residentId: resident.id, isDeleted: false },
+      where: { residentId: resident.id, familyMemberId: household.familyMemberId, isDeleted: false },
       include: [{ model: User, as: 'user', include: staffInclude(resident.locId) }],
       order: [['createdAt', 'ASC']],
     })

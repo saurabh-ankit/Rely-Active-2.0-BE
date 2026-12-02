@@ -1,6 +1,6 @@
 import { Op, QueryTypes } from 'sequelize'
 import sequelize from '../config/db/index.js'
-import { Consultant, ResidentConditionLog, User, UserDetail } from '../models/index.js'
+import { Consultant, DoctorAppointment, ResidentConditionLog, User, UserDetail } from '../models/index.js'
 import { CareLevel, ResidentStatus } from '../enums/resident.enum.js'
 import { DiagnosisCondition, DiagnosisStatus } from '../enums/diagnosis.enum.js'
 
@@ -38,10 +38,13 @@ function toIso(value: Date | string): string {
  * The resident's condition as of now: whichever is newer of the latest manual change
  * from the web and the latest completed doctor visit that recorded a condition.
  */
-export async function getResidentCurrentCondition(residentId: string): Promise<ResidentCurrentCondition | null> {
+export async function getResidentCurrentCondition(
+  residentId: string,
+  familyMemberId: string | null = null,
+): Promise<ResidentCurrentCondition | null> {
   const [log, consultant] = await Promise.all([
     ResidentConditionLog.findOne({
-      where: { residentId, isDeleted: false },
+      where: { residentId, familyMemberId, isDeleted: false },
       include: [userInclude('creator')],
       order: [['createdAt', 'DESC']],
     }),
@@ -52,7 +55,11 @@ export async function getResidentCurrentCondition(residentId: string): Promise<R
         status: DiagnosisStatus.COMPLETED,
         condition: { [Op.ne]: null },
       },
-      include: [userInclude('doctor')],
+      include: [
+        userInclude('doctor'),
+        // A doctor visit's condition belongs to whoever the appointment was for.
+        { model: DoctorAppointment, as: 'appointment', attributes: [], where: { familyMemberId }, required: true },
+      ],
       order: [
         ['completedAt', 'DESC'],
         ['updatedAt', 'DESC'],
@@ -119,21 +126,22 @@ export async function listCriticalResidentIds(options: {
         SELECT residentId, \`condition\`, createdAt,
           ROW_NUMBER() OVER (PARTITION BY residentId ORDER BY createdAt DESC) AS rn
         FROM resident_condition_logs
-        WHERE isDeleted = 0
+        WHERE isDeleted = 0 AND familyMemberId IS NULL
       ) m
       WHERE m.rn = 1
     ) manual_log ON manual_log.residentId = r.id  -- not "manual": a reserved word in MySQL 8.4+
     LEFT JOIN (
       SELECT residentId, \`condition\`, updatedAt
       FROM (
-        SELECT residentId, \`condition\`,
-          COALESCE(completedAt, updatedAt) AS updatedAt,
+        SELECT c.residentId, c.\`condition\`,
+          COALESCE(c.completedAt, c.updatedAt) AS updatedAt,
           ROW_NUMBER() OVER (
-            PARTITION BY residentId
-            ORDER BY COALESCE(completedAt, updatedAt) DESC, updatedAt DESC
+            PARTITION BY c.residentId
+            ORDER BY COALESCE(c.completedAt, c.updatedAt) DESC, c.updatedAt DESC
           ) AS rn
-        FROM consultants
-        WHERE isDeleted = 0 AND status = :completed AND \`condition\` IS NOT NULL
+        FROM consultants c
+        JOIN doctor_appointments da ON da.id = c.appointmentId AND da.familyMemberId IS NULL
+        WHERE c.isDeleted = 0 AND c.status = :completed AND c.\`condition\` IS NOT NULL
       ) d
       WHERE d.rn = 1
     ) doctor ON doctor.residentId = r.id

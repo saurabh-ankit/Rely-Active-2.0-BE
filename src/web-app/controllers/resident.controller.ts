@@ -1,3 +1,4 @@
+import { familyMemberOf } from '../../utils/clinicalSubject.util.js'
 import type { Request, Response } from 'express'
 import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
 import bcrypt from 'bcryptjs'
@@ -1649,6 +1650,24 @@ export async function getResidentBillingData(req: Request, res: Response): Promi
  * GET /residents/:residentId/clinical
  * Allergies, vitals, medications, insulin and completed doctor notes for a resident.
  */
+/**
+ * The family member a clinical request is about (`?familyMemberId=`), checked against the household.
+ * Returns null for the resident themselves, or undefined after sending a 404.
+ */
+async function resolveFamilyMember(res: Response, residentId: string): Promise<string | null | undefined> {
+  const familyMemberId = familyMemberOf(res)
+  if (!familyMemberId) return null
+  const member = await ResidentFamilyMember.findOne({
+    where: { id: familyMemberId, residentId, isDeleted: false },
+    attributes: ['id', 'isResiding'],
+  })
+  if (!member) {
+    res.status(404).json({ success: false, message: 'Family member not found in this household' })
+    return undefined
+  }
+  return familyMemberId
+}
+
 export async function getResidentClinicalData(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const residentId = String(req.params.residentId || '').trim()
@@ -1658,7 +1677,10 @@ export async function getResidentClinicalData(req: AuthenticatedRequest, res: Re
       return
     }
 
-    const data = await getResidentClinicalChart(residentId)
+    const familyMemberId = await resolveFamilyMember(res, residentId)
+    if (familyMemberId === undefined) return
+
+    const data = await getResidentClinicalChart(residentId, familyMemberId)
     res.status(200).json({ success: true, message: 'Resident clinical chart fetched successfully', data })
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Failed to fetch resident clinical chart'
@@ -1686,11 +1708,15 @@ export async function updateResidentCondition(req: AuthenticatedRequest, res: Re
       return
     }
 
+    const familyMemberId = await resolveFamilyMember(res, residentId)
+    if (familyMemberId === undefined) return
+
     const input = req.body as UpdateResidentConditionInput
     const createdBy = req.user?.id ?? null
 
     await ResidentConditionLog.create({
       residentId,
+      familyMemberId,
       locationId: resident.locId,
       condition: input.condition,
       note: input.note?.trim() || null,
@@ -1699,7 +1725,7 @@ export async function updateResidentCondition(req: AuthenticatedRequest, res: Re
       updatedBy: createdBy,
     })
 
-    const data = await getResidentCurrentCondition(residentId)
+    const data = await getResidentCurrentCondition(residentId, familyMemberId)
     res.status(201).json({ success: true, message: 'Resident condition updated successfully', data })
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Failed to update resident condition'
@@ -1719,7 +1745,10 @@ export async function getResidentLabReports(req: AuthenticatedRequest, res: Resp
       return
     }
 
-    const data = await listResidentLabReportsForResident(residentId)
+    const familyMemberId = await resolveFamilyMember(res, residentId)
+    if (familyMemberId === undefined) return
+
+    const data = await listResidentLabReportsForResident(residentId, familyMemberId)
     res.status(200).json({ success: true, message: 'Lab reports fetched successfully', data })
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Failed to fetch lab reports'
@@ -1739,7 +1768,10 @@ export async function getResidentDocuments(req: AuthenticatedRequest, res: Respo
       return
     }
 
-    const data = await listResidentDocumentsForResident(residentId)
+    const familyMemberId = await resolveFamilyMember(res, residentId)
+    if (familyMemberId === undefined) return
+
+    const data = await listResidentDocumentsForResident(residentId, familyMemberId)
     res.status(200).json({ success: true, message: 'Resident documents fetched successfully', data })
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Failed to fetch resident documents'
@@ -1774,12 +1806,16 @@ export async function createResidentDocument(req: AuthenticatedRequest, res: Res
       return
     }
 
+    const familyMemberId = await resolveFamilyMember(res, residentId)
+    if (familyMemberId === undefined) return
+
     const input = req.body as CreateResidentDocumentInput
     const createdBy = req.user?.id ?? null
     const uploaded = await uploadFileToS3(file, 'resident-documents')
 
     const document = await ResidentDocument.create({
       residentId,
+      familyMemberId,
       locationId: resident.locId,
       name: input.name.trim(),
       fileUrl: uploaded.location,
@@ -1816,7 +1852,10 @@ export async function getResidentTimelineData(req: AuthenticatedRequest, res: Re
       return
     }
 
-    const data = await getResidentTimeline(residentId, req.query as unknown as ResidentTimelineQuery)
+    const familyMemberId = await resolveFamilyMember(res, residentId)
+    if (familyMemberId === undefined) return
+
+    const data = await getResidentTimeline(residentId, req.query as unknown as ResidentTimelineQuery, familyMemberId)
     res.status(200).json({ success: true, message: 'Resident timeline fetched successfully', data })
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Failed to fetch resident timeline'
@@ -1832,10 +1871,12 @@ export async function getResidentTimelineData(req: AuthenticatedRequest, res: Re
  */
 export async function getResidentCareTeam(req: Request, res: Response): Promise<void> {
   try {
-    const { residentId } = req.params
+    const residentId = String(req.params.residentId)
+    const familyMemberId = await resolveFamilyMember(res, residentId)
+    if (familyMemberId === undefined) return
 
     const careTeam = await ResidentCareTeam.findAll({
-      where: { residentId, isDeleted: false },
+      where: { residentId, familyMemberId, isDeleted: false },
       include: [
         {
           model: User,
@@ -1888,7 +1929,14 @@ export async function assignCareTeamMember(req: AuthenticatedRequest, res: Respo
       return
     }
 
-    if (!resident.isResiding) {
+    const familyMemberId = await resolveFamilyMember(res, residentId as string)
+    if (familyMemberId === undefined) return
+
+    // The person getting the care team must live in the flat: the resident, or the family member.
+    const livesHere = familyMemberId
+      ? (await ResidentFamilyMember.findByPk(familyMemberId, { attributes: ['isResiding'] }))?.isResiding !== false
+      : resident.isResiding
+    if (!livesHere) {
       res.status(400).json({ success: false, message: 'Cannot assign care team to a non-residing resident' })
       return
     }
@@ -1920,11 +1968,12 @@ export async function assignCareTeamMember(req: AuthenticatedRequest, res: Respo
     // Soft-delete any existing assignment for this user + resident
     await ResidentCareTeam.update(
       { isDeleted: true, updatedBy: operatingUserId },
-      { where: { residentId: residentId as string, userId: userId as string, isDeleted: false } },
+      { where: { residentId: residentId as string, familyMemberId, userId: userId as string, isDeleted: false } },
     )
 
     const assignment = await ResidentCareTeam.create({
       residentId: residentId as string,
+      familyMemberId,
       userId: userId as string,
       role: upperRole as 'DOCTOR' | 'NURSE',
       locId: locId as string,
@@ -1971,9 +2020,11 @@ export async function removeCareTeamMember(req: AuthenticatedRequest, res: Respo
   try {
     const { residentId, memberId } = req.params
     const operatingUserId = req.user?.id || null
+    const familyMemberId = await resolveFamilyMember(res, String(residentId))
+    if (familyMemberId === undefined) return
 
     const record = await ResidentCareTeam.findOne({
-      where: { id: memberId, residentId, isDeleted: false },
+      where: { id: memberId, residentId, familyMemberId, isDeleted: false },
     })
 
     if (!record) {

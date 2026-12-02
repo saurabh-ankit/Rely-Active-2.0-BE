@@ -1,3 +1,4 @@
+import type { ResidentFamilyMember } from './residentFamilyMember.model.js'
 import { DataTypes, Optional } from 'sequelize'
 import sequelize from '../config/db/index.js'
 import { BaseAttributes, BaseModel, baseModelColumns } from './base.model.js'
@@ -11,6 +12,8 @@ export type CareTeamRole = 'DOCTOR' | 'NURSE'
 
 export interface ResidentCareTeamAttributes extends BaseAttributes {
   residentId: string
+  /** Family member the record is about; null = the resident themselves. */
+  familyMemberId?: string | null
   userId: string
   role: CareTeamRole
   locId: string
@@ -29,6 +32,7 @@ export class ResidentCareTeam
   implements ResidentCareTeamAttributes
 {
   declare residentId: string
+  declare familyMemberId: string | null
   declare userId: string
   declare role: CareTeamRole
   declare locId: string
@@ -38,6 +42,7 @@ export class ResidentCareTeam
 
   // Associations
   declare resident?: Resident
+  declare familyMember?: ResidentFamilyMember
   declare user?: User & { profile?: UserDetail; userRole?: Role }
 }
 
@@ -48,6 +53,11 @@ ResidentCareTeam.init(
       type: DataTypes.UUID,
       allowNull: false,
       comment: 'FK -> residents.id',
+    },
+    familyMemberId: {
+      type: DataTypes.UUID,
+      allowNull: true,
+      comment: 'FK -> resident_family_members.id; null = the resident themselves',
     },
     userId: {
       type: DataTypes.UUID,
