@@ -186,7 +186,8 @@ export const REPORTS: ReportDefinition[] = [
   {
     key: 'roster',
     title: 'Shift & Roster',
-    description: 'Each employee shift day with its timing, attendance status, cover and leave details.',
+    description:
+      'Each employee shift day at this property with its timing, hours, attendance status, cover and leave details.',
     dateBasis: 'Shift date',
     filter: {
       label: 'Status',
@@ -198,6 +199,8 @@ export const REPORTS: ReportDefinition[] = [
       { key: 'employee', header: 'Employee' },
       { key: 'shift', header: 'Shift' },
       { key: 'shiftTime', header: 'Shift Time' },
+      // This property's hours only: staff at several properties get one report per property.
+      { key: 'hours', header: 'Hours', type: 'number', total: true },
       { key: 'status', header: 'Status', humanize: true },
       { key: 'coveredBy', header: 'Covered By' },
       { key: 'leaveType', header: 'Leave Type', humanize: true },
@@ -207,7 +210,16 @@ export const REPORTS: ReportDefinition[] = [
     ],
     sql: (status) => `
       SELECT ${ymd('sd.date')} AS date, ${userNameSql('sa.employeeId')} AS employee, sh.name AS shift,
-        IF(sh.startTime IS NULL, NULL, CONCAT(sh.startTime, ' - ', sh.endTime)) AS shiftTime, sd.status,
+        IF(sh.startTime IS NULL, NULL, CONCAT(sh.startTime, ' - ', sh.endTime)) AS shiftTime,
+        -- Worked time of the slot (else the shift); overnight wraps past midnight. None on days off,
+        -- covered days (the coverer works them) or absences.
+        CASE WHEN sd.status IN ('day_off', 'covered', 'absent') OR sh.startTime IS NULL THEN NULL
+          ELSE ROUND(MOD(
+            TIME_TO_SEC(COALESCE(NULLIF(TRIM(SUBSTRING_INDEX(sa.slotTimeRange, '-', -1)), ''), sh.endTime))
+              - TIME_TO_SEC(COALESCE(NULLIF(TRIM(SUBSTRING_INDEX(sa.slotTimeRange, '-', 1)), ''), sh.startTime))
+              + 86400, 86400) / 3600, 2)
+        END AS hours,
+        sd.status,
         ${userNameSql('sd.coveredByEmployeeId')} AS coveredBy, sd.leaveType,
         NULLIF(TRIM(CONCAT_WS(' ', sd.leaveNote, sd.notes)), '') AS notes,
         ${userNameSql('sd.markedBy')} AS markedBy, ${localDateTime('sd.markedAt')} AS markedAt

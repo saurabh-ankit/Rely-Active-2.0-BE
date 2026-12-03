@@ -116,7 +116,7 @@ export async function getNurseCareTasks(req: Request, res: Response): Promise<vo
           message,
         })
 
-      const residentIds = await getStaffCareTeamResidentIds(nurseId, 'NURSE')
+      const residentIds = await getStaffCareTeamResidentIds(nurseId, 'NURSE', locationId)
       if (residentIds.length === 0) {
         sendEmpty('No residents assigned to nurse care team')
         return
@@ -126,7 +126,7 @@ export async function getNurseCareTasks(req: Request, res: Response): Promise<vo
         sendEmpty(NOT_ROSTERED_MESSAGE)
         return
       }
-      scope = { residentIds, shifts, subjects: await getStaffCareTeamSubjects(nurseId, 'NURSE') }
+      scope = { residentIds, shifts, subjects: await getStaffCareTeamSubjects(nurseId, 'NURSE', locationId) }
     }
 
     const result = await listNurseCareTasks({

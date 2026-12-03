@@ -45,6 +45,7 @@ import {
   type CompleteTicketInput,
   type UpdateTicketTatInput,
 } from '../../../validations/ticketStaff.validation.js'
+import { activePropertyOf } from '../../../utils/staffLocation.util.js'
 
 // ── Access control ──────────────────────────────────────────────────────────
 
@@ -75,6 +76,8 @@ function resolveStaffTicketDepartment(name?: string | null, code?: string | null
 
 interface StaffTicketContext {
   userId: string
+  /** The app's active property: tickets of other properties are hidden until they switch. */
+  locId: string | null
   staffName: string
   departmentIds: string[]
   categories: string[]
@@ -115,10 +118,13 @@ async function getStaffTicketContext(req: AuthenticatedRequest): Promise<StaffTi
     ],
   })) as (User & { profile?: UserDetail; userLocations?: Array<UserLocation & { department?: Department }> }) | null
 
+  const locId = activePropertyOf(req)
   const departmentIds = new Set<string>()
   const categories = new Set<string>()
   const departmentIdsByType: Record<StaffTicketDepartment, string[]> = { RNM: [], CON: [] }
   for (const userLocation of staffUser?.userLocations || []) {
+    // Their department at the active property (it can differ per property).
+    if (locId && userLocation.locId !== locId) continue
     const dept = userLocation.department
     if (!dept || dept.isActive === false) continue
     const staffDept = resolveStaffTicketDepartment(dept.name, dept.code)
@@ -134,6 +140,7 @@ async function getStaffTicketContext(req: AuthenticatedRequest): Promise<StaffTi
 
   return {
     userId,
+    locId,
     staffName: getDisplayName(staffUser, 'Staff'),
     departmentIds: [...departmentIds],
     categories: [...categories],
@@ -157,6 +164,7 @@ function narrowToDepartment(ctx: StaffTicketContext, department: StaffTicketDepa
 function buildAssignedTicketScope(ctx: StaffTicketContext): WhereOptions {
   return {
     assignedToUserId: ctx.userId,
+    ...(ctx.locId ? { locId: ctx.locId } : {}),
     [Op.or]: [
       { departmentId: { [Op.in]: ctx.departmentIds } },
       { departmentId: null, category: { [Op.in]: ctx.categories } },
@@ -181,7 +189,14 @@ function assertTicketAccess(ticket: Ticket, ctx: StaffTicketContext): void {
   if (ticket.assignedToUserId !== ctx.userId) {
     throw new HttpError(403, 'This ticket is not assigned to you')
   }
+  assertTicketProperty(ticket, ctx)
   assertTicketDepartment(ticket, ctx)
+}
+
+function assertTicketProperty(ticket: Ticket, ctx: StaffTicketContext): void {
+  if (ctx.locId && ticket.locId !== ctx.locId) {
+    throw new HttpError(403, 'This ticket belongs to another property. Switch to it in the app to work on it.')
+  }
 }
 
 function assertTicketDepartment(ticket: Ticket, ctx: StaffTicketContext): void {
@@ -474,6 +489,7 @@ export async function getStaffTicketById(req: AuthenticatedRequest, res: Respons
         ? await findOpenOfferForStaff(ticket.id, ctx.userId)
         : null
     if (offer) {
+      assertTicketProperty(ticket, ctx)
       assertTicketDepartment(ticket, ctx)
     } else {
       assertTicketAccess(ticket, ctx)
@@ -901,7 +917,7 @@ function requireStaffUserId(req: AuthenticatedRequest): string {
 export async function getMyTicketOffers(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const userId = requireStaffUserId(req)
-    const offers = await listOffersForStaff(userId)
+    const offers = await listOffersForStaff(userId, activePropertyOf(req))
     res.status(200).json({ success: true, data: offers, serverTime: new Date().toISOString() })
   } catch (err: unknown) {
     sendError(res, err, 'Error fetching ticket offers:')
@@ -916,6 +932,11 @@ export async function acceptTicketOffer(req: AuthenticatedRequest, res: Response
   try {
     const userId = requireStaffUserId(req)
     const input = req.body as AcceptTicketOfferInput
+    const active = activePropertyOf(req)
+    const offered = await Ticket.findByPk(req.params.id as string, { attributes: ['id', 'locId'] })
+    if (active && offered && offered.locId !== active) {
+      throw new HttpError(403, 'This ticket belongs to another property. Switch to it in the app to accept it.')
+    }
     const ticket = await acceptOffer(req.params.id as string, userId, input)
     res.status(200).json({
       success: true,

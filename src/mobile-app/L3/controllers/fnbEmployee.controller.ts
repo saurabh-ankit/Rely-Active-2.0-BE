@@ -27,6 +27,7 @@ import sequelize from '../../../config/db/index.js'
 import { deliveryUnitInclude, showDeliveryUnit } from '../../../utils/fnbDeliveryUnit.util.js'
 import { todayDay } from '../../../utils/billing/dates.js'
 import { businessClock } from '../../../utils/roster.util.js'
+import { activePropertyOf, staffLocationIds } from '../../../utils/staffLocation.util.js'
 import { earliestMarkableDay, LATE_WINDOW_MESSAGE } from '../../../utils/attendanceWindow.util.js'
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -124,6 +125,9 @@ export const getAllProperties = async (req: Request, res: Response, next: NextFu
 
     const whereClause: Record<string, unknown> = { isDeleted: false }
     if (companyId) whereClause.companyId = companyId
+    // Staff only see the properties they work at.
+    const userId = (req as AuthenticatedRequest).user?.id
+    if (userId) whereClause.id = await staffLocationIds(userId)
 
     const properties = await Property.findAll({
       where: whereClause,
@@ -143,12 +147,8 @@ export const getAllProperties = async (req: Request, res: Response, next: NextFu
 
 export async function getPropertyMealSlots(req: Request, res: Response): Promise<void> {
   try {
-    const locId =
-      (req.params.locId as string) ||
-      (req.query.locId as string) ||
-      (req.query.locationId as string) ||
-      (req.headers['x-location-id'] as string) ||
-      (req.headers['x-property-id'] as string)
+    // The app's active property (x-location-id header).
+    const locId = activePropertyOf(req as AuthenticatedRequest) || ''
 
     if (!locId) {
       res.status(400).json({ success: false, message: 'locId is required' })
@@ -229,7 +229,9 @@ export async function getGlobalMealSlots(req: Request, res: Response): Promise<v
 
 export const getResidingMembersAndFlats = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { locId, date: dateQuery, search, mealSlotKey } = req.query
+    const { date: dateQuery, search, mealSlotKey } = req.query
+    // The app's active property (x-location-id header).
+    const locId = activePropertyOf(req as AuthenticatedRequest)
     if (!locId) {
       res.status(400).json({ success: false, message: 'Property locId is required' })
       return
@@ -757,6 +759,8 @@ export const getResidingMembersAndFlats = async (req: Request, res: Response): P
 export const markAttendanceAndCreateOrder = async (req: Request, res: Response): Promise<void> => {
   const transaction = await sequelize.transaction()
   try {
+    // The app's active property (x-location-id header).
+    if (req.body) req.body.locId = activePropertyOf(req as AuthenticatedRequest)
     const {
       locId,
       date: dateInput,
@@ -1048,6 +1052,8 @@ export const markAttendanceAndCreateOrder = async (req: Request, res: Response):
 export const markGuestAttendance = async (req: Request, res: Response): Promise<void> => {
   const transaction = await sequelize.transaction()
   try {
+    // The app's active property (x-location-id header).
+    if (req.body) req.body.locId = activePropertyOf(req as AuthenticatedRequest)
     const {
       locId,
       unitId,
@@ -1222,15 +1228,24 @@ export const markGuestAttendance = async (req: Request, res: Response): Promise<
 
 // ─── Orders & Delivery Operations ────────────────────────────────────────────
 
+/**
+ * Sends 403 and returns true when the record is at a property other than the one active in the
+ * staff app: staff work on another property's orders only after switching to it.
+ */
+function refuseOtherProperty(req: Request, res: Response, locId: string | null | undefined, what: string): boolean {
+  const active = activePropertyOf(req as AuthenticatedRequest)
+  if (!active || !locId || locId === active) return false
+  res.status(403).json({
+    success: false,
+    message: `This ${what} belongs to another property. Switch to it in the app to work on it.`,
+  })
+  return true
+}
+
 export async function getResidentOrdersForProperty(req: Request, res: Response): Promise<void> {
   try {
-    const authReq = req as AuthenticatedRequest
-    const locId =
-      (req.query.locId as string) ||
-      (req.params.locId as string) ||
-      authReq.locationId ||
-      authReq.user?.defaultLocationId ||
-      undefined
+    // The app's active property (x-location-id header).
+    const locId = activePropertyOf(req as AuthenticatedRequest) || undefined
     const { date, orderStatus, orderType, search, assignedEmployeeId } = req.query
 
     const whereClause: Record<string, unknown> = {}
@@ -1415,6 +1430,7 @@ export async function updateOrderStatus(req: Request, res: Response): Promise<vo
       res.status(404).json({ success: false, message: 'Order not found' })
       return
     }
+    if (refuseOtherProperty(req, res, order.locId, 'order')) return
 
     const nextStatus = String(orderStatus).toLowerCase()
     // F&B staff complete dine-in orders here. This does not mark attendance: Attendance staff mark
@@ -1469,6 +1485,7 @@ export async function completeRoomDelivery(req: Request, res: Response): Promise
       res.status(404).json({ success: false, message: 'Order not found' })
       return
     }
+    if (refuseOtherProperty(req, res, order.locId, 'order')) return
 
     const now = new Date()
     order.orderStatus = 'completed'
@@ -1515,7 +1532,7 @@ export async function completeRoomDelivery(req: Request, res: Response): Promise
  */
 export async function getAssignedDeliveries(req: Request, res: Response): Promise<void> {
   try {
-    const locId = String(req.query.locId || req.params.locId || '')
+    const locId = String(activePropertyOf(req as AuthenticatedRequest) || '')
     const employeeId = (req as Request & { user?: { id?: string } }).user?.id
 
     const whereClause: Record<string, unknown> = {}
@@ -1599,6 +1616,7 @@ export async function updateDeliveryStatus(req: Request, res: Response): Promise
       res.status(404).json({ success: false, message: 'Delivery record not found' })
       return
     }
+    if (refuseOtherProperty(req, res, delivery.locId, 'delivery')) return
 
     if (deliveryStatus) {
       delivery.deliveryStatus = deliveryStatus
@@ -1657,6 +1675,7 @@ export async function completeDeliveryWithProof(req: Request, res: Response): Pr
       res.status(404).json({ success: false, message: 'Delivery record not found' })
       return
     }
+    if (refuseOtherProperty(req, res, delivery.locId, 'delivery')) return
 
     const now = new Date()
     delivery.deliveryStatus = 'delivered'

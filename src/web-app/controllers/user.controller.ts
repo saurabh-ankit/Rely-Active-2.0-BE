@@ -4,6 +4,12 @@ import bcrypt from 'bcryptjs'
 import { Op } from 'sequelize'
 import { checkUsernameAvailability } from '../../utils/usernameValidation.js'
 import {
+  adminLocIdsOf,
+  clearReportsAfterAdminChange,
+  RETIRED_ROLE_CODES,
+  validateReportingAdmins,
+} from '../../utils/reportingAdmin.util.js'
+import {
   Department,
   EmployeeManager,
   JobCategory,
@@ -470,6 +476,33 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
     const uName = username ? username.trim() : null
     const jCategoryId = jobCategoryId || job_category_id || null
     const mgrId = managerId || manager_id || null
+    if (RETIRED_ROLE_CODES.includes(String(roleCode || '').toUpperCase())) {
+      res.status(400).json({ success: false, message: 'The Manager role is retired. Use Admin or an employee role.' })
+      return
+    }
+    {
+      // Reports to: an admin of each property, checked before the user is created.
+      const locList = (
+        (propertyIds ??
+          req.body.locIds ??
+          req.body.locationIds ??
+          (defaultLocationId ? [defaultLocationId] : [])) as unknown[]
+      ).filter((l): l is string => typeof l === 'string' && l.trim() !== '')
+      const pm = req.body.propertyManagers || req.body.property_managers
+      const reportMap: Record<string, string | null> = {}
+      if (pm && typeof pm === 'object') {
+        for (const [l, m] of Object.entries(pm as Record<string, unknown>)) {
+          reportMap[l] = typeof m === 'string' && m.trim() ? m.trim() : null
+        }
+      } else if (mgrId) {
+        for (const l of locList) reportMap[l] = String(mgrId)
+      }
+      const reportError = await validateReportingAdmins(reportMap)
+      if (reportError) {
+        res.status(400).json({ success: false, message: reportError })
+        return
+      }
+    }
     const isSuperAdminTarget = isSuperAdminRoleCode(roleCode)
     const operatingUserIdForGuard = (req as AuthenticatedRequest).user?.id || null
 
@@ -617,15 +650,6 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
 
     if (pIdsToCreate.length === 0) {
       res.status(400).json({ success: false, message: 'At least one property location is required' })
-      return
-    }
-
-    const isMultiPropertyRole = ['SUPER_ADMIN', 'ADMIN'].includes((roleCode || '').toUpperCase())
-    if (!isMultiPropertyRole && pIdsToCreate.length > 1) {
-      res.status(400).json({
-        success: false,
-        message: `Users with role '${roleCode || 'non-Admin'}' can only be assigned to a single property location.`,
-      })
       return
     }
 
@@ -825,6 +849,7 @@ export async function updateUserProperties(req: AuthenticatedRequest, res: Respo
       return
     }
 
+    const adminLocsBefore = await adminLocIdsOf(userId)
     const rawPIds = propertyIds !== undefined ? propertyIds : locIds !== undefined ? locIds : undefined
     let pIdsArray: string[] = []
     if (Array.isArray(rawPIds)) {
@@ -845,15 +870,6 @@ export async function updateUserProperties(req: AuthenticatedRequest, res: Respo
       include: [{ model: Role, as: 'role' }],
     })
     const primaryLoc = existingLocs[0]
-    const roleCodeToUse = (primaryLoc as (UserLocation & { role?: Role }) | undefined)?.role?.code || ''
-    const isMultiPropRole = ['SUPER_ADMIN', 'ADMIN'].includes((roleCodeToUse || '').toUpperCase())
-    if (!isMultiPropRole && pIds.length > 1) {
-      res.status(400).json({
-        success: false,
-        message: `Users with role '${roleCodeToUse || 'non-Admin'}' can only be assigned to a single property location.`,
-      })
-      return
-    }
 
     const roleIdToUse = primaryLoc?.roleId || null
     const companyIdToUse = primaryLoc?.companyId || null
@@ -888,6 +904,8 @@ export async function updateUserProperties(req: AuthenticatedRequest, res: Respo
       ],
     })
 
+    await clearReportsAfterAdminChange(userId, adminLocsBefore)
+
     res.status(200).json({
       success: true,
       message: 'User property locations updated successfully',
@@ -915,6 +933,10 @@ export async function assignUserRole(req: Request, res: Response): Promise<void>
 
     if (!targetRole) {
       res.status(400).json({ success: false, message: 'Valid roleId or roleCode is required' })
+      return
+    }
+    if (RETIRED_ROLE_CODES.includes(targetRole.code)) {
+      res.status(400).json({ success: false, message: 'The Manager role is retired. Use Admin or an employee role.' })
       return
     }
 
@@ -1050,6 +1072,7 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
 
     // Super admin role changes: only super admins may make them, and the last / seeded / own
     // super admin role cannot be removed.
+    const adminLocsBefore = await adminLocIdsOf(user.id)
     let requestedRoleCode: string | null = roleCode ? String(roleCode).toUpperCase() : null
     if (!requestedRoleCode && roleId) {
       const requestedRole = await Role.findByPk(sanitizeUuid(roleId) || undefined)
@@ -1316,6 +1339,23 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
       (hasManagerIdInBody && cleanMgrId !== null) ||
       companyId !== undefined
 
+    if (requestedRoleCode && RETIRED_ROLE_CODES.includes(requestedRoleCode)) {
+      res.status(400).json({ success: false, message: 'The Manager role is retired. Use Admin or an employee role.' })
+      return
+    }
+    {
+      // Reports to must be an admin of that same property.
+      const reportMap: Record<string, string | null> = { ...propMgrMap }
+      if (!hasPropMgrMap && hasManagerIdInBody && cleanMgrId) {
+        for (const l of pIdsArray ?? existingLocs.map((e) => e.locId)) reportMap[l] = cleanMgrId
+      }
+      const reportError = await validateReportingAdmins(reportMap)
+      if (reportError) {
+        res.status(400).json({ success: false, message: reportError })
+        return
+      }
+    }
+
     if (finalIsSuperAdmin) {
       // Super admins hold every property, whatever list was sent.
       const transaction = await sequelize.transaction()
@@ -1334,16 +1374,6 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
         return
       }
 
-      const effectiveRoleCode =
-        roleCode || (primaryUserLoc as (UserLocation & { role?: Role }) | undefined)?.role?.code || ''
-      const isMultiPropRole = ['SUPER_ADMIN', 'ADMIN'].includes((effectiveRoleCode || '').toUpperCase())
-      if (!isMultiPropRole && pIds.length > 1) {
-        res.status(400).json({
-          success: false,
-          message: `Users with role '${effectiveRoleCode || 'non-Admin'}' can only be assigned to a single property location.`,
-        })
-        return
-      }
       const transaction = await sequelize.transaction()
       try {
         await UserLocation.destroy({ where: { userId: user.id }, force: true, transaction })
@@ -1497,6 +1527,9 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
         { model: Property, as: 'assignedProperties', through: { attributes: [] } },
       ],
     })
+
+    // Stopped being admin somewhere: whoever reported to them there becomes "Not reporting".
+    await clearReportsAfterAdminChange(user.id, adminLocsBefore)
 
     res.status(200).json({
       success: true,

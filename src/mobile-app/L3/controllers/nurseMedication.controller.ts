@@ -49,13 +49,15 @@ export async function resolveScope(
     return { scope: { residentIds: null, shifts: null }, nurseId: null, emptyReason: null }
   }
   const nurseId = req.user!.id
-  const residentIds = await getStaffCareTeamResidentIds(nurseId, 'NURSE')
+  const residentIds = await getStaffCareTeamResidentIds(nurseId, 'NURSE', locationId)
   if (residentIds.length === 0) {
     return { scope: { residentIds, shifts: [] }, nurseId, emptyReason: 'No residents assigned to nurse care team' }
   }
   // A household member's doses are only visible when that member is on the nurse's care team.
   const subjectKeys = new Set(
-    (await getStaffCareTeamSubjects(nurseId, 'NURSE')).map((s) => careSubjectKey(s.residentId, s.familyMemberId)),
+    (await getStaffCareTeamSubjects(nurseId, 'NURSE', locationId)).map((s) =>
+      careSubjectKey(s.residentId, s.familyMemberId),
+    ),
   )
   if (!withShifts) return { scope: { residentIds, shifts: null, subjectKeys }, nurseId, emptyReason: null }
 

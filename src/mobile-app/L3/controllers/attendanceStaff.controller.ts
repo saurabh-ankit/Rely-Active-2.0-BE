@@ -27,6 +27,7 @@ import {
 } from '../../../utils/attendanceWindow.util.js'
 import { invoicedSourceIds } from '../../../services/billing/invoicedSources.js'
 import { ServiceType } from '../../../enums/billing.enum.js'
+import { activePropertyOf } from '../../../utils/staffLocation.util.js'
 
 /** Department whose staff mark residents' dine-in and event attendance. */
 export const ATTENDANCE_DEPARTMENT_CODE = 'ATT'
@@ -60,8 +61,8 @@ export async function requireAttendanceStaff(req: Request, res: Response, next: 
   }
 }
 
-const propertyOf = (req: Request) =>
-  String(req.query.locId || req.query.locationId || req.headers['x-property-id'] || '').trim()
+/** The app's active property: the x-location-id header (see utils/staffLocation). */
+const propertyOf = (req: Request) => String(activePropertyOf(req as AuthenticatedRequest) || '').trim()
 
 const fullName = (p?: { firstName?: string | null; lastName?: string | null } | null) =>
   `${p?.firstName ?? ''} ${p?.lastName ?? ''}`.trim()

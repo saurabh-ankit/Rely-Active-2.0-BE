@@ -7,6 +7,7 @@ import { generateToken, verifyToken } from '../../../utils/jwt.js'
 import { AuthorizationService } from '../../../services/authorization.service.js'
 import { registerDeviceTokenSafe } from '../../../services/notifications/notificationDeviceToken.service.js'
 import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
+import { describeStaffLocations } from '../../../utils/staffLocation.util.js'
 
 const ALLOWED_L3_DEPT_CODES = ['FNB', 'SEC', 'CON', 'RNM', 'HK', 'HOUSEKEEPING', 'EVT', 'EVENTS', 'MED', 'ATT']
 
@@ -41,14 +42,6 @@ export function isHousekeepingDepartment(deptName?: string | null, deptCode?: st
   return nameUpper.includes('HOUSEKEEPING') || nameUpper.includes('CLEANING')
 }
 
-/** Role code/name for Department Manager (admin web), not L3 field staff. */
-export function isDepartmentManagerRole(roleCode?: string | null, roleName?: string | null): boolean {
-  const code = (roleCode || '').toUpperCase()
-  if (code === 'MANAGER') return true
-  const name = (roleName || '').toUpperCase()
-  return name.includes('DEPARTMENT MANAGER') || name === 'MANAGER'
-}
-
 /** Role code/name for Operational Staff (L3 field staff). */
 export function isOperationalStaffRole(roleCode?: string | null, roleName?: string | null): boolean {
   const code = (roleCode || '').toUpperCase()
@@ -57,10 +50,7 @@ export function isOperationalStaffRole(roleCode?: string | null, roleName?: stri
   return name.includes('OPERATIONAL STAFF') || name.includes('EMPLOYEE')
 }
 
-/**
- * Housekeeping Department Managers use the admin web app (Shift & Roster),
- * not the L3 mobile staff app. Only Operational Staff may use L3 for HK.
- */
+/** Only Operational Staff use the L3 app for Housekeeping; admins use the web app. */
 export function isL3EligibleUserLocation(ul: {
   department?: { name?: string | null; code?: string | null } | null
   role?: { name?: string | null; code?: string | null } | null
@@ -68,7 +58,6 @@ export function isL3EligibleUserLocation(ul: {
   const dept = ul.department
   if (!dept || !isAllowedL3Department(dept.name, dept.code)) return false
   if (isHousekeepingDepartment(dept.name, dept.code)) {
-    if (isDepartmentManagerRole(ul.role?.code, ul.role?.name)) return false
     return isOperationalStaffRole(ul.role?.code, ul.role?.name)
   }
   return true
@@ -172,25 +161,6 @@ export async function staffLogin(req: Request, res: Response): Promise<void> {
     const eligibleDepts = eligibleLocs
       .map((ul) => ul.department)
       .filter((d): d is Department => Boolean(d && d.isActive !== false))
-
-    const isHkManagerOnly =
-      !authCtx.isSuperAdmin &&
-      !isNurseOrMedical &&
-      eligibleLocs.length === 0 &&
-      userLocs.some(
-        (ul) =>
-          isHousekeepingDepartment(ul.department?.name, ul.department?.code) &&
-          isDepartmentManagerRole(ul.role?.code, ul.role?.name),
-      )
-
-    if (isHkManagerOnly) {
-      res.status(403).json({
-        success: false,
-        message:
-          'Access restricted: Housekeeping Department Managers use the admin web app. Only Housekeeping Operational Staff can log in to the L3 Mobile App.',
-      })
-      return
-    }
 
     const hasAllowedDept =
       authCtx.isSuperAdmin || isNurseOrMedical || eligibleDepts.some((d) => isAllowedL3Department(d.name, d.code))
@@ -394,5 +364,27 @@ export async function getStaffProfile(req: Request, res: Response): Promise<void
   } catch (err) {
     console.error('Error fetching staff profile:', err)
     res.status(500).json({ success: false, message: 'Failed to fetch staff profile' })
+  }
+}
+
+/**
+ * GET /api/v1/mobile/l3/staff/my-locations
+ * The properties this staff member works at, what's on now / next at each, and the one the app
+ * is showing (the request's active property; see utils/staffLocation).
+ */
+export async function getMyLocations(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const userId = req.user?.id
+    if (!userId) {
+      res.status(401).json({ success: false, message: 'Unauthorized' })
+      return
+    }
+    const locations = await describeStaffLocations(userId)
+    res.status(200).json({
+      success: true,
+      data: { activeLocationId: req.user?.defaultLocationId ?? null, locations },
+    })
+  } catch (err) {
+    res.status(500).json({ success: false, message: err instanceof Error ? err.message : 'Failed to load locations' })
   }
 }

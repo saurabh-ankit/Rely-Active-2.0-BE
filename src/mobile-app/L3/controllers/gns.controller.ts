@@ -1,4 +1,6 @@
 import { Request, Response } from 'express'
+import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
+import { activePropertyOf } from '../../../utils/staffLocation.util.js'
 import { GateEntry, GatePreapproved, PropertyUnit, PropertyFloor, PropertyBlock } from '../../../models/index.js'
 import { Op } from 'sequelize'
 import { uploadBase64ToS3 } from '../../../middlewares/s3/index.js'
@@ -26,8 +28,12 @@ export const createWalkin = async (req: Request, res: Response) => {
       additionalVisitors,
     } = req.body
 
-    let resolvedLocId = req.body.locId
-    if (unitId && !resolvedLocId) {
+    // The app's active property (x-location-id header); the flat must be at it.
+    const resolvedLocId = activePropertyOf(req as AuthenticatedRequest)
+    if (!resolvedLocId) {
+      return res.status(400).json({ success: false, message: 'Location ID required' })
+    }
+    if (unitId) {
       const unit = await PropertyUnit.findByPk(unitId, {
         include: [
           {
@@ -47,8 +53,10 @@ export const createWalkin = async (req: Request, res: Response) => {
       }
 
       const u = unit as unknown as UnitWithRelations
-      if (u && u.floor && u.floor.block && u.floor.block.locId) {
-        resolvedLocId = u.floor.block.locId
+      if (u?.floor?.block?.locId && u.floor.block.locId !== resolvedLocId) {
+        return res
+          .status(403)
+          .json({ success: false, message: 'This flat belongs to another property. Switch to it in the app.' })
       }
     }
 
@@ -105,6 +113,13 @@ export const createWalkin = async (req: Request, res: Response) => {
   }
 }
 
+/** A gate record from a property other than the app's active one (x-location-id header). */
+const atOtherProperty = (req: Request, locId: string | null | undefined) => {
+  const active = activePropertyOf(req as AuthenticatedRequest)
+  return Boolean(active && locId && locId !== active)
+}
+const OTHER_PROPERTY_GATE = 'This visitor belongs to another property. Switch to it in the app.'
+
 export const scanQr = async (req: Request, res: Response) => {
   try {
     const { qrCode } = req.body
@@ -112,6 +127,9 @@ export const scanQr = async (req: Request, res: Response) => {
 
     if (!preapproved) {
       return res.status(404).json({ success: false, message: 'Invalid or expired QR code' })
+    }
+    if (atOtherProperty(req, preapproved.locId)) {
+      return res.status(403).json({ success: false, message: OTHER_PROPERTY_GATE })
     }
 
     if (preapproved.status === 'Scanned') {
@@ -171,6 +189,9 @@ export const rejectScan = async (req: Request, res: Response) => {
 
     const preapproved = await GatePreapproved.findByPk(preapprovedId)
     if (!preapproved) return res.status(404).json({ success: false, message: 'Preapproved not found' })
+    if (atOtherProperty(req, preapproved.locId)) {
+      return res.status(403).json({ success: false, message: OTHER_PROPERTY_GATE })
+    }
 
     await preapproved.update({ status: 'Rejected' })
 
@@ -208,6 +229,9 @@ export const clockIn = async (req: Request, res: Response) => {
     if (preapprovedId) {
       const preapproved = await GatePreapproved.findByPk(preapprovedId)
       if (!preapproved) return res.status(404).json({ success: false, message: 'Preapproved not found' })
+      if (atOtherProperty(req, preapproved.locId)) {
+        return res.status(403).json({ success: false, message: OTHER_PROPERTY_GATE })
+      }
 
       entry = await GateEntry.create({
         locId: preapproved.locId,
@@ -235,6 +259,9 @@ export const clockIn = async (req: Request, res: Response) => {
     else if (entryId) {
       entry = await GateEntry.findByPk(entryId)
       if (!entry) return res.status(404).json({ success: false, message: 'Entry not found' })
+      if (atOtherProperty(req, entry.locId)) {
+        return res.status(403).json({ success: false, message: OTHER_PROPERTY_GATE })
+      }
 
       await entry.update({
         status: 'Inside',
@@ -260,6 +287,9 @@ export const clockOut = async (req: Request, res: Response) => {
     const entry = await GateEntry.findByPk(entryId)
 
     if (!entry) return res.status(404).json({ success: false, message: 'Entry not found' })
+    if (atOtherProperty(req, entry.locId)) {
+      return res.status(403).json({ success: false, message: OTHER_PROPERTY_GATE })
+    }
 
     await entry.update({
       status: 'Completed',
@@ -275,10 +305,7 @@ export const clockOut = async (req: Request, res: Response) => {
 
 export const getPendingPreapproved = async (req: Request, res: Response) => {
   try {
-    const locId =
-      (req.query.locId as string) ||
-      (req as Request & { user?: { defaultLocationId?: string }; locationId?: string }).user?.defaultLocationId ||
-      (req as Request & { user?: { defaultLocationId?: string }; locationId?: string }).locationId
+    const locId = activePropertyOf(req as AuthenticatedRequest)
     const date = req.query.date as string
     const visitorType = req.query.visitorType as string
 
@@ -336,10 +363,7 @@ export const getPendingPreapproved = async (req: Request, res: Response) => {
 
 export const getEntriesByStatus = async (req: Request, res: Response) => {
   try {
-    const locId =
-      (req.query.locId as string) ||
-      (req as Request & { user?: { defaultLocationId?: string }; locationId?: string }).user?.defaultLocationId ||
-      (req as Request & { user?: { defaultLocationId?: string }; locationId?: string }).locationId
+    const locId = activePropertyOf(req as AuthenticatedRequest)
     const date = req.query.date as string
     const status = (req.query.status as string) || 'Inside'
     const visitorType = req.query.visitorType as string
@@ -460,10 +484,7 @@ export const getEntriesByStatus = async (req: Request, res: Response) => {
 
 export const getPropertyUnits = async (req: Request, res: Response) => {
   try {
-    const locId =
-      (req.query.locId as string) ||
-      (req as Request & { user?: { defaultLocationId?: string }; locationId?: string }).user?.defaultLocationId ||
-      (req as Request & { user?: { defaultLocationId?: string }; locationId?: string }).locationId
+    const locId = activePropertyOf(req as AuthenticatedRequest)
     if (!locId) {
       return res.status(400).json({ success: false, message: 'Location ID required' })
     }
@@ -501,13 +522,12 @@ export const getPropertyUnits = async (req: Request, res: Response) => {
 /** Scan an asset item-request QR (gate security). Does not change status. */
 export const scanItemRequestQr = async (req: Request, res: Response) => {
   try {
-    const { qrCode, locId } = req.body
+    const { qrCode } = req.body
     if (!qrCode || !String(qrCode).trim()) {
       return res.status(400).json({ success: false, message: 'QR code is required' })
     }
 
-    const resolvedLocId =
-      locId || (req as Request & { user?: { defaultLocationId?: string } }).user?.defaultLocationId || null
+    const resolvedLocId = activePropertyOf(req as AuthenticatedRequest)
 
     const itemRequest = await findItemRequestByQr(String(qrCode).trim(), resolvedLocId)
     if (!itemRequest) {
@@ -527,14 +547,13 @@ export const scanItemRequestQr = async (req: Request, res: Response) => {
 
 export const approveItemRequestScan = async (req: Request, res: Response) => {
   try {
-    const { itemRequestId, assetIds, locId } = req.body
+    const { itemRequestId, assetIds } = req.body
     if (!itemRequestId) {
       return res.status(400).json({ success: false, message: 'Provide itemRequestId' })
     }
 
     const userId = (req as Request & { user?: { id?: string } }).user?.id || null
-    const resolvedLocId =
-      locId || (req as Request & { user?: { defaultLocationId?: string } }).user?.defaultLocationId || null
+    const resolvedLocId = activePropertyOf(req as AuthenticatedRequest)
     const result = await approveItemRequestById(itemRequestId, userId, assetIds, resolvedLocId)
 
     if ('error' in result && result.error) {
@@ -554,14 +573,13 @@ export const approveItemRequestScan = async (req: Request, res: Response) => {
 
 export const declineItemRequestScan = async (req: Request, res: Response) => {
   try {
-    const { itemRequestId, comment, image, assetIds, locId } = req.body
+    const { itemRequestId, comment, image, assetIds } = req.body
     if (!itemRequestId) {
       return res.status(400).json({ success: false, message: 'Provide itemRequestId' })
     }
 
     const userId = (req as Request & { user?: { id?: string } }).user?.id || null
-    const resolvedLocId =
-      locId || (req as Request & { user?: { defaultLocationId?: string } }).user?.defaultLocationId || null
+    const resolvedLocId = activePropertyOf(req as AuthenticatedRequest)
     const result = await declineItemRequestById(itemRequestId, comment, image, userId, assetIds, resolvedLocId)
 
     if ('error' in result && result.error) {

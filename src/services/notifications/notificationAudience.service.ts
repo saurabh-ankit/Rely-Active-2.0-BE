@@ -11,6 +11,8 @@ export interface NotificationActorInput {
 
 export interface NotificationViewer {
   recipientType: NotificationRecipientType
+  /** Staff app: only this property's notifications (plus ones without a property). */
+  locationId?: string | null
   recipientUserId?: string | null
   recipientResidentId?: string | null
   recipientFamilyMemberId?: string | null
@@ -42,6 +44,8 @@ export function resolveNotificationViewer(req: AuthenticatedRequest): Notificati
     return {
       recipientType: NotificationRecipientType.USER,
       recipientUserId: user.id,
+      // The staff app shows one property at a time (its switcher); the web app shows all.
+      ...(/\/mobile\/l3\//i.test(req.originalUrl) && req.locationId ? { locationId: req.locationId } : {}),
     }
   }
 
