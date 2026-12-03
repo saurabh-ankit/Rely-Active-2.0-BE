@@ -249,6 +249,9 @@ import { UnitMiscellaneousItem } from './unitMiscellaneousItem.model.js'
 import { ResidentUnitMove } from './residentUnitMove.model.js'
 import { Receipt } from './receipt.model.js'
 import { InvoiceDocument } from './invoiceDocument.model.js'
+import { RazorpayPaymentLink } from './razorpayPaymentLink.model.js'
+import { RazorpayOrderRecord } from './razorpayOrder.model.js'
+import { ZohoPaymentLink, ZohoPaymentSession } from './zohoPayment.model.js'
 import { CarriedForwardInvoice } from './carriedForwardInvoice.model.js'
 import { ReceiptAllocation } from './receiptAllocation.model.js'
 import {
@@ -923,6 +926,14 @@ Receipt.belongsTo(User, { foreignKey: 'handedOverTo', as: 'handedOverToUser' })
 
 Invoice.hasMany(InvoiceDocument, { foreignKey: 'invoiceId', as: 'documents' })
 InvoiceDocument.belongsTo(Invoice, { foreignKey: 'invoiceId', as: 'invoice' })
+Invoice.hasMany(RazorpayPaymentLink, { foreignKey: 'invoiceId', as: 'paymentLinks' })
+RazorpayPaymentLink.belongsTo(Invoice, { foreignKey: 'invoiceId', as: 'invoice' })
+Invoice.hasMany(RazorpayOrderRecord, { foreignKey: 'invoiceId', as: 'razorpayOrders' })
+RazorpayOrderRecord.belongsTo(Invoice, { foreignKey: 'invoiceId', as: 'invoice' })
+Invoice.hasMany(ZohoPaymentLink, { foreignKey: 'invoiceId', as: 'zohoPaymentLinks' })
+ZohoPaymentLink.belongsTo(Invoice, { foreignKey: 'invoiceId', as: 'invoice' })
+Invoice.hasMany(ZohoPaymentSession, { foreignKey: 'invoiceId', as: 'zohoPaymentSessions' })
+ZohoPaymentSession.belongsTo(Invoice, { foreignKey: 'invoiceId', as: 'invoice' })
 
 Invoice.hasMany(CarriedForwardInvoice, { foreignKey: 'targetInvoiceId', as: 'carriedForwardFrom' })
 Invoice.hasOne(CarriedForwardInvoice, { foreignKey: 'sourceInvoiceId', as: 'carriedForwardTo' })
@@ -1204,6 +1215,10 @@ export {
   ResidentUnitMove,
   Receipt,
   InvoiceDocument,
+  RazorpayPaymentLink,
+  RazorpayOrderRecord,
+  ZohoPaymentLink,
+  ZohoPaymentSession,
   CarriedForwardInvoice,
   ReceiptAllocation,
   // ── Care Tasks & Medical Module ───────────────────────────────────────────

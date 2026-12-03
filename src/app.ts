@@ -9,6 +9,7 @@ import { errorHandler } from './middlewares/error/errorHandler.js'
 import { notFound } from './middlewares/error/notFound.js'
 import { apiRouter } from './web-app/routes/index.js'
 import { mobileApiRouter } from './mobile-app/routes/index.js'
+import { razorpayWebhook } from './web-app/controllers/razorpayWebhook.controller.js'
 
 const corsOrigins = (process.env.CORS_ORIGINS || 'http://localhost:5173,http://localhost:5174')
   .split(',')
@@ -44,6 +45,8 @@ export function createApp() {
       credentials: true,
     }),
   )
+  // Before express.json: the Razorpay webhook signature is checked against the raw body.
+  app.post('/api/v1/webhooks/razorpay', express.raw({ type: 'application/json', limit: '1mb' }), razorpayWebhook)
   app.use(express.json({ limit: '10mb' }))
   app.use(
     pinoHttp({

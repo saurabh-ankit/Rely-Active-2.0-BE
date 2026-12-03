@@ -88,6 +88,20 @@ export const recordPaymentSchema = z
     path: ['paymentReference'],
   })
 
+const gatewayChoice = z.enum(['RAZORPAY', 'ZOHO_PAYMENTS', 'NONE'])
+
+export const paymentGatewaySettingsSchema = z.object({
+  defaultGateway: gatewayChoice,
+  /** gateway null: the property uses the default. */
+  properties: z.array(z.object({ propertyId: z.string().uuid(), gateway: gatewayChoice.nullable() })).default([]),
+})
+
+export const paymentLinkSchema = z.object({
+  amount: money.positive('Amount must be greater than 0'),
+  notes: z.string().trim().optional().nullable(),
+  handedOverTo: z.string().uuid().optional().nullable(),
+})
+
 export const createMiscItemSchema = z.object({
   unitId: z.string().uuid(),
   residentId: z.string().uuid().optional().nullable(),

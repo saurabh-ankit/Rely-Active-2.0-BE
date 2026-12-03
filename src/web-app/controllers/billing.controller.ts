@@ -21,12 +21,21 @@ import {
   listMiscellaneousItems,
 } from '../../services/billing/billingQuery.service.js'
 import { ensureInvoicePdf, ensureReceiptPdf } from '../../services/billing/billingPdf.service.js'
+import {
+  cancelPaymentLink as cancelPaymentLinkService,
+  createPaymentLink as createPaymentLinkService,
+  listPaymentLinks,
+  onlinePaymentStatus,
+} from '../../services/billing/onlinePayment.service.js'
+import { getGatewaySettings, saveGatewaySettings } from '../../services/billing/paymentGateway.service.js'
 import { getTaxConfig } from '../../services/billing/tax.service.js'
 import { InvoiceDocumentType, VOID_INVOICE_STATUSES } from '../../enums/billing.enum.js'
 import {
   createMiscItemSchema,
   invoicePreviewQuerySchema,
   pageQuerySchema,
+  paymentGatewaySettingsSchema,
+  paymentLinkSchema,
   recordPaymentSchema,
   saveInvoiceSchema,
   taxSettingsSchema,
@@ -187,6 +196,48 @@ export const recordPayment = handle('Failed to record payment', async (req, res)
       receiptNumber: receipt.receiptNumber,
       receiptPdfUrl,
     },
+  })
+})
+
+/** Whether online payment is on for the property (and its gateway); Record Payment offers a link only then. */
+export const getOnlinePaymentStatus = handle('Failed to fetch online payment status', async (req, res) => {
+  res.json({ success: true, data: await onlinePaymentStatus(propertyScope(req)) })
+})
+
+/** Global Settings → Payment Gateway: the default gateway and each property's choice. */
+export const getPaymentGatewaySettings = handle('Failed to get payment gateway settings', async (_req, res) => {
+  res.json({ success: true, data: await getGatewaySettings() })
+})
+
+export const updatePaymentGatewaySettings = handle('Failed to update payment gateway settings', async (req, res) => {
+  const input = parse(paymentGatewaySettingsSchema, req.body)
+  res.json({
+    success: true,
+    message: 'Payment gateway settings saved',
+    data: await saveGatewaySettings(input, req.user?.id ?? null),
+  })
+})
+
+/** The invoice's payment links on every gateway (pending ones are checked, so paid ones are recorded now). */
+export const getPaymentLinks = handle('Failed to fetch payment links', async (req, res) => {
+  res.json({ success: true, data: await listPaymentLinks(param(req, 'invoiceId'), propertyScope(req)) })
+})
+
+/** Creates a payment link (the property's gateway) for the amount entered and sends it to the resident. */
+export const createPaymentLink = handle('Failed to create payment link', async (req, res) => {
+  const input = parse(paymentLinkSchema, req.body)
+  res.json({
+    success: true,
+    message: 'Payment link created',
+    data: await createPaymentLinkService(param(req, 'invoiceId'), input, propertyScope(req), req.user?.id ?? null),
+  })
+})
+
+export const cancelPaymentLink = handle('Failed to cancel payment link', async (req, res) => {
+  res.json({
+    success: true,
+    message: 'Payment link cancelled',
+    data: await cancelPaymentLinkService(param(req, 'linkId'), propertyScope(req), req.user?.id ?? null),
   })
 })
 

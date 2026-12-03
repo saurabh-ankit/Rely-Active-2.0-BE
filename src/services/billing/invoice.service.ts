@@ -59,6 +59,8 @@ export interface RecordPaymentInput {
   notes?: string | null | undefined
   handedOverTo?: string | null | undefined
   imageUrl?: string | null | undefined
+  /** Online payments: if a receipt with this paymentReference already exists, return it instead of recording again. */
+  dedupeByReference?: boolean | undefined
 }
 
 const isUniqueViolation = (err: unknown) => err instanceof UniqueConstraintError
@@ -507,6 +509,13 @@ export async function recordPayment(
       lock: transaction.LOCK.UPDATE,
     })
     if (!invoice) throw new BillingError('Invoice not found', 404)
+    if (input.dedupeByReference && input.paymentReference) {
+      const existing = await Receipt.findOne({
+        where: { invoiceId: invoice.id, paymentReference: input.paymentReference, isDeleted: false },
+        transaction,
+      })
+      if (existing) return { invoice, receipt: existing }
+    }
     if (!(OPEN_INVOICE_STATUSES as readonly InvoiceStatus[]).includes(invoice.status)) {
       throw new BillingError(
         `Payments cannot be recorded: this invoice is ${invoice.status.toLowerCase().replace('_', ' ')}`,
