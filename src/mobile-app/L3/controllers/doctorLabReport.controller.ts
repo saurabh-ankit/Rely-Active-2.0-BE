@@ -146,7 +146,8 @@ export async function createResidentLabReport(req: AuthenticatedRequest, res: Re
       throw new HttpError(400, 'Lab test setting not found or inactive')
     }
 
-    const locationId = input.locationId?.trim() || resident.locId
+    // The resident's own property (the staff app no longer sends one).
+    const locationId = resident.locId
     if (!locationId) {
       throw new HttpError(400, 'Location ID is required')
     }

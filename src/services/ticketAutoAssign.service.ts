@@ -616,7 +616,7 @@ export async function findOpenOfferForStaff(ticketId: string, userId: string) {
 }
 
 /** Offers waiting for this staff member (the Staff App's "Waiting for you"). */
-export async function listOffersForStaff(userId: string) {
+export async function listOffersForStaff(userId: string, locId?: string | null) {
   const attempts = await TicketAutoAssignAttempt.findAll({
     where: { userId, status: 'OFFERED', expiresAt: { [Op.gt]: new Date() } },
     include: [
@@ -624,6 +624,8 @@ export async function listOffersForStaff(userId: string) {
         model: Ticket,
         as: 'ticket',
         required: true,
+        // Staff app: only offers at the property the app is on.
+        ...(locId ? { where: { locId } } : {}),
         include: [
           { model: PropertyUnit, as: 'unit', attributes: ['id', 'unit_number'], required: false },
           { model: JobCategory, as: 'jobCategory', attributes: ['id', 'name'], required: false },

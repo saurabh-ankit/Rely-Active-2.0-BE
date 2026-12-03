@@ -35,7 +35,6 @@ import {
 } from '../../models/index.js'
 import {
   asParamString,
-  doSlotRangesOverlap,
   eachDay,
   generateShiftCode,
   getDaysUnavailableForAllEmployees,
@@ -52,6 +51,14 @@ import {
   type MedicalRosterLocationMode,
 } from '../../utils/roster.util.js'
 import { errorResponse, successResponse } from '../../utils/response/index.js'
+import {
+  clashMessage,
+  dutyInterval,
+  dutyIntervals,
+  findStaffClash,
+  rosterWindow,
+  type StaffClash,
+} from '../../utils/staffAvailability.util.js'
 
 // ── Shift settings / policies / CRUD ──────────────────────────────────────────
 export const getSettings = async (req: AuthenticatedRequest, res: Response) => {
@@ -419,25 +426,6 @@ export const deleteShift = async (req: AuthenticatedRequest, res: Response) => {
 }
 
 // ── Employee shift assignments ────────────────────────────────────────────────
-interface Interval {
-  start: Date
-  end: Date
-}
-
-function parseDateTimeToUTC(dateStr: string, timeStr: string): Date {
-  const [year, month, day] = dateStr.split('-').map(Number)
-  const [hour, minute] = timeStr.split(':').map(Number)
-  return new Date(Date.UTC(year!, (month ?? 1) - 1, day ?? 1, hour ?? 0, minute ?? 0))
-}
-
-const WEEKDAY_NAMES = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
-
-function isWorkingOnHelper(workingDays: string[] | null | undefined, dateStr: string): boolean {
-  if (!workingDays || workingDays.length === 0) return true
-  const [year, month, day] = dateStr.split('-').map(Number)
-  const d = new Date(Date.UTC(year!, (month ?? 1) - 1, day ?? 1))
-  return workingDays.includes(WEEKDAY_NAMES[d.getUTCDay()]!)
-}
 
 function resolveEffectiveShiftWindow(
   shiftStart: string | null | undefined,
@@ -453,45 +441,10 @@ function resolveEffectiveShiftWindow(
   return { start: shiftStart || null, end: shiftEnd || null }
 }
 
-function getWorkIntervals(
-  startDateStr: string,
-  endDateStr: string,
-  startTime: string | null,
-  endTime: string | null,
-  workingDays: string[] | null | undefined,
-): Interval[] {
-  const intervals: Interval[] = []
-  const [sYear, sMonth, sDay] = startDateStr.split('-').map(Number)
-  const [eYear, eMonth, eDay] = endDateStr.split('-').map(Number)
-  const startUTC = new Date(Date.UTC(sYear!, (sMonth ?? 1) - 1, sDay ?? 1))
-  const endUTC = new Date(Date.UTC(eYear!, (eMonth ?? 1) - 1, eDay ?? 1))
-  const startT = startTime || '00:00'
-  const endT = endTime || '23:59'
-
-  const current = new Date(startUTC.getTime())
-  while (current <= endUTC) {
-    const year = current.getUTCFullYear()
-    const month = String(current.getUTCMonth() + 1).padStart(2, '0')
-    const day = String(current.getUTCDate()).padStart(2, '0')
-    const dStr = `${year}-${month}-${day}`
-
-    if (isWorkingOnHelper(workingDays, dStr)) {
-      const intervalStart = parseDateTimeToUTC(dStr, startT)
-      const intervalEnd = parseDateTimeToUTC(dStr, endT)
-      if (startT > endT) {
-        intervalEnd.setUTCDate(intervalEnd.getUTCDate() + 1)
-      }
-      intervals.push({ start: intervalStart, end: intervalEnd })
-    }
-    current.setUTCDate(current.getUTCDate() + 1)
-  }
-  return intervals
-}
-
-function intervalsOverlap(a: Interval, b: Interval): boolean {
-  return Math.max(a.start.getTime(), b.start.getTime()) < Math.min(a.end.getTime(), b.end.getTime())
-}
-
+/**
+ * First clash between a roster being created / edited and the employee's other duty, at any
+ * location (see utils/staffAvailability). `excludeAssignmentId`: the row(s) being edited.
+ */
 async function checkShiftAssignmentOverlap(
   employeeId: string,
   newStartDate: string,
@@ -501,99 +454,32 @@ async function checkShiftAssignmentOverlap(
   newShiftId?: string,
   excludeAssignmentId?: string | string[],
   newWorkingDays?: string[] | null,
-  _newAreaId?: string | null,
-): Promise<{
-  locationName: string
-  shiftName: string
-  startDate: string
-  endDate: string
-  shiftTimes: string
-} | null> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const where: any = { employeeId, isDeleted: false }
-  if (Array.isArray(excludeAssignmentId)) {
-    if (excludeAssignmentId.length) where.id = { [Op.notIn]: excludeAssignmentId }
-  } else if (excludeAssignmentId) {
-    where.id = { [Op.ne]: excludeAssignmentId }
-  }
-
-  const existing = await ShiftAssignment.findAll({
-    where,
-    attributes: [
-      'id',
-      'employeeId',
-      'shiftId',
-      'locationId',
-      'startDate',
-      'endDate',
-      'workingDays',
-      'notes',
-      'areaId',
-      'slotTimeRange',
-    ],
-    include: [
-      {
-        association: 'shift',
-        required: false,
-        attributes: ['id', 'name', 'startTime', 'endTime'],
-      },
-      { association: 'location', required: false, attributes: ['id', 'property_name'] },
-    ],
-  })
-
-  let effectiveNewStart = newStartTime
-  let effectiveNewEnd = newEndTime
-
-  if ((!effectiveNewStart || !effectiveNewEnd) && newShiftId) {
+): Promise<StaffClash | null> {
+  let start = newStartTime
+  let end = newEndTime
+  if ((!start || !end) && newShiftId) {
     const shift = await Shift.findOne({
       where: { id: newShiftId, isDeleted: false },
-      attributes: ['name', 'startTime', 'endTime'],
+      attributes: ['startTime', 'endTime'],
     })
-    if (shift) {
-      effectiveNewStart = shift.startTime
-      effectiveNewEnd = shift.endTime
-    }
+    start = start || shift?.startTime || null
+    end = end || shift?.endTime || null
   }
-
-  const newIntervals = getWorkIntervals(newStartDate, newEndDate, effectiveNewStart, effectiveNewEnd, newWorkingDays)
-
-  for (const assignment of existing) {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const data = assignment.toJSON() as any
-    const assignmentShift = data.shift
-    const existingWindow = resolveEffectiveShiftWindow(
-      assignmentShift?.startTime,
-      assignmentShift?.endTime,
-      data.slotTimeRange,
-    )
-    const existIntervals = getWorkIntervals(
-      data.startDate,
-      data.endDate,
-      existingWindow.start,
-      existingWindow.end,
-      data.workingDays,
-    )
-
-    for (const newInt of newIntervals) {
-      for (const existInt of existIntervals) {
-        if (intervalsOverlap(newInt, existInt)) {
-          const locationName = data.location?.property_name || 'Unknown Location'
-          const shiftName = assignmentShift?.name || 'Unknown Shift'
-          const shiftTimes =
-            existingWindow.start && existingWindow.end ? ` (${existingWindow.start}-${existingWindow.end})` : ''
-          return {
-            locationName,
-            shiftName,
-            startDate: data.startDate,
-            endDate: data.endDate,
-            shiftTimes,
-          }
-        }
-      }
-    }
-  }
-
-  return null
+  return findStaffClash({
+    employeeId,
+    intervals: dutyIntervals(
+      String(newStartDate).slice(0, 10),
+      String(newEndDate).slice(0, 10),
+      start,
+      end,
+      newWorkingDays,
+    ),
+    excludeAssignmentIds: Array.isArray(excludeAssignmentId)
+      ? excludeAssignmentId
+      : excludeAssignmentId
+        ? [excludeAssignmentId]
+        : [],
+  })
 }
 
 function normalizeOptionalId(value: unknown): string | null {
@@ -801,17 +687,10 @@ export const createEmployeeShift = async (req: AuthenticatedRequest, res: Respon
       shiftId,
       undefined,
       workingDays,
-      resolvedAreaId,
     )
 
     if (conflict) {
-      return res
-        .status(400)
-        .json(
-          errorResponse(
-            `Shift overlaps with existing assignment in ${conflict.locationName} (${conflict.shiftName}${conflict.shiftTimes}) from ${conflict.startDate} to ${conflict.endDate}`,
-          ),
-        )
+      return res.status(400).json(errorResponse(clashMessage(conflict, locationId)))
     }
 
     const assignment = await ShiftAssignment.create({
@@ -850,8 +729,9 @@ export const updateEmployeeShift = async (req: AuthenticatedRequest, res: Respon
     const locationId = asParamString(req.params.locationId)
     const payload = req.body
 
+    // A roster is edited only from its own property (admins of one property can't change another's).
     const assignment = await ShiftAssignment.findOne({
-      where: { id: employeeShiftId, isDeleted: false },
+      where: { id: employeeShiftId, locationId, isDeleted: false },
     })
     if (!assignment) {
       return res.status(404).json(errorResponse('Assignment not found'))
@@ -1099,17 +979,10 @@ export const updateEmployeeShift = async (req: AuthenticatedRequest, res: Respon
       nextShift,
       [employeeShiftId, ...groupSiblings.map((g) => g.id)],
       nextWorkingDays,
-      nextAreaId,
     )
 
     if (conflict) {
-      return res
-        .status(400)
-        .json(
-          errorResponse(
-            `Shift overlaps with existing assignment in ${conflict.locationName} (${conflict.shiftName}${conflict.shiftTimes}) from ${conflict.startDate} to ${conflict.endDate}`,
-          ),
-        )
+      return res.status(400).json(errorResponse(clashMessage(conflict, locationId)))
     }
 
     const updatedBy = req.user?.id ?? null
@@ -1358,8 +1231,10 @@ export const deleteEmployeeShift = async (req: AuthenticatedRequest, res: Respon
   const transaction = await ShiftAssignment.sequelize!.transaction()
   try {
     const employeeShiftId = asParamString(req.params.employeeShiftId)
+    const locationId = asParamString(req.params.locationId)
+    // Deleted only from its own property.
     const assignment = await ShiftAssignment.findOne({
-      where: { id: employeeShiftId, isDeleted: false },
+      where: { id: employeeShiftId, locationId, isDeleted: false },
       transaction,
     })
     if (!assignment) {
@@ -1865,24 +1740,20 @@ export const bulkCreateEmployeeShifts = async (req: AuthenticatedRequest, res: R
     for (const employeeId of employeeIds) {
       const effectiveDays = effectiveWorkingDaysByEmployee[String(employeeId)]
       if (!effectiveDays || effectiveDays.length === 0) continue
-      for (const target of targets) {
-        const conflict = await checkShiftAssignmentOverlap(
-          employeeId,
-          startDate,
-          endDate,
-          bulkWindow.start,
-          bulkWindow.end,
-          shiftId,
-          undefined,
-          effectiveDays,
-          target.areaId,
-        )
-        if (conflict) {
-          const name = employeeMap[String(employeeId)] || 'Unknown Employee'
-          conflicts.push(
-            `${name}: Overlaps in ${conflict.locationName} (${conflict.shiftName}${conflict.shiftTimes}) from ${conflict.startDate} to ${conflict.endDate}`,
-          )
-        }
+      // Same time at every place, so one check per employee covers all of them.
+      const conflict = await checkShiftAssignmentOverlap(
+        employeeId,
+        startDate,
+        endDate,
+        bulkWindow.start,
+        bulkWindow.end,
+        shiftId,
+        undefined,
+        effectiveDays,
+      )
+      if (conflict) {
+        const name = employeeMap[String(employeeId)] || 'Unknown Employee'
+        conflicts.push(clashMessage(conflict, locationId, name))
       }
     }
 
@@ -2332,6 +2203,7 @@ async function syncShiftDateLifecycleStatuses(locationId: string, now = new Date
 /**
  * Returns true when employee already has overlapping active duty on the given date/slot.
  */
+/** The employee's duty (any location) that clashes with `window` on `date`, or null. */
 async function isEmployeeBusyOnDateSlot(params: {
   employeeId: string
   date: string
@@ -2340,63 +2212,14 @@ async function isEmployeeBusyOnDateSlot(params: {
   excludeDateIds?: string[]
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   transaction?: any
-}): Promise<boolean> {
-  const { employeeId, date, locationId, window, excludeDateIds = [], transaction } = params
-
-  const dates = await ShiftDate.findAll({
-    where: {
-      locationId,
-      date,
-      isDeleted: false,
-      status: { [Op.ne]: ShiftEmployeeDateStatus.DAY_OFF },
-      ...(excludeDateIds.length > 0 ? { id: { [Op.notIn]: excludeDateIds } } : {}),
-    },
-    include: [
-      {
-        model: ShiftAssignment,
-        as: 'shiftAssignment',
-        required: true,
-        include: [
-          {
-            model: Shift,
-            as: 'shift',
-            attributes: ['id', 'name', 'startTime', 'endTime'],
-          },
-        ],
-      },
-    ],
+}): Promise<StaffClash | null> {
+  const { employeeId, date, window, excludeDateIds = [], transaction } = params
+  return findStaffClash({
+    employeeId,
+    intervals: [dutyInterval(String(date).slice(0, 10), window.start, window.end)],
+    excludeDateIds,
     transaction,
   })
-
-  for (const row of dates) {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const data = row.toJSON() as any
-    const assignedEmpId = data.shiftAssignment?.employeeId as string | undefined
-    const isCovering = data.status === ShiftEmployeeDateStatus.COVERED && data.coveredByEmployeeId === employeeId
-    const isOwnActiveDuty =
-      assignedEmpId === employeeId &&
-      data.status !== ShiftEmployeeDateStatus.COVERED &&
-      data.status !== ShiftEmployeeDateStatus.DAY_OFF
-
-    if (!isCovering && !isOwnActiveDuty) continue
-
-    const existingWindow = resolveDateWindow({
-      slotTimeRange: data.shiftAssignment?.slotTimeRange,
-      shift: data.shiftAssignment?.shift,
-    })
-    if (!existingWindow) continue
-
-    if (
-      doSlotRangesOverlap(
-        { start: window.start, end: window.end },
-        { start: existingWindow.start, end: existingWindow.end },
-      )
-    ) {
-      return true
-    }
-  }
-
-  return false
 }
 
 export const createShiftEmployeeDate = async (req: AuthenticatedRequest, res: Response) => {
@@ -2629,7 +2452,53 @@ export const markDayOff = async (req: AuthenticatedRequest, res: Response) => {
       updatedBy,
     })
 
-    return res.status(200).json(successResponse('Day marked as day off', shiftDate))
+    // Leave is the person's, not the property's: their upcoming shifts that day at other
+    // properties are marked off too. (A week-off is per roster, so it stays here only.)
+    let alsoOffElsewhere = 0
+    if ((leaveType || 'casual') !== 'week_off') {
+      const ownRow = await ShiftAssignment.findByPk(shiftDate.employeeShiftAssignmentId, { attributes: ['employeeId'] })
+      if (ownRow) {
+        const elsewhere = await ShiftDate.findAll({
+          where: {
+            date: shiftDate.date,
+            isDeleted: false,
+            status: ShiftEmployeeDateStatus.UPCOMING,
+            locationId: { [Op.ne]: locationId },
+          },
+          include: [
+            {
+              model: ShiftAssignment,
+              as: 'shiftAssignment',
+              required: true,
+              where: { employeeId: ownRow.employeeId, isDeleted: false },
+              attributes: ['id'],
+            },
+          ],
+        })
+        for (const other of elsewhere) {
+          await other.update({
+            status: ShiftEmployeeDateStatus.DAY_OFF,
+            leaveType: (leaveType as LeaveType) || 'casual',
+            leaveNote: 'Leave recorded at another property',
+            markedBy: updatedBy,
+            markedAt: new Date(),
+            updatedBy,
+          })
+        }
+        alsoOffElsewhere = elsewhere.length
+      }
+    }
+
+    return res
+      .status(200)
+      .json(
+        successResponse(
+          alsoOffElsewhere
+            ? `Day marked as day off (also off at ${alsoOffElsewhere} shift${alsoOffElsewhere === 1 ? '' : 's'} at other properties)`
+            : 'Day marked as day off',
+          shiftDate,
+        ),
+      )
   } catch (error) {
     logger.error({ err: error }, 'markDayOff failed')
     return res.status(500).json(errorResponse('Failed to mark day off'))
@@ -2651,6 +2520,22 @@ export const unmarkDayOff = async (req: AuthenticatedRequest, res: Response) => 
 
     if (shiftDate.status !== ShiftEmployeeDateStatus.DAY_OFF) {
       return res.status(400).json(errorResponse('This shift date is not currently marked as day off'))
+    }
+
+    // The employee may have taken other duty (at any property) for this time since the day off.
+    const ownRow = await ShiftAssignment.findByPk(shiftDate.employeeShiftAssignmentId, {
+      include: [{ model: Shift, as: 'shift', attributes: ['startTime', 'endTime'] }],
+    })
+    if (ownRow) {
+      const window = rosterWindow((ownRow as ShiftAssignment & { shift?: Shift }).shift, ownRow.slotTimeRange)
+      const clash = await findStaffClash({
+        employeeId: ownRow.employeeId,
+        intervals: [dutyInterval(String(shiftDate.date).slice(0, 10), window.start, window.end)],
+        excludeAssignmentIds: [ownRow.id],
+      })
+      if (clash) {
+        return res.status(400).json(errorResponse(`Cannot restore this day: ${clashMessage(clash, locationId)}`))
+      }
     }
 
     await shiftDate.update({
@@ -2743,7 +2628,7 @@ export const coverShiftEmployeeDate = async (req: AuthenticatedRequest, res: Res
           .status(400)
           .json(
             errorResponse(
-              'Selected employee is not available for this day and time slot. Choose someone without an overlapping roster.',
+              `Selected employee is not available for this day and time slot (${clashMessage(busy, locationId)}). Choose someone without an overlapping roster.`,
             ),
           )
       }
@@ -2876,7 +2761,7 @@ export const swapShiftEmployeeDates = async (req: AuthenticatedRequest, res: Res
           .status(400)
           .json(
             errorResponse(
-              'Selected employee is not available for this day and time slot. Choose a swap target without overlapping duty.',
+              `Selected employee is not available for this day and time slot (${clashMessage(targetBusyOnSource, locationId)}). Choose a swap target without overlapping duty.`,
             ),
           )
       }
@@ -2895,7 +2780,11 @@ export const swapShiftEmployeeDates = async (req: AuthenticatedRequest, res: Res
         await transaction.rollback()
         return res
           .status(400)
-          .json(errorResponse('Current employee is not available for the selected swap day and time slot.'))
+          .json(
+            errorResponse(
+              `Current employee is not available for the selected swap day and time slot (${clashMessage(sourceBusyOnTarget, locationId)}).`,
+            ),
+          )
       }
     }
 

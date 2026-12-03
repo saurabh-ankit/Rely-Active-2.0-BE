@@ -629,7 +629,7 @@ export async function getDoctorShiftResidents(req: AuthenticatedRequest, res: Re
 
     // In-house doctors see the people on their care team (Shift & Roster → Manage residents) who
     // live in this shift's tower / floor / flat.
-    const subjects = await getStaffCareTeamSubjects(doctorId, 'DOCTOR')
+    const subjects = await getStaffCareTeamSubjects(doctorId, 'DOCTOR', locationId)
     const residentIds = [...new Set(subjects.map((s) => s.residentId))]
     const households = residentIds.length
       ? await Resident.findAll({
@@ -826,7 +826,7 @@ export async function ensureDoctorShiftAppointment(req: AuthenticatedRequest, re
       return
     }
 
-    const subjects = await getStaffCareTeamSubjects(doctorId, 'DOCTOR')
+    const subjects = await getStaffCareTeamSubjects(doctorId, 'DOCTOR', locationId)
     if (!subjects.some((s) => s.residentId === residentId && s.familyMemberId === familyMemberId)) {
       res.status(403).json({ success: false, message: 'This person is not on your care team' })
       return

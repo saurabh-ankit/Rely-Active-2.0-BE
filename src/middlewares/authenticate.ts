@@ -3,6 +3,11 @@ import { verifyToken } from '../utils/jwt.js'
 import { Resident, ResidentFamilyMember, ResidentGuardian, User, UserLocation } from '../models/index.js'
 import { listCareRecipients, resolveActingRecipient, type CareRecipient } from '../services/residentGuardian.service.js'
 import { isGuardianAllowed } from '../utils/guardianAccess.js'
+import {
+  resolveStaffActiveLocation,
+  scopeStaffRequestToProperty,
+  staffLocationIds,
+} from '../utils/staffLocation.util.js'
 
 export interface AuthenticatedRequest extends Request {
   user?: {
@@ -148,6 +153,18 @@ export async function authenticate(req: AuthenticatedRequest, res: Response, nex
       })
       if (userLoc) {
         locationId = userLoc.locId
+      }
+    }
+
+    // Staff app: someone working at several properties sees one at a time — the one the app's
+    // switcher asked for, else where they're on shift now / next (utils/staffLocation).
+    if (/\/mobile\/l3\//i.test(req.originalUrl)) {
+      locationId = await resolveStaffActiveLocation(user.id, headerLocId || null, locationId)
+      // Only the active property: screen-sent properties must be theirs and are replaced by it.
+      const scopeError = scopeStaffRequestToProperty(req, await staffLocationIds(user.id), locationId)
+      if (scopeError) {
+        res.status(403).json({ success: false, message: scopeError })
+        return
       }
     }
 
