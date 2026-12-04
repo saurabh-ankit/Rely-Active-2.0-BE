@@ -1,5 +1,7 @@
 import type { NextFunction, Request, Response } from 'express'
-import { Op } from 'sequelize'
+import { literal, Op } from 'sequelize'
+import { PausableServiceType } from '../../../enums/residentServicePause.enum.js'
+import { notPausedSql } from '../../../services/residentServicePause.service.js'
 import { EventType, RegistrationStatus } from '../../../enums/event.enum.js'
 import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
 import {
@@ -330,7 +332,13 @@ export async function getEventRegistrations(req: Request, res: Response): Promis
       return
     }
     const rows = (await EventRegistration.findAll({
-      where: { eventId: found.event.id, isDeleted: false, status: { [Op.in]: MARKABLE_STATUSES } },
+      where: {
+        eventId: found.event.id,
+        isDeleted: false,
+        status: { [Op.in]: MARKABLE_STATUSES },
+        // Registrations held from the resident screen are not expected at the event.
+        [Op.and]: [literal(notPausedSql(PausableServiceType.EVENT_REGISTRATION, 'EventRegistration.id'))],
+      },
       include: registrationIncludes,
       order: [['registeredAt', 'ASC']],
     })) as RegistrationRow[]

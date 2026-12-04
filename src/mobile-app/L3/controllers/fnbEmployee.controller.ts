@@ -1,4 +1,7 @@
 import type { NextFunction, Request, Response } from 'express'
+import { literal, Op } from 'sequelize'
+import { PausableServiceType } from '../../../enums/residentServicePause.enum.js'
+import { notPausedSql } from '../../../services/residentServicePause.service.js'
 import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
 import {
   Property,
@@ -1258,6 +1261,11 @@ export async function getResidentOrdersForProperty(req: Request, res: Response):
     if (assignedEmployeeId) {
       whereClause.assignedEmployeeId = String(assignedEmployeeId)
     }
+
+    // Orders held from the resident screen are not prepared or delivered.
+    whereClause[Op.and as unknown as string] = [
+      literal(notPausedSql(PausableServiceType.FOOD_ORDER, 'FnbResidentOrder.id')),
+    ]
 
     const orders = await FnbResidentOrder.findAll({
       where: whereClause,

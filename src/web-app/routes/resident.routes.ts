@@ -42,6 +42,16 @@ import {
   updateResidentFluidBalance,
   deleteResidentFluidBalance,
   createResidentIncident,
+  createResidentHospitalizationRequest,
+  getResidentActiveHospitalization,
+  getResidentHospitalizationRequest,
+  saveResidentHospitalizationNote,
+  submitResidentHospitalizationNote,
+  downloadResidentHospitalizationDetailsPdf,
+  cancelResidentHospitalizationRequest,
+  markResidentHospitalizationReturned,
+  saveResidentDischargeDraft,
+  getResidentHospitalizationHistory,
   updateResidentIncident,
   deleteResidentIncident,
   getResidentIncidentSop,
@@ -61,8 +71,28 @@ import {
 } from '../../validations/residentGuardian.validation.js'
 import { upload } from '../../middlewares/upload.js'
 import { authenticate } from '../../middlewares/authenticate.js'
+import {
+  createHospitalizationRequestSchema,
+  hospitalizationRequestParamSchema,
+  markHospitalizationReturnedSchema,
+  saveDischargeDraftSchema,
+  saveHospitalizationNoteSchema,
+} from '../../validations/residentHospitalization.validation.js'
 import { captureFamilyMember } from '../../utils/clinicalSubject.util.js'
 import { validateBody, validateParams, validateQuery } from '../../middlewares/validate/index.js'
+import {
+  getAvailableServicesToPause,
+  getResidentServicePauses,
+  pauseResidentServices,
+  resumeResidentServices,
+} from '../controllers/residentServicePause.controller.js'
+import { getResidentInOut, markIn, markOut } from '../controllers/residentInOut.controller.js'
+import { markResidentInSchema, markResidentOutSchema } from '../../validations/residentInOut.validation.js'
+import {
+  listServicePausesQuerySchema,
+  pauseServicesSchema,
+  resumeServicesSchema,
+} from '../../validations/residentServicePause.validation.js'
 import {
   createResidentLabReportSchema,
   residentClinicalItemParamSchema,
@@ -118,6 +148,10 @@ const uploadIncidentFiles = upload.fields([
   { name: 'photos', maxCount: MAX_INCIDENT_PHOTOS },
   { name: 'voiceNote', maxCount: MAX_INCIDENT_VOICE_NOTES },
 ])
+
+const uploadHospitalizationDocuments = upload.fields([{ name: 'documents', maxCount: 10 }])
+
+const uploadDischargeDocuments = upload.fields([{ name: 'dischargeDocuments', maxCount: 10 }])
 
 const uploadGuardianPhoto = upload.fields([{ name: 'photo', maxCount: 1 }])
 
@@ -289,6 +323,121 @@ router.delete(
   authenticate,
   validateParams(residentClinicalItemParamSchema),
   deleteResidentFluidBalance,
+)
+
+// ── Service pause / resume ─────────────────────────────────────────────────
+router.get(
+  '/:residentId/service-pauses/available',
+  authenticate,
+  validateParams(residentIdParamSchema),
+  getAvailableServicesToPause,
+)
+router.get(
+  '/:residentId/service-pauses',
+  authenticate,
+  validateParams(residentIdParamSchema),
+  validateQuery(listServicePausesQuerySchema),
+  getResidentServicePauses,
+)
+router.post(
+  '/:residentId/service-pauses',
+  authenticate,
+  validateParams(residentIdParamSchema),
+  validateBody(pauseServicesSchema),
+  pauseResidentServices,
+)
+router.post(
+  '/:residentId/service-pauses/resume',
+  authenticate,
+  validateParams(residentIdParamSchema),
+  validateBody(resumeServicesSchema),
+  resumeResidentServices,
+)
+
+// ── Resident in / out ──────────────────────────────────────────────────────
+router.get('/:residentId/in-out', authenticate, validateParams(residentIdParamSchema), getResidentInOut)
+router.post(
+  '/:residentId/in-out/out',
+  authenticate,
+  validateParams(residentIdParamSchema),
+  validateBody(markResidentOutSchema),
+  markOut,
+)
+router.post(
+  '/:residentId/in-out/in',
+  authenticate,
+  validateParams(residentIdParamSchema),
+  validateBody(markResidentInSchema),
+  markIn,
+)
+
+// ── Hospitalization ────────────────────────────────────────────────────────
+router.post(
+  '/:residentId/hospitalization/requests',
+  authenticate,
+  validateParams(residentIdParamSchema),
+  validateBody(createHospitalizationRequestSchema),
+  createResidentHospitalizationRequest,
+)
+router.get(
+  '/:residentId/hospitalization/requests/active',
+  authenticate,
+  validateParams(residentIdParamSchema),
+  getResidentActiveHospitalization,
+)
+router.get(
+  '/:residentId/hospitalization/requests/:requestId',
+  authenticate,
+  validateParams(hospitalizationRequestParamSchema),
+  getResidentHospitalizationRequest,
+)
+router.put(
+  '/:residentId/hospitalization/requests/:requestId/note',
+  authenticate,
+  validateParams(hospitalizationRequestParamSchema),
+  uploadHospitalizationDocuments,
+  validateBody(saveHospitalizationNoteSchema),
+  saveResidentHospitalizationNote,
+)
+router.get(
+  '/:residentId/hospitalization/requests/:requestId/details-pdf',
+  authenticate,
+  validateParams(hospitalizationRequestParamSchema),
+  downloadResidentHospitalizationDetailsPdf,
+)
+router.post(
+  '/:residentId/hospitalization/requests/:requestId/submit',
+  authenticate,
+  validateParams(hospitalizationRequestParamSchema),
+  submitResidentHospitalizationNote,
+)
+router.delete(
+  '/:residentId/hospitalization/requests/:requestId',
+  authenticate,
+  validateParams(hospitalizationRequestParamSchema),
+  cancelResidentHospitalizationRequest,
+)
+router.post(
+  '/:residentId/hospitalization/return',
+  authenticate,
+  validateParams(residentIdParamSchema),
+  uploadDischargeDocuments,
+  validateBody(markHospitalizationReturnedSchema),
+  markResidentHospitalizationReturned,
+)
+router.put(
+  '/:residentId/hospitalization/return-draft',
+  authenticate,
+  validateParams(residentIdParamSchema),
+  uploadDischargeDocuments,
+  validateBody(saveDischargeDraftSchema),
+  saveResidentDischargeDraft,
+)
+router.get(
+  '/:residentId/hospitalization/history',
+  authenticate,
+  validateParams(residentIdParamSchema),
+  getResidentHospitalizationHistory,
 )
 
 router.post(

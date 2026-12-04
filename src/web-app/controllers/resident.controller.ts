@@ -1,3 +1,4 @@
+import { subjectKey } from '../../utils/clinicalSubject.util.js'
 import { familyMemberOf } from '../../utils/clinicalSubject.util.js'
 import type { Request, Response } from 'express'
 import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
@@ -40,6 +41,7 @@ import { setFamilyCarePackage } from '../../services/familyCarePackage.service.j
 import { getResidentClinicalChart, listResidentLabReportsForResident } from '../../services/residentClinical.service.js'
 import { formatResidentDocument, listResidentDocumentsForResident } from '../../services/residentDocument.service.js'
 import { getResidentTimeline } from '../../services/residentTimeline.service.js'
+import { getOutSubjectKeys } from '../../services/residentInOut.service.js'
 import { getResidentCurrentCondition } from '../../services/residentCondition.service.js'
 import type { ResidentTimelineQuery } from '../../validations/residentTimeline.validation.js'
 import type { CreateResidentDocumentInput } from '../../validations/residentDocument.validation.js'
@@ -503,9 +505,17 @@ export async function getAllResidents(req: Request, res: Response): Promise<void
       order: [['createdAt', 'DESC']],
     })
 
+    const out = await getOutSubjectKeys(residents.map((r) => r.id))
     res.status(200).json({
       success: true,
-      data: residents,
+      data: residents.map((r) => {
+        const json = r.toJSON() as ReturnType<typeof r.toJSON> & { familyMembers?: Array<{ id?: string }> }
+        return {
+          ...json,
+          isOut: out.has(r.id),
+          familyMembers: json.familyMembers?.map((m) => ({ ...m, isOut: out.has(subjectKey(r.id, m.id)) })),
+        }
+      }),
     })
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Error fetching residents'

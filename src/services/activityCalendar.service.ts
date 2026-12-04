@@ -2,6 +2,8 @@ import { QueryTypes } from 'sequelize'
 import sequelize from '../config/db/index.js'
 import type { PermissionSet } from './permission.service.js'
 import { todayYmdLocal } from '../utils/roster.util.js'
+import { PausableServiceType } from '../enums/residentServicePause.enum.js'
+import { notPausedSql } from './residentServicePause.service.js'
 
 /**
  * Read-only "Task Calendar": every dated activity at one property, from every module,
@@ -411,7 +413,9 @@ async function fetchCareTasks(ctx: Ctx): Promise<Part> {
         AND (cta.propertyId = :loc OR r.locId = :loc)
         AND cta.startDate <= :to
         AND (cta.endDate IS NULL OR cta.endDate >= :from)
-        AND ((cta.status = 'ACTIVE' AND cta.isStopped = 0) OR cta.stoppedAt IS NOT NULL)`,
+        AND ((cta.status = 'ACTIVE' AND cta.isStopped = 0) OR cta.stoppedAt IS NOT NULL)
+        AND ${notPausedSql(PausableServiceType.CARE_TASK, 'cta.id')}
+        AND (cta.packageSubscriptionId IS NULL OR ${notPausedSql(PausableServiceType.CARE_PACKAGE, 'cta.packageSubscriptionId')})`,
     ctx,
   )
   if (!rows.length) return part()

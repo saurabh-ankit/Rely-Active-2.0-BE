@@ -47,6 +47,8 @@ export interface InvoiceAttributes extends BaseAttributes {
   sgstAmount?: number | null
   /** Balances of older invoices carried into this one (no discount or GST on them). */
   carriedForwardAmount: number
+  /** Unused refunds of this bill (before GST), applied by the next one. */
+  creditAmount?: number
   total: number
   discountedAmount: number
   currency: string
@@ -81,6 +83,7 @@ export type InvoiceCreationAttributes = Optional<
   | 'cgstAmount'
   | 'sgstAmount'
   | 'carriedForwardAmount'
+  | 'creditAmount'
   | 'remainingBalance'
   | 'isCarriedForward'
   | 'tax'
@@ -126,6 +129,7 @@ export class Invoice extends BaseModel<InvoiceAttributes, InvoiceCreationAttribu
   declare cgstAmount: number | null
   declare sgstAmount: number | null
   declare carriedForwardAmount: number
+  declare creditAmount: number
   declare total: number
   declare discountedAmount: number
   declare currency: string
@@ -186,6 +190,7 @@ Invoice.init(
     cgstAmount: money('cgstAmount', true),
     sgstAmount: money('sgstAmount', true),
     carriedForwardAmount: money('carriedForwardAmount'),
+    creditAmount: money('creditAmount'),
     total: money('total'),
     discountedAmount: money('discountedAmount'),
     currency: { type: DataTypes.STRING(3), allowNull: false, defaultValue: 'INR' },

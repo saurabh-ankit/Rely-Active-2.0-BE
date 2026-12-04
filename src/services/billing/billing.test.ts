@@ -89,7 +89,9 @@ describe('charge sources', () => {
   it('leaves only invoice-screen types without a collector', () => {
     const collected = new Set([...RECURRING_SOURCES, ...USAGE_SOURCES].map((s) => s.serviceType))
     const uncollected = Object.values(ServiceType).filter((t) => !collected.has(t))
-    expect(uncollected.sort()).toEqual([ServiceType.CARRY_FORWARD, ServiceType.MISCELLANEOUS_AT_BILLING].sort())
+    expect(uncollected.sort()).toEqual(
+      [ServiceType.CARRY_FORWARD, ServiceType.CREDIT_FORWARD, ServiceType.MISCELLANEOUS_AT_BILLING].sort(),
+    )
   })
 
   it('adjusts packages but not rent', () => {

@@ -240,6 +240,26 @@ import {
   type ResidentIncidentCreationAttributes,
 } from './residentIncident.model.js'
 import {
+  ResidentHospitalizationCaregiver,
+  type ResidentHospitalizationCaregiverAttributes,
+  type ResidentHospitalizationCaregiverCreationAttributes,
+} from './residentHospitalizationCaregiver.model.js'
+import {
+  ResidentInOutLog,
+  type ResidentInOutLogAttributes,
+  type ResidentInOutLogCreationAttributes,
+} from './residentInOutLog.model.js'
+import {
+  ResidentServicePause,
+  type ResidentServicePauseAttributes,
+  type ResidentServicePauseCreationAttributes,
+} from './residentServicePause.model.js'
+import {
+  ResidentHospitalization,
+  type ResidentHospitalizationAttributes,
+  type ResidentHospitalizationCreationAttributes,
+} from './residentHospitalization.model.js'
+import {
   IncidentSopStep,
   type IncidentSopStepAttributes,
   type IncidentSopStepCreationAttributes,
@@ -411,6 +431,27 @@ ResidentFluidBalance.belongsTo(Property, { foreignKey: 'locationId', as: 'locati
 ResidentFluidBalance.belongsTo(User, { foreignKey: 'createdBy', as: 'creator' })
 
 // ── Resident Incident associations ──────────────────────────────────────────
+Resident.hasMany(ResidentServicePause, { foreignKey: 'residentId', as: 'servicePauses' })
+Resident.hasMany(ResidentHospitalization, { foreignKey: 'residentId', as: 'hospitalizations' })
+ResidentServicePause.belongsTo(Resident, { foreignKey: 'residentId', as: 'resident' })
+ResidentServicePause.belongsTo(User, { foreignKey: 'pausedBy', as: 'pausedByUser', constraints: false })
+ResidentServicePause.belongsTo(User, { foreignKey: 'resumedBy', as: 'resumedByUser', constraints: false })
+ResidentInOutLog.belongsTo(User, { foreignKey: 'outBy', as: 'outByUser', constraints: false })
+ResidentInOutLog.belongsTo(User, { foreignKey: 'inBy', as: 'inByUser', constraints: false })
+ResidentHospitalization.belongsTo(Resident, { foreignKey: 'residentId', as: 'resident' })
+ResidentHospitalization.belongsTo(ResidentFamilyMember, {
+  foreignKey: 'familyMemberId',
+  as: 'familyMember',
+  constraints: false,
+})
+ResidentHospitalization.belongsTo(User, { foreignKey: 'createdBy', as: 'creator' })
+ResidentHospitalization.belongsTo(User, { foreignKey: 'acknowledgedBy', as: 'acknowledger' })
+ResidentHospitalization.hasMany(ResidentHospitalizationCaregiver, { foreignKey: 'hospitalizationId', as: 'caregivers' })
+ResidentHospitalizationCaregiver.belongsTo(ResidentHospitalization, {
+  foreignKey: 'hospitalizationId',
+  as: 'hospitalization',
+})
+ResidentHospitalizationCaregiver.belongsTo(User, { foreignKey: 'userId', as: 'user' })
 Resident.hasMany(ResidentIncident, { foreignKey: 'residentId', as: 'incidents' })
 ResidentIncident.belongsTo(Resident, { foreignKey: 'residentId', as: 'resident' })
 Property.hasMany(ResidentIncident, { foreignKey: 'locationId', as: 'residentIncidents' })
@@ -1363,6 +1404,18 @@ export {
   ResidentFluidBalance,
   type ResidentFluidBalanceAttributes,
   type ResidentFluidBalanceCreationAttributes,
+  ResidentInOutLog,
+  type ResidentInOutLogAttributes,
+  type ResidentInOutLogCreationAttributes,
+  ResidentServicePause,
+  type ResidentServicePauseAttributes,
+  type ResidentServicePauseCreationAttributes,
+  ResidentHospitalization,
+  type ResidentHospitalizationAttributes,
+  type ResidentHospitalizationCreationAttributes,
+  ResidentHospitalizationCaregiver,
+  type ResidentHospitalizationCaregiverAttributes,
+  type ResidentHospitalizationCaregiverCreationAttributes,
   ResidentIncident,
   type ResidentIncidentAttributes,
   type ResidentIncidentCreationAttributes,

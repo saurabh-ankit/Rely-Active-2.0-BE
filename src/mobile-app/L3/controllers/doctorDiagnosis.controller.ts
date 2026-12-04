@@ -27,6 +27,12 @@ import { syncAppointmentInsulin } from '../../../services/residentInsulin.servic
 import { syncAppointmentVitals } from '../../../services/residentVital.service.js'
 import { syncAppointmentAllergies } from '../../../services/residentAllergy.service.js'
 import { getResidentPreviousClinical } from '../../../services/residentClinical.service.js'
+import {
+  appointmentAvailability,
+  dueMoment,
+  loadAvailability,
+  unavailableMessage,
+} from '../../../services/residentAvailability.service.js'
 import { isAdminOrSuperAdmin } from './medical.controller.js'
 
 const TIME_OF_DAY: MedicationTimeOfDay[] = ['morning', 'afternoon', 'evening', 'night']
@@ -300,6 +306,20 @@ async function parseInsulin(value: unknown, locationId: string): Promise<Consult
   })
 }
 
+/** Set when the appointment was due after the resident's appointment pause or hospital admission began. */
+async function availabilityOfAppointment(appointment: DoctorAppointment) {
+  return appointmentAvailability(
+    await loadAvailability([appointment.residentId]),
+    appointment,
+    dueMoment(String(appointment.appointmentDate), appointment.slotTimeRange),
+  )
+}
+
+/** Why nothing new can be written on this appointment; a submitted diagnosis can still be corrected. */
+async function diagnosisBlock(appointment: DoctorAppointment, row: Consultant | null) {
+  return row?.status === DiagnosisStatus.COMPLETED ? null : availabilityOfAppointment(appointment)
+}
+
 /**
  * GET /doctor/appointments/:appointmentId/diagnosis
  */
@@ -331,6 +351,7 @@ export async function getAppointmentDiagnosis(req: AuthenticatedRequest, res: Re
       data: {
         ...(existing ? formatConsultant(existing) : emptyDraft(appointment)),
         previous,
+        availability: await availabilityOfAppointment(appointment),
       },
     })
   } catch (err) {
@@ -363,6 +384,12 @@ export async function upsertAppointmentDiagnosis(req: AuthenticatedRequest, res:
     let row = await Consultant.findOne({
       where: { appointmentId, isDeleted: false },
     })
+
+    const unavailable = await diagnosisBlock(access.appointment, row)
+    if (unavailable) {
+      res.status(409).json({ success: false, message: unavailableMessage(unavailable, 'diagnosis') })
+      return
+    }
 
     let allergies = row ? asArray<ConsultantAllergyEntry>(row.allergies) : []
     let vitals = row ? asArray<ConsultantVitalEntry>(row.vitals) : []
@@ -526,6 +553,14 @@ export async function submitAppointmentDiagnosis(req: AuthenticatedRequest, res:
     })
 
     const alreadyCompleted = consultant?.status === DiagnosisStatus.COMPLETED
+
+    // A new diagnosis waits until the resident is available; one already submitted can still be corrected.
+    const unavailable = alreadyCompleted ? null : await availabilityOfAppointment(appointment)
+    if (unavailable) {
+      await transaction.rollback()
+      res.status(409).json({ success: false, message: unavailableMessage(unavailable, 'diagnosis') })
+      return
+    }
 
     // Allow final payload on submit
     let allergies = consultant ? asArray<ConsultantAllergyEntry>(consultant.allergies) : []
@@ -789,6 +824,12 @@ export async function uploadDiagnosisAttachments(req: AuthenticatedRequest, res:
       where: { appointmentId, isDeleted: false },
     })
 
+    const unavailable = await diagnosisBlock(access.appointment, row)
+    if (unavailable) {
+      res.status(409).json({ success: false, message: unavailableMessage(unavailable, 'diagnosis') })
+      return
+    }
+
     const existingAttachments = row ? asArray<ConsultantFileEntry>(row.attachments) : []
     const existingVoiceNotes = row ? asArray<ConsultantFileEntry>(row.voiceNotes) : []
 
@@ -875,6 +916,12 @@ export async function deleteDiagnosisAttachment(req: AuthenticatedRequest, res: 
     const row = await Consultant.findOne({
       where: { appointmentId, isDeleted: false },
     })
+
+    const unavailable = await diagnosisBlock(access.appointment, row)
+    if (unavailable) {
+      res.status(409).json({ success: false, message: unavailableMessage(unavailable, 'diagnosis') })
+      return
+    }
     if (!row) {
       res.status(404).json({ success: false, message: 'Attachment not found' })
       return

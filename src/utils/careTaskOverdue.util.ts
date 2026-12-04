@@ -73,6 +73,8 @@ export function formatCareTaskExtraTimeLabel(extraMinutes: number | null | undef
 }
 
 type SlotLike = {
+  /** Set while the slot is paused or the resident is in hospital: it is never overdue then. */
+  availability?: unknown
   time?: string | null
   durationMinutes?: number | null
   rawAssignment?: { durationMinutes?: number | null } | null
@@ -86,9 +88,26 @@ export function partitionGroupedCareTasksByOverdue<
 >(groups: TGroup[], overdue: boolean, now = new Date()): TGroup[] {
   const result: TGroup[] = []
   for (const group of groups) {
-    const slots = (group.slots || []).filter((slot) => isCareTaskSlotOverdue(slot, now) === overdue)
+    const slots = (group.slots || []).filter(
+      (slot) => (!slot.availability && isCareTaskSlotOverdue(slot, now)) === overdue,
+    )
     if (slots.length === 0) continue
     result.push({ ...group, slots, totalSlots: slots.length })
   }
   return result
 }
+
+/** Groups with something staff can act on come first; the count leaves out the wholly unavailable ones. */
+export const isActionableGroup = (group: { slots: SlotLike[] }) => group.slots.some((slot) => !slot.availability)
+
+export const actionableFirst = <TGroup extends { slots: SlotLike[] }>(groups: TGroup[]) =>
+  [...groups].sort((a, b) => Number(isActionableGroup(b)) - Number(isActionableGroup(a)))
+
+/** Of two assignments at the same time, show the one staff can act on, then the package one. */
+export const prefersSlot = (
+  next: { availability?: unknown; source?: unknown },
+  current: { availability?: unknown; source?: unknown },
+) =>
+  !next.availability !== !current.availability
+    ? !next.availability
+    : next.source === 'PACKAGE' && current.source !== 'PACKAGE'

@@ -26,6 +26,7 @@ import { getTaxConfig } from './tax.service.js'
 import { buildInvoicePreview, openInvoicesToCollect } from './invoiceBuilder.service.js'
 import type { InvoiceBillTo } from '../../models/invoice.model.js'
 import type { ServiceLine } from './types.js'
+import { PAUSE_REFUND } from './pauseRefunds.js'
 
 const DEFAULT_DUE_DAYS = 15
 
@@ -121,7 +122,8 @@ async function assembleLines(
 ): Promise<{ lines: ServiceLine[]; misc: MiscellaneousServiceInput[]; carried: Invoice[] }> {
   const selected = new Set(input.selectedServices)
   // Prices come from the source modules and are not editable on the invoice.
-  const lines = services.filter((s) => selected.has(s.id))
+  // Credit is the flat's money: it is applied whether or not the client selected it.
+  const lines = services.filter((s) => selected.has(s.id) || s.serviceType === ServiceType.CREDIT_FORWARD)
   const misc = (input.miscellaneousServices ?? []).filter((m) => !m.isCarryForward && !m.originalInvoiceId)
 
   const toCarry = (
@@ -160,6 +162,7 @@ async function writeInvoiceContents(
       serviceStartDate: l.serviceStartDate,
       serviceEndDate: l.serviceEndDate,
       isAdjustment: l.isAdjustment,
+      adjustmentReason: l.adjustmentReason ?? null,
       fromUnitId: l.fromUnitId,
       createdBy: userId,
     })),
@@ -220,20 +223,29 @@ async function writeInvoiceContents(
  * equally, rate from Global Settings → Tax). Carried-forward balances are added after that: they
  * already include their own discount and GST.
  */
-async function invoiceTotals(lines: ServiceLine[], misc: MiscellaneousServiceInput[], input: SaveInvoiceInput) {
+export async function invoiceTotals(lines: ServiceLine[], misc: MiscellaneousServiceInput[], input: SaveInvoiceInput) {
   const isCarried = (l: ServiceLine) => l.serviceType === ServiceType.CARRY_FORWARD
   const carriedForwardAmount = roundMoney(lines.filter(isCarried).reduce((sum, l) => sum + l.total, 0))
   const subtotal = roundMoney(
     lines.filter((l) => !isCarried(l)).reduce((sum, l) => sum + l.total, 0) +
       misc.reduce((sum, m) => sum + Number(m.quantity) * Number(m.price), 0),
   )
-  const { discount, discountPercentage, discountAmount } = computeDiscount(subtotal, input)
-  const taxable = Math.max(0, roundMoney(subtotal - discount))
+  // Pause refunds and credit are already net amounts: a discount on this bill must not shrink them.
+  const netAmounts = roundMoney(
+    lines
+      .filter((l) => l.adjustmentReason === PAUSE_REFUND || l.serviceType === ServiceType.CREDIT_FORWARD)
+      .reduce((sum, l) => sum + l.total, 0),
+  )
+  const { discount, discountPercentage, discountAmount } = computeDiscount(roundMoney(subtotal - netAmounts), input)
+  const net = roundMoney(subtotal - discount)
+  const taxable = Math.max(0, net)
+  // Refunds larger than the charges leave nothing due; the rest is credit for the next bill.
+  const creditAmount = Math.max(0, -net)
   const config = await getTaxConfig()
   const cgst = config.gstEnabled ? roundMoney((taxable * config.cgstRate) / 100) : 0
   const sgst = config.gstEnabled ? roundMoney((taxable * config.sgstRate) / 100) : 0
   const tax = roundMoney(cgst + sgst)
-  const discountedAmount = roundMoney(subtotal - discount + tax + carriedForwardAmount)
+  const discountedAmount = roundMoney(taxable + tax + carriedForwardAmount)
   return {
     subtotal,
     tax,
@@ -242,6 +254,7 @@ async function invoiceTotals(lines: ServiceLine[], misc: MiscellaneousServiceInp
     discountAmount,
     discountReason: discount ? (input.discountReason ?? null) : null,
     carriedForwardAmount,
+    creditAmount,
     discountedAmount,
     total: discountedAmount,
     gstNumber: config.gstEnabled ? config.gstNumber || null : null,
@@ -347,6 +360,20 @@ async function findEditableInvoice(invoiceWhere: Record<string, unknown>, transa
   if (locked.includes(invoice.status)) {
     throw new BillingError(`This invoice is ${invoice.status.toLowerCase().replace('_', ' ')} and cannot be changed`)
   }
+  const creditUsed = await ServicesInvoice.count({
+    where: { serviceType: ServiceType.CREDIT_FORWARD, sourceId: invoice.id, isDeleted: false },
+    include: [
+      {
+        model: Invoice,
+        as: 'invoice',
+        required: true,
+        where: { isDeleted: false, status: { [Op.notIn]: [...VOID_INVOICE_STATUSES] } },
+      },
+    ],
+    transaction,
+  })
+  if (creditUsed > 0)
+    throw new BillingError('The credit of this invoice is used on a newer invoice, so it cannot be changed')
   return invoice
 }
 

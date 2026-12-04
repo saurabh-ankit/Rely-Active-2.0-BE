@@ -1,8 +1,10 @@
 import { familyMemberOf } from '../../../utils/clinicalSubject.util.js'
 import type { Response } from 'express'
+import { DiagnosisStatus } from '../../../enums/diagnosis.enum.js'
 import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
 import { HttpError } from '../../../middlewares/error/http-error.js'
 import {
+  Consultant,
   DoctorAppointment,
   Property,
   PropertyBlock,
@@ -11,7 +13,15 @@ import {
   Resident,
   ResidentFamilyMember,
 } from '../../../models/index.js'
+import { getResidentHospitalizationState } from '../../../services/residentHospitalization.service.js'
 import { getResidentClinicalChart } from '../../../services/residentClinical.service.js'
+import {
+  appointmentAvailability,
+  dueMoment,
+  loadAvailability,
+  medicationAvailability,
+  residentAvailability,
+} from '../../../services/residentAvailability.service.js'
 import { deleteResidentAllergy, updateResidentAllergy } from '../../../services/residentAllergy.service.js'
 import { deleteResidentVital, updateResidentVital } from '../../../services/residentVital.service.js'
 import { deleteResidentMedication, updateResidentMedication } from '../../../services/residentMedication.service.js'
@@ -183,6 +193,7 @@ export async function getResidentClinical(req: AuthenticatedRequest, res: Respon
 
     const familyMemberId = familyMemberOf(res)
     const chart = await getResidentClinicalChart(residentId, familyMemberId)
+    const availability = await loadAvailability([residentId])
 
     // A family member's chart shows their own identity; the flat stays the household's.
     let profile = {
@@ -212,12 +223,35 @@ export async function getResidentClinical(req: AuthenticatedRequest, res: Respon
       }
     }
 
+    // The visit the chart was opened from: if it is paused, the doctor can't record a new diagnosis for it.
+    const appointmentId = String(req.query.appointmentId || '').trim()
+    const visit = appointmentId
+      ? await DoctorAppointment.findOne({ where: { id: appointmentId, residentId, isDeleted: false } })
+      : null
+    const visitAvailability = visit
+      ? appointmentAvailability(availability, visit, dueMoment(String(visit.appointmentDate), visit.slotTimeRange))
+      : null
+    const submitted = visitAvailability
+      ? await Consultant.count({ where: { appointmentId, isDeleted: false, status: DiagnosisStatus.COMPLETED } })
+      : 0
+
     res.status(200).json({
       success: true,
       message: 'Resident clinical chart fetched successfully',
       data: {
-        profile,
+        profile: {
+          ...profile,
+          availability: residentAvailability(availability, { residentId, familyMemberId }) ?? visitAvailability,
+        },
+        diagnosisBlocked: !!visitAvailability && !submitted,
+        // Hospitalization belongs to the resident only, never to a family member.
+        hospitalization: await getResidentHospitalizationState(residentId, familyMemberId),
         ...chart,
+        medications: chart.medications.map((m) => ({
+          ...m,
+          availability: medicationAvailability(availability, 'MEDICATION', m),
+        })),
+        insulin: chart.insulin.map((m) => ({ ...m, availability: medicationAvailability(availability, 'INSULIN', m) })),
       },
     })
   } catch (err) {

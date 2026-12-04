@@ -37,6 +37,8 @@ export interface ResidentAttributes extends BaseAttributes {
   payRentToCompany?: boolean
   careLevel?: CareLevel | null
   status: ResidentStatus
+  /** True from the moment a hospitalization note is submitted until the resident returns. */
+  isHospitalized?: boolean
   isActive?: boolean
   isDeleted?: boolean
 }
@@ -64,6 +66,7 @@ export type ResidentCreationAttributes = Optional<
   | 'payRentToCompany'
   | 'careLevel'
   | 'status'
+  | 'isHospitalized'
   | 'isActive'
   | 'isDeleted'
   | 'createdBy'
@@ -105,6 +108,7 @@ export class Resident extends BaseModel<ResidentAttributes, ResidentCreationAttr
   declare payRentToCompany: boolean
   declare careLevel: CareLevel | null
   declare status: ResidentStatus
+  declare isHospitalized: boolean
   declare isActive: boolean
   declare isDeleted: boolean
 }
@@ -216,6 +220,11 @@ Resident.init(
       type: DataTypes.ENUM('PENDING', 'ACTIVE', 'INACTIVE', 'MOVED_OUT'),
       allowNull: false,
       defaultValue: 'ACTIVE',
+    },
+    isHospitalized: {
+      type: DataTypes.BOOLEAN,
+      allowNull: false,
+      defaultValue: false,
     },
     isActive: {
       type: DataTypes.BOOLEAN,

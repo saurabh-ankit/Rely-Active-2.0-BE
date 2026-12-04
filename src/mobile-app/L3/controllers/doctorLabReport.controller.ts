@@ -1,3 +1,5 @@
+import { isDoctor } from '../../../services/doctorSpecialization.service.js'
+import { assertNurseCanAct } from '../../../services/residentAvailability.service.js'
 import { familyMemberOf } from '../../../utils/clinicalSubject.util.js'
 import { appointmentFamilyMemberId } from '../../../services/residentClinical.service.js'
 import type { Response } from 'express'
@@ -117,6 +119,10 @@ export async function createResidentLabReport(req: AuthenticatedRequest, res: Re
     if (!access.ok) {
       res.status(access.status).json({ success: false, message: access.message })
       return
+    }
+    // Doctors may still file reports; a nurse can do nothing while the person is unavailable.
+    if (!(await isDoctor(req.user?.id ?? ''))) {
+      await assertNurseCanAct({ residentId, familyMemberId: familyMemberOf(res) })
     }
 
     const resident = await Resident.findOne({

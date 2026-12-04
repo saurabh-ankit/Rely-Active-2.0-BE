@@ -1,3 +1,4 @@
+import { toggleFoodPackagePause } from '../../services/residentServicePause.service.js'
 import { Request, Response } from 'express'
 import sequelize from '../../config/db/index.js'
 import {
@@ -2343,13 +2344,7 @@ export async function togglePauseResidentPackage(req: AuthenticatedRequest, res:
       return
     }
 
-    const newStatus =
-      subscription.status === FnbSubscriptionStatus.ACTIVE ? FnbSubscriptionStatus.PAUSED : FnbSubscriptionStatus.ACTIVE
-
-    await subscription.update({
-      status: newStatus,
-      updatedBy: req.user?.id || null,
-    })
+    const newStatus = await toggleFoodPackagePause(subscription, req.user?.id || null)
 
     res.status(200).json({
       success: true,

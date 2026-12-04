@@ -34,8 +34,19 @@ import {
 import { AmenityBookingStatus } from '../../../models/amenitySlotBooking.model.js'
 import { AmenityBookingUnit } from '../../../models/amenitySlotConfig.model.js'
 import { formatTimeLabel, unitNoun } from '../../amenityBooking.service.js'
-import { addDaysYmd } from '../../../utils/roster.util.js'
-import { localDay, localDayBounds, roundMoney, toDay } from '../../../utils/billing/dates.js'
+import { PausableServiceType } from '../../../enums/residentServicePause.enum.js'
+import { addDaysYmd, parseTimeToMinutes } from '../../../utils/roster.util.js'
+import {
+  daysInclusive,
+  endOfMonth,
+  localDay,
+  localDayBounds,
+  overlapRange,
+  roundMoney,
+  startOfMonth,
+  toDay,
+} from '../../../utils/billing/dates.js'
+import { clipRanges, fullPausedDays, isDayHeld, isMomentHeld, momentOn, pausesOf } from '../pauses.js'
 import { chargeResidentId, flatFamilyMemberId, isMovedAway } from '../context.js'
 import { usageLine, type ServiceLine, type UsageSource, type UnitBillingContext } from '../types.js'
 
@@ -80,7 +91,11 @@ export const foodOrderSource: UsageSource = {
         },
       ],
     })
-    return orders.map((order) => {
+    const billable = orders.filter(
+      (order) =>
+        !isDayHeld(pausesOf(ctx.pauses, PausableServiceType.FOOD_ORDER, order.id), toDay(order.date) as string),
+    )
+    return billable.map((order) => {
       const dishes = (order.details ?? [])
         .map((d) => `${d.dish?.name || 'Item'}${Number(d.quantity) > 1 ? ` × ${Number(d.quantity)}` : ''}`)
         .join(', ')
@@ -105,6 +120,42 @@ export const foodOrderSource: UsageSource = {
 }
 
 /**
+ * What a care task charge bills after pauses: a session done while the task (or its package) was
+ * paused is not billed; a monthly add-on fee loses its paused days. Null: nothing to bill.
+ */
+export function billableTaskAmount(
+  ctx: Pick<UnitBillingContext, 'pauses'>,
+  charge: ChargeWithAssignment,
+): { total: number; note: string } | null {
+  const total = roundMoney(Number(charge.price))
+  const assignment = charge.taskAssignment
+  const windows = [
+    ...pausesOf(ctx.pauses, PausableServiceType.CARE_TASK, charge.taskAssignmentId ?? ''),
+    ...pausesOf(ctx.pauses, PausableServiceType.CARE_PACKAGE, assignment?.packageSubscriptionId ?? ''),
+  ]
+  if (!windows.length) return { total, note: '' }
+  const monthlyFee = assignment?.source !== 'PACKAGE' && String(assignment?.billingType ?? '').startsWith('MONTH')
+  if (!monthlyFee) return isMomentHeld(windows, new Date(charge.completedAt as Date)) ? null : { total, note: '' }
+
+  const month = localDay(charge.completedAt) as string
+  const active = overlapRange(
+    startOfMonth(month),
+    endOfMonth(month),
+    toDay(assignment?.startDate),
+    toDay(assignment?.endDate),
+  )
+  if (!active) return { total, note: '' }
+  const paused = clipRanges(fullPausedDays(windows), active.from, active.to).reduce(
+    (sum, r) => sum + daysInclusive(r.from, r.to),
+    0,
+  )
+  if (!paused) return { total, note: '' }
+  const activeDays = daysInclusive(active.from, active.to)
+  const reduced = roundMoney((total * (activeDays - paused)) / activeDays)
+  return reduced > 0 ? { total: reduced, note: ` · ${paused} paused day(s) not charged` } : null
+}
+
+/**
  * Care task charges. Sessions covered by a care package's complimentary quota never create a
  * charge, so only these are billed: sessions done after the package's free sessions ran out, and
  * add-on tasks outside the package (per session, or the prorated monthly add-on fee).
@@ -120,10 +171,19 @@ export const additionalTaskSource: UsageSource = {
         price: { [Op.gt]: 0 },
         completedAt: { [Op.between]: localDayBounds(from, to) },
       },
-      include: [{ model: CareTaskAssignment, as: 'taskAssignment', attributes: ['source'], required: false }],
+      include: [
+        {
+          model: CareTaskAssignment,
+          as: 'taskAssignment',
+          attributes: ['source', 'billingType', 'packageSubscriptionId', 'startDate', 'endDate'],
+          required: false,
+        },
+      ],
     })) as ChargeWithAssignment[]
-    return charges.map((charge) => {
-      const total = roundMoney(Number(charge.price))
+    return charges.flatMap((charge) => {
+      const amount = billableTaskAmount(ctx, charge)
+      if (amount === null) return []
+      const total = amount.total
       const rate = Number(charge.unitPrice) > 0 ? Number(charge.unitPrice) : total
       // Whole sessions show as qty × rate; a prorated monthly fee shows as one line at its amount.
       const sessions = total / rate
@@ -136,7 +196,7 @@ export const additionalTaskSource: UsageSource = {
         residentId: charge.residentId,
         familyMemberId: flatFamilyMemberId(ctx, charge.familyMemberId),
         name: `${charge.taskName || 'Care Task'} – ${kind}`,
-        description: `${charge.description ? `${charge.description} ` : ''}(on ${day})`,
+        description: `${charge.description ? `${charge.description} ` : ''}(on ${day})${amount.note}`,
         quantity: wholeSessions ? sessions : 1,
         price: wholeSessions ? rate : total,
         total,
@@ -173,6 +233,9 @@ export const doctorConsultationSource: UsageSource = {
       // Appointments booked before the fee was captured fall back to the doctor's current fee.
       const fee = roundMoney(Number(appt.fee ?? profile?.consultantFee ?? 0))
       if (fee <= 0) continue
+      const startsAt = parseTimeToMinutes(appt.slotTimeRange?.split('-')[0]?.trim()) ?? 0
+      const held = pausesOf(ctx.pauses, PausableServiceType.DOCTOR_APPOINTMENT, appt.id)
+      if (isMomentHeld(held, momentOn(toDay(appt.appointmentDate) as string, startsAt))) continue
       const doctorName = `${profile?.firstName || ''} ${profile?.lastName || ''}`.trim() || 'Doctor'
       const day = toDay(appt.appointmentDate) as string
       lines.push(
@@ -284,7 +347,14 @@ export const eventFeeSource: UsageSource = {
       },
       include: [{ model: Event, as: 'event', where: { entryFee: { [Op.gt]: 0 } } }],
     })) as RegistrationWithEvent[]
-    return registrations.map((reg) => {
+    const billable = registrations.filter(
+      (reg) =>
+        !isDayHeld(
+          pausesOf(ctx.pauses, PausableServiceType.EVENT_REGISTRATION, reg.id),
+          toDay(reg.registrationDate) as string,
+        ),
+    )
+    return billable.map((reg) => {
       const fee = Number(reg.event?.entryFee || 0)
       const seats = Number(reg.seatCount) || 1
       const day = toDay(reg.registrationDate) as string
@@ -382,7 +452,14 @@ export const amenityBookingSource: UsageSource = {
         },
       ],
     })) as BookingWithAmenity[]
-    return bookings.map((booking) => {
+    const billable = bookings.filter(
+      (booking) =>
+        !isMomentHeld(
+          pausesOf(ctx.pauses, PausableServiceType.AMENITY_BOOKING, booking.id),
+          momentOn(toDay(booking.date) as string, booking.startMinutes),
+        ),
+    )
+    return billable.map((booking) => {
       const total = roundMoney(Number(booking.chargeAmount))
       const count = Number(booking.unitCount) || 1
       const price = booking.unitPrice != null ? roundMoney(Number(booking.unitPrice)) : roundMoney(total / count)

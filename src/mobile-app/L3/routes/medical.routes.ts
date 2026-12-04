@@ -89,6 +89,17 @@ import {
   MAX_DIAGNOSIS_FILES,
   MAX_DIAGNOSIS_VOICE_NOTES,
 } from '../controllers/doctorDiagnosis.controller.js'
+import {
+  acknowledgeHospitalization,
+  initiateHospitalization,
+  listHospitalizationReviews,
+} from '../controllers/doctorHospitalization.controller.js'
+import {
+  acknowledgeHospitalizationSchema,
+  createDoctorHospitalizationRequestSchema,
+  hospitalizationReviewIdParamSchema,
+  listHospitalizationReviewsQuerySchema,
+} from '../../../validations/residentHospitalization.validation.js'
 import { listLocationMedicines } from '../controllers/doctorMedication.controller.js'
 import {
   listLabTestSettingsForDoctor,
@@ -265,6 +276,26 @@ router.get('/doctor/shifts/:shiftEmployeeDateId/residents', getDoctorShiftReside
 router.post(
   '/doctor/shifts/:shiftEmployeeDateId/residents/:residentId/ensure-appointment',
   ensureDoctorShiftAppointment,
+)
+
+// ── Doctor Hospitalization Reviews ───────────────────────────────────────────
+router.get(
+  '/doctor/hospitalization-requests',
+  validateQuery(listHospitalizationReviewsQuerySchema),
+  listHospitalizationReviews,
+)
+router.post(
+  '/doctor/hospitalization-requests/:id/acknowledge',
+  validateParams(hospitalizationReviewIdParamSchema),
+  validateBody(acknowledgeHospitalizationSchema),
+  acknowledgeHospitalization,
+)
+
+router.post(
+  '/doctor/residents/:residentId/hospitalization/requests',
+  validateParams(residentIdParamSchema),
+  validateBody(createDoctorHospitalizationRequestSchema),
+  initiateHospitalization,
 )
 
 // ── Doctor Appointment Diagnosis (consultants table) ─────────────────────────
