@@ -1760,6 +1760,12 @@ export async function getResidentOrdersForProperty(req: Request, res: Response):
           attributes: ['id', 'name'],
         },
         {
+          model: FnbPropertyMealSlot,
+          as: 'propertyMealSlot',
+          attributes: ['id', 'startTime', 'endTime'],
+          include: [{ model: FnbGlobalMealSlot, as: 'globalMealSlot', attributes: ['id', 'name'] }],
+        },
+        {
           model: FnbResidentOrderDetail,
           as: 'details',
           include: [
@@ -1800,6 +1806,11 @@ export async function getResidentOrdersForProperty(req: Request, res: Response):
       order: [['createdAt', 'DESC']],
     })
     orders.forEach(showDeliveryUnit)
+    // mealSlotId holds the property slot id: name the slot through it when the global lookup misses
+    for (const o of orders) {
+      const viaProperty = (o.get('propertyMealSlot') as FnbPropertyMealSlot | null)?.get('globalMealSlot')
+      if (!o.get('globalMealSlot') && viaProperty) o.setDataValue('globalMealSlot' as never, viaProperty as never)
+    }
 
     // Filter by search query if provided (searching resident name, unit number, block, floor, or order ID)
     let filteredOrders = orders
