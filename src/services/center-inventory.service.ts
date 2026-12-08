@@ -70,6 +70,29 @@ const page = <T>(records: T[], query: CenterListQuery) => ({
     totalPages: Math.ceil(records.length / query.limit),
   },
 })
+/** Orders that may still bring stock in; their unreceived quantity counts against max stock. */
+const OPEN_PO_STATUSES = ['draft', 'approval_pending', 'approved', 'pending', 'partially_received']
+async function onOrderQuantities(locationId: string, transaction: Transaction | null = null, excludePoId?: string) {
+  const orders = await InventoryPurchaseOrder.findAll({
+    where: {
+      locationId,
+      status: { [Op.in]: OPEN_PO_STATUSES },
+      ...(excludePoId ? { id: { [Op.ne]: excludePoId } } : {}),
+    },
+    attributes: ['id'],
+    transaction,
+  })
+  const lines = orders.length
+    ? await InventoryPurchaseOrderLine.findAll({
+        where: { purchaseOrderId: { [Op.in]: orders.map((o) => o.id) } },
+        transaction,
+      })
+    : []
+  const totals = new Map<string, number>()
+  for (const l of lines)
+    totals.set(l.itemId, (totals.get(l.itemId) ?? 0) + Math.max(0, l.orderedQuantity - l.receivedQuantity))
+  return totals
+}
 const matches = (value: string, search: string) => value.toLowerCase().includes(search.toLowerCase())
 // Lock the existing property row before any inventory mutation. This also serializes
 // first-time balance creation and independent POs receiving the same item.
@@ -140,7 +163,7 @@ export async function centerCategory(locationId: string, id: string) {
 }
 export async function centerItems(locationId: string, query: CenterListQuery, paginate = true) {
   const links = await InventoryItemLocation.findAll({ where: { locationId } })
-  const [items, stocks, assignments, suppliers, values] = await Promise.all([
+  const [items, stocks, assignments, suppliers, values, onOrder] = await Promise.all([
     InventoryItem.findAll({
       where: {
         id: { [Op.in]: links.map((l) => l.itemId) },
@@ -156,6 +179,7 @@ export async function centerItems(locationId: string, query: CenterListQuery, pa
       },
     }),
     InventoryFieldValue.findAll({ where: { itemId: { [Op.in]: links.map((l) => l.itemId) } } }),
+    onOrderQuantities(locationId),
   ])
   const stockMap = new Map(stocks.map((s) => [s.itemId, s.quantity]))
   const records = items
@@ -172,6 +196,8 @@ export async function centerItems(locationId: string, query: CenterListQuery, pa
         threshold: link.threshold,
         quantity,
         stockDisplay: stockDisplay(quantity, item),
+        /** Unreceived quantity on open purchase orders. */
+        onOrderQuantity: onOrder.get(item.id) ?? 0,
         suppliers: itemSuppliers,
         customFields: values.filter((v) => v.itemId === item.id).map((v) => v.toJSON()),
         wholePackagesOnly: (WHOLE_PACKAGE_TYPES as readonly string[]).includes(item.packType),
@@ -375,14 +401,21 @@ export async function savePurchaseOrder(
       fail('This purchase order can no longer be edited')
     await requireSupplier(locationId, input.supplierId, transaction)
     const items = []
+    const onOrder = await onOrderQuantities(locationId, transaction, existing?.id)
     for (const line of [...input.items].sort((a, b) => a.itemId.localeCompare(b.itemId))) {
       const { item, link } = await requireItem(locationId, line.itemId, transaction)
       await requireItemSupplier(locationId, item.id, input.supplierId, transaction)
       assertQuantity(line.orderedQuantity, item)
       if (line.orderedQuantity % item.packQuantity !== 0) fail('Purchase orders must contain whole packages')
       const stock = await InventoryStock.findOne({ where: { locationId, itemId: item.id }, transaction })
-      if (link.maxQuantity > 0 && (stock?.quantity ?? 0) + line.orderedQuantity > link.maxQuantity)
-        fail(`${item.name}: order exceeds maximum stock capacity`)
+      const pending = onOrder.get(item.id) ?? 0
+      const room = link.maxQuantity - (stock?.quantity ?? 0) - pending
+      if (link.maxQuantity > 0 && line.orderedQuantity > room)
+        fail(
+          room > 0
+            ? `${item.name}: you can order at most ${stockDisplay(room, item)} (max stock ${stockDisplay(link.maxQuantity, item)}, in stock ${stockDisplay(stock?.quantity ?? 0, item)}${pending ? `, already on order ${stockDisplay(pending, item)}` : ''})`
+            : `${item.name}: already at maximum stock (${stockDisplay(link.maxQuantity, item)}) including open orders`,
+        )
       items.push({
         ...snapshot(item),
         orderedQuantity: line.orderedQuantity,
