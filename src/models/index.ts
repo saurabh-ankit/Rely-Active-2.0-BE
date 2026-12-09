@@ -659,6 +659,12 @@ FnbResidentOrder.belongsTo(ResidentFamilyMember, { foreignKey: 'familyMemberId',
 FnbResidentOrder.belongsTo(FnbResidentPackage, { foreignKey: 'residentPackageId', as: 'residentPackage' })
 FnbResidentOrder.belongsTo(FnbPropertySpecialSlot, { foreignKey: 'specialMealSlotId', as: 'specialMealSlot' })
 FnbResidentOrder.belongsTo(FnbGlobalMealSlot, { foreignKey: 'mealSlotId', as: 'globalMealSlot' })
+// Orders store the property meal slot id in mealSlotId (the global link above matches only legacy rows)
+FnbResidentOrder.belongsTo(FnbPropertyMealSlot, {
+  foreignKey: 'mealSlotId',
+  as: 'propertyMealSlot',
+  constraints: false,
+})
 FnbResidentOrder.hasMany(FnbResidentOrderDetail, { foreignKey: 'orderId', as: 'details' })
 
 FnbResidentOrderDetail.belongsTo(FnbResidentOrder, { foreignKey: 'orderId', as: 'order' })

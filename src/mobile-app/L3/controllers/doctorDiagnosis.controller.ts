@@ -33,6 +33,12 @@ const TIME_OF_DAY: MedicationTimeOfDay[] = ['morning', 'afternoon', 'evening', '
 const ROUTES = Object.values(MedicationRoute)
 const MEAL_TIMINGS = Object.values(MedicationMealTiming)
 
+/** Client-supplied entry id, kept so the JSON and the resident_* tables share ids; must fit the CHAR(36) id column. */
+function entryId(value: unknown): string {
+  const id = typeof value === 'string' ? value.trim() : ''
+  return id && id.length <= 36 ? id : randomUUID()
+}
+
 function asArray<T>(value: unknown): T[] {
   return Array.isArray(value) ? (value as T[]) : []
 }
@@ -178,7 +184,7 @@ function parseAllergies(value: unknown): ConsultantAllergyEntry[] | { error: str
     const name = typeof item.name === 'string' ? item.name.trim() : ''
     if (!name) return { error: 'Allergy name is required' }
     out.push({
-      id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : randomUUID(),
+      id: entryId(item.id),
       name,
       note: typeof item.note === 'string' ? item.note.trim() || null : null,
       recordedAt: parseRecordedAt(item.recordedAt),
@@ -222,7 +228,7 @@ async function parseVitals(value: unknown): Promise<ConsultantVitalEntry[] | { e
     }
 
     out.push({
-      id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : randomUUID(),
+      id: entryId(item.id),
       vitalSettingId: setting.id,
       name: setting.name,
       unit: setting.unit,
@@ -279,7 +285,7 @@ async function parseMedications(
     }
 
     out.push({
-      id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : randomUUID(),
+      id: entryId(item.id),
       inventoryItemId,
       medicineName:
         typeof item.medicineName === 'string' && item.medicineName.trim() ? item.medicineName.trim() : inv.name,
