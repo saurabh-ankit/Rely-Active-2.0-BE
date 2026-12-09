@@ -6,6 +6,8 @@ export interface UserLocationAttributes extends BaseAttributes {
   userId: string
   locId: string
   roleId?: string | null
+  /** Name of an OTHER role (e.g. "Driver"); null for every other role. */
+  roleName?: string | null
   companyId?: string | null
   departmentId?: string | null
   jobCategoryId?: string | null
@@ -18,6 +20,7 @@ export type UserLocationCreationAttributes = Optional<
   UserLocationAttributes,
   | 'id'
   | 'roleId'
+  | 'roleName'
   | 'companyId'
   | 'departmentId'
   | 'jobCategoryId'
@@ -43,6 +46,7 @@ export class UserLocation
   declare userId: string
   declare locId: string
   declare roleId: string | null
+  declare roleName: string | null
   declare companyId: string | null
   declare departmentId: string | null
   declare jobCategoryId: string | null
@@ -70,6 +74,10 @@ UserLocation.init(
     },
     roleId: {
       type: DataTypes.UUID,
+      allowNull: true,
+    },
+    roleName: {
+      type: DataTypes.STRING(100),
       allowNull: true,
     },
     companyId: {

@@ -1,5 +1,5 @@
 import { Op } from 'sequelize'
-import { Shift, ShiftArea, ShiftAssignment, ShiftDate } from '../models/index.js'
+import { Shift, ShiftArea, ShiftAssignment, ShiftDate, UserLocation } from '../models/index.js'
 import { ShiftEmployeeDateStatus } from '../enums/roster.enum.js'
 import { businessClock } from '../utils/roster.util.js'
 
@@ -35,17 +35,20 @@ function timeToMinutes(value?: string | null): number | null {
 /**
  * Today's shift for each employee.
  * Returns a map of employeeId -> shift info (only employees with a shift today).
+ * With `departmentId`, only shifts that count for that department: shifts for all of the
+ * person's roles, and shifts limited to their role in that department.
  */
 export async function getShiftInfoForEmployees(
   employeeIds: string[],
   locId?: string,
+  departmentId?: string | null,
 ): Promise<Record<string, EmployeeShiftInfo>> {
   if (employeeIds.length === 0) return {}
 
   // Shift days and hours are in Indian time; the server's own clock may be UTC.
   const { ymd: today, weekday: todayName, minutes: nowMinutes } = businessClock()
 
-  const assignments = (await ShiftAssignment.findAll({
+  const allAssignments = (await ShiftAssignment.findAll({
     where: {
       employeeId: { [Op.in]: employeeIds },
       isActive: true,
@@ -57,9 +60,13 @@ export async function getShiftInfoForEmployees(
     include: [
       { model: Shift, as: 'shift', required: false },
       { model: ShiftArea, as: 'area', required: false, attributes: ['id', 'areaName', 'areaType'] },
+      { model: UserLocation, as: 'userLocation', required: false, attributes: ['id', 'departmentId'] },
     ],
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
   })) as any[]
+  const assignments = departmentId
+    ? allAssignments.filter((a) => !a.userLocationId || a.userLocation?.departmentId === departmentId)
+    : allAssignments
 
   // Today's roster entries marking someone absent / off
   const offAssignmentIds = new Set<string>()

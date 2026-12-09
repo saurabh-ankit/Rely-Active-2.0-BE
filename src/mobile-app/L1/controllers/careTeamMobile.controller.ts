@@ -18,7 +18,7 @@ export interface CareTeamMember {
   userId: string
   /** From the staff member's profile (falls back to their login email) */
   name: string
-  /** Their role at the resident's property, e.g. "Doctor", "Nurse", "Caretaker" */
+  /** Their role at the resident's property, e.g. "Doctor", "Nurse", "Caregiver" */
   role: string | null
   specialization: string | null
   /** In-house or visiting medical staff (job category at the resident's property) */

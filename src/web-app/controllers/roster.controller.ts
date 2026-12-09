@@ -59,6 +59,14 @@ import {
   rosterWindow,
   type StaffClash,
 } from '../../utils/staffAvailability.util.js'
+import {
+  holdsDepartmentAt,
+  limitedRoleOf,
+  resolveShiftRole,
+  shiftRoleLabel,
+  shiftRoleListInclude,
+} from '../../utils/shiftRole.util.js'
+import { isCombinableRoleCode } from '../../services/userRoles.service.js'
 
 // ── Shift settings / policies / CRUD ──────────────────────────────────────────
 export const getSettings = async (req: AuthenticatedRequest, res: Response) => {
@@ -541,6 +549,7 @@ export const listEmployeeShifts = async (req: AuthenticatedRequest, res: Respons
           association: 'amenity',
           attributes: ['id', 'name'],
         },
+        shiftRoleListInclude,
       ],
       order: [['startDate', 'ASC']],
     })
@@ -678,6 +687,18 @@ export const createEmployeeShift = async (req: AuthenticatedRequest, res: Respon
       return res.status(400).json(errorResponse(medicalLocationError))
     }
 
+    // The role this shift is for (null = all of the person's roles here).
+    const shiftRole = await resolveShiftRole({
+      employeeId,
+      locationId,
+      requested: req.body.userLocationId === undefined ? undefined : req.body.userLocationId || null,
+      hasPlace: !!(resolvedAreaId || resolvedAmenityId || hasUnitHierarchy),
+    })
+    if (shiftRole.error !== undefined) {
+      return res.status(400).json(errorResponse(shiftRole.error))
+    }
+
+    // One duty at a time across every property and role (see utils/staffAvailability).
     const conflict = await checkShiftAssignmentOverlap(
       employeeId,
       startDate,
@@ -694,6 +715,7 @@ export const createEmployeeShift = async (req: AuthenticatedRequest, res: Respon
     }
 
     const assignment = await ShiftAssignment.create({
+      userLocationId: shiftRole.userLocationId,
       employeeId,
       shiftId,
       locationId,
@@ -970,6 +992,23 @@ export const updateEmployeeShift = async (req: AuthenticatedRequest, res: Respon
       }
     }
 
+    // The role this shift is for: kept unless sent, and re-checked against the (next) employee.
+    const shiftRole = await resolveShiftRole({
+      employeeId: nextEmp,
+      locationId,
+      requested:
+        payload.userLocationId !== undefined
+          ? payload.userLocationId || null
+          : nextEmp !== assignmentData.employeeId
+            ? null
+            : undefined,
+      hasPlace: !!(nextAreaId || nextAmenityId || nextBlockId || nextFloorId || nextUnitId),
+      current: assignment.userLocationId,
+    })
+    if (shiftRole.error !== undefined) {
+      return res.status(400).json(errorResponse(shiftRole.error))
+    }
+
     const conflict = await checkShiftAssignmentOverlap(
       nextEmp,
       nextStart,
@@ -1001,6 +1040,7 @@ export const updateEmployeeShift = async (req: AuthenticatedRequest, res: Respon
     if (payload.slotTimeRange !== undefined) {
       updatePayload.slotTimeRange = nextSlot
     }
+    updatePayload.userLocationId = shiftRole.userLocationId
 
     await assignment.update({ ...updatePayload, locationId, updatedBy })
 
@@ -1197,6 +1237,7 @@ async function syncRosterGroup(
     workingDays: primary.workingDays,
     slotTimeRange: primary.slotTimeRange ?? null,
     notes: primary.notes ?? null,
+    userLocationId: primary.userLocationId ?? null,
   }
 
   for (const sibling of siblings) {
@@ -1737,6 +1778,24 @@ export const bulkCreateEmployeeShifts = async (req: AuthenticatedRequest, res: R
 
     const conflicts: string[] = []
 
+    // The role each employee's shift is for (null = all of their roles here).
+    const employeeRoles = (req.body.employeeRoles || {}) as Record<string, string | null>
+    const roleByEmployee: Record<string, string | null> = {}
+    const hasPlaceTarget = hasAreaTarget || hasAmenityTarget || hasUnitHierarchyTarget
+    for (const employeeId of employeeIds) {
+      const shiftRole = await resolveShiftRole({
+        employeeId,
+        locationId,
+        requested: employeeRoles[employeeId] === undefined ? undefined : employeeRoles[employeeId] || null,
+        hasPlace: hasPlaceTarget,
+      })
+      if (shiftRole.error !== undefined) {
+        conflicts.push(`${employeeMap[String(employeeId)] || 'Unknown Employee'}: ${shiftRole.error}`)
+      } else {
+        roleByEmployee[String(employeeId)] = shiftRole.userLocationId
+      }
+    }
+
     for (const employeeId of employeeIds) {
       const effectiveDays = effectiveWorkingDaysByEmployee[String(employeeId)]
       if (!effectiveDays || effectiveDays.length === 0) continue
@@ -1767,6 +1826,7 @@ export const bulkCreateEmployeeShifts = async (req: AuthenticatedRequest, res: R
       if (!effectiveDays || effectiveDays.length === 0) continue
       for (const target of targets) {
         assignmentData.push({
+          userLocationId: roleByEmployee[String(employeeId)] ?? null,
           employeeId,
           shiftId,
           locationId,
@@ -2020,10 +2080,12 @@ const isDoctorRole = (r?: string) => {
   return lower.includes('doctor') || lower.includes('dr')
 }
 const isNurseRole = (r?: string) => (r || '').toLowerCase().includes('nurse')
-const isCaretakerRole = (r?: string) => (r || '').toLowerCase().includes('caretaker')
+const isCaretakerRole = (r?: string) => /caretaker|caregiver/i.test(r || '') // code CARETAKER, shown as Caregiver
 
 const isSameRoleGroup = (roleA?: string, roleB?: string) => {
   if (!roleA || !roleB) return true
+  // Operational Staff and named Other roles are one group (their department is checked separately).
+  if (isCombinableRoleCode(roleA) && isCombinableRoleCode(roleB)) return true
   if (isDoctorRole(roleA) && isDoctorRole(roleB)) return true
   if (isNurseRole(roleA) && isNurseRole(roleB)) return true
   if (isCaretakerRole(roleA) && isCaretakerRole(roleB)) return true
@@ -2375,6 +2437,7 @@ export const listShiftEmployeeDates = async (req: AuthenticatedRequest, res: Res
               association: 'amenity',
               attributes: ['id', 'name'],
             },
+            shiftRoleListInclude,
           ],
         },
         {
@@ -2609,6 +2672,19 @@ export const coverShiftEmployeeDate = async (req: AuthenticatedRequest, res: Res
         )
     }
 
+    // A shift for one role (e.g. Driver) is covered by someone in that role's department here.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const coverRole = await limitedRoleOf((shiftDate as any).shiftAssignment)
+    if (coverRole && !(await holdsDepartmentAt(coveredByEmployeeId, locationId, coverRole.departmentId))) {
+      return res
+        .status(400)
+        .json(
+          errorResponse(
+            `This shift is for the ${shiftRoleLabel(coverRole)} role (${coverRole.department?.name || 'its department'}); choose someone in that department at this property.`,
+          ),
+        )
+    }
+
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const assignment = (shiftDate as any).shiftAssignment
     const coverWindow = resolveDateWindow({
@@ -2737,6 +2813,24 @@ export const swapShiftEmployeeDates = async (req: AuthenticatedRequest, res: Res
     const sourceAssignment = (source as any).shiftAssignment
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const targetAssignment = (target as any).shiftAssignment
+
+    // Each takes over the other's day: a shift for one role needs someone in that role's department.
+    for (const [assignmentForRole, taker] of [
+      [sourceAssignment, targetEmpId],
+      [targetAssignment, sourceEmpId],
+    ] as const) {
+      const role = await limitedRoleOf(assignmentForRole, transaction)
+      if (role && !(await holdsDepartmentAt(taker, locationId, role.departmentId, transaction))) {
+        await transaction.rollback()
+        return res
+          .status(400)
+          .json(
+            errorResponse(
+              `One of these shifts is for the ${shiftRoleLabel(role)} role (${role.department?.name || 'its department'}); both employees need that department at this property to swap.`,
+            ),
+          )
+      }
+    }
     const sourceWindow = resolveDateWindow({
       slotTimeRange: sourceAssignment?.slotTimeRange,
       shift: sourceAssignment?.shift,

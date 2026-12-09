@@ -13,13 +13,19 @@ export interface StaffLocationInfo {
   name: string
   roleCode: string | null
   onShiftNow: boolean
-  nextShift: { shiftName: string; start: string; end: string } | null
+  nextShift: { shiftName: string; roleLabel: string | null; start: string; end: string } | null
 }
 
 const fmt = (d: Date) => d.toISOString().slice(0, 16).replace('T', ' ')
 
+const ADMIN_CODES = ['ADMIN', 'SUPER_ADMIN']
+
+/**
+ * The staff member's active rows. A Doctor or Nurse who is also a Property Admin works in the
+ * staff app only at their medical properties: admin-only rows are left out when they hold others.
+ */
 async function staffPostings(userId: string) {
-  return (await UserLocation.findAll({
+  const rows = (await UserLocation.findAll({
     where: { userId, isDeleted: false, isActive: true },
     attributes: ['locId', 'createdAt'],
     include: [
@@ -28,6 +34,8 @@ async function staffPostings(userId: string) {
     ],
     order: [['createdAt', 'ASC']],
   })) as Array<UserLocation & { role?: Role; property?: Property }>
+  const isAdminRow = (r: { role?: Role }) => ADMIN_CODES.includes((r.role?.code || '').toUpperCase())
+  return rows.some((r) => !isAdminRow(r)) ? rows.filter((r) => !isAdminRow(r)) : rows
 }
 
 async function dutiesAround(userId: string): Promise<{ now: Date; duties: StaffDuty[] }> {
@@ -73,7 +81,9 @@ export async function describeStaffLocations(userId: string): Promise<StaffLocat
       name: p.property?.property_name || 'Property',
       roleCode: p.role?.code || null,
       onShiftNow: here.some((d) => d.start <= now && now < d.end),
-      nextShift: next ? { shiftName: next.shiftName, start: fmt(next.start), end: fmt(next.end) } : null,
+      nextShift: next
+        ? { shiftName: next.shiftName, roleLabel: next.roleLabel, start: fmt(next.start), end: fmt(next.end) }
+        : null,
     })
   }
   return out
