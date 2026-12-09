@@ -2,6 +2,7 @@ import bcrypt from 'bcryptjs'
 import { Op } from 'sequelize'
 import sequelize from '../config/db/index.js'
 import { Department, JobCategory, Property, Resource, Role, User, UserDetail, UserLocation } from '../models/index.js'
+import { ensureDefaultInventoryCategories } from '../services/defaultInventoryCategories.service.js'
 
 export async function seedRbacData() {
   console.log('🌱 Starting RBAC & Super Admin Seeder...')
@@ -311,6 +312,10 @@ export async function seedRbacData() {
       },
     })
   }
+
+  // ── 6. Default inventory categories (Pharmacy) at every location ───────────
+  await ensureDefaultInventoryCategories()
+  console.log('✅ Default inventory categories seeded: Pharmacy')
 
   console.log('🎉 Super Admin user seeded successfully!')
   console.log(`   Email: ${superAdminEmail}`)

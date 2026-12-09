@@ -9,6 +9,7 @@ import {
   rollbackLastMigration,
   runMigrations,
 } from '../config/migrations/runner.js'
+import { seedRbacData } from './seed.js'
 
 const command = process.argv[2] ?? 'help'
 const argument = process.argv[3]
@@ -61,6 +62,9 @@ async function main() {
         console.log('🚀 Migration running finished successfully!')
         printMigrations('Executed', executed)
         console.log('✨ All migrations finished!')
+        // Seed base data (roles, departments, super admin, default inventory categories)
+        // once every table exists. The seeder is safe to run repeatedly.
+        await seedRbacData()
         break
       }
       case 'down':

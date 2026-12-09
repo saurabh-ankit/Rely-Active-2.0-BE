@@ -63,3 +63,18 @@ export const amenitySlotBookingParamsSchema = amenitySlotParamsSchema.extend({
 export const amenitySlotBlockParamsSchema = amenitySlotParamsSchema.extend({
   blockId: z.string().uuid('Valid blockId is required'),
 })
+
+export const amenityBookingHistoryParamsSchema = z.object({
+  locationId: z.string().uuid('Valid locationId is required'),
+})
+
+export const amenityBookingHistoryQuerySchema = z
+  .object({
+    from: z.string().regex(YMD_REGEX, 'from must be in YYYY-MM-DD format'),
+    to: z.string().regex(YMD_REGEX, 'to must be in YYYY-MM-DD format'),
+    status: z.enum(['UPCOMING', 'COMPLETED', 'CANCELLED']).optional(),
+    search: z.string().trim().max(100).optional(),
+    page: z.coerce.number().int().min(1).default(1),
+    pageSize: z.coerce.number().int().min(1).max(100).default(20),
+  })
+  .refine((q) => q.from <= q.to, { message: 'from must be on or before to', path: ['to'] })
