@@ -38,6 +38,15 @@ import {
   syncSuperAdminLocations,
 } from '../../services/superAdmin.service.js'
 import type { WeekDay } from '../../enums/roster.enum.js'
+import {
+  currentRoleInputs,
+  groupUserRoles,
+  readRolesInput,
+  resolveRoles,
+  syncUserRoles,
+  type ResolvedRole,
+  type RoleInput,
+} from '../../services/userRoles.service.js'
 
 function sanitizeUuid(id: string | null | undefined): string | null {
   if (!id || typeof id !== 'string') return null
@@ -62,109 +71,6 @@ function normalizeWeekOffDays(body: Record<string, unknown>): WeekDay[] | null |
   return days.length > 0 ? days : null
 }
 
-interface RoleDeptJobCatValidationResult {
-  valid: boolean
-  error?: string
-  cleanDeptId: string | null
-  cleanJobCatId: string | null
-}
-
-async function validateAndSanitizeRoleDeptJobCat(
-  roleCode: string | null | undefined,
-  deptIdInput: string | null | undefined,
-  jobCatIdInput: string | null | undefined,
-): Promise<RoleDeptJobCatValidationResult> {
-  const roleUpper = (roleCode || '').toUpperCase()
-  let cleanDeptId = sanitizeUuid(deptIdInput)
-  let cleanJobCatId = sanitizeUuid(jobCatIdInput)
-
-  if (['SUPER_ADMIN', 'ADMIN'].includes(roleUpper)) {
-    return {
-      valid: true,
-      cleanDeptId: null,
-      cleanJobCatId: null,
-    }
-  }
-
-  if (['DOCTOR', 'NURSE', 'CARETAKER'].includes(roleUpper)) {
-    const medDept = await Department.findOne({ where: { code: 'MED' } })
-    if (!medDept) {
-      return {
-        valid: false,
-        error: 'Medical department (MED) does not exist in the system.',
-        cleanDeptId: null,
-        cleanJobCatId: null,
-      }
-    }
-
-    if (cleanDeptId && cleanDeptId !== medDept.id) {
-      return {
-        valid: false,
-        error: 'For Doctor, Nurse, and Caretaker, operational department must be Medical.',
-        cleanDeptId: null,
-        cleanJobCatId: null,
-      }
-    }
-    cleanDeptId = medDept.id
-
-    const medJobCats = await JobCategory.findAll({ where: { departmentId: medDept.id } })
-    const inhouseCat = medJobCats.find(
-      (jc) => (jc.code || '').toUpperCase() === 'MED_INHOUSE' || jc.name.toLowerCase().includes('inhouse'),
-    )
-    const visitingCat = medJobCats.find(
-      (jc) => (jc.code || '').toUpperCase() === 'MED_VISITING' || jc.name.toLowerCase().includes('visiting'),
-    )
-
-    if (roleUpper === 'DOCTOR') {
-      if (cleanJobCatId) {
-        const isValidDocCat = [inhouseCat?.id, visitingCat?.id].filter(Boolean).includes(cleanJobCatId)
-        if (!isValidDocCat) {
-          return {
-            valid: false,
-            error: 'For Doctor, job category must be either Inhouse or Visiting.',
-            cleanDeptId: null,
-            cleanJobCatId: null,
-          }
-        }
-      } else if (inhouseCat) {
-        cleanJobCatId = inhouseCat.id
-      }
-    } else {
-      // NURSE or CARETAKER
-      if (inhouseCat) {
-        if (cleanJobCatId && cleanJobCatId !== inhouseCat.id) {
-          return {
-            valid: false,
-            error: 'For Nurse and Caretaker, job category must be Inhouse.',
-            cleanDeptId: null,
-            cleanJobCatId: null,
-          }
-        }
-        cleanJobCatId = inhouseCat.id
-      }
-    }
-  } else {
-    // Non-medical roles (MANAGER, EMPLOYEE, VENDOR, etc.): Cannot be assigned to Medical department
-    if (cleanDeptId) {
-      const medDept = await Department.findOne({ where: { code: 'MED' } })
-      if (medDept && cleanDeptId === medDept.id) {
-        return {
-          valid: false,
-          error: 'The Medical department is reserved exclusively for Doctor, Nurse, and Caretaker roles.',
-          cleanDeptId: null,
-          cleanJobCatId: null,
-        }
-      }
-    }
-  }
-
-  return {
-    valid: true,
-    cleanDeptId,
-    cleanJobCatId,
-  }
-}
-
 function parseConsultantFee(raw: unknown): number | null {
   if (raw === undefined || raw === null || raw === '') return null
   const n = typeof raw === 'number' ? raw : Number(String(raw).trim())
@@ -183,6 +89,16 @@ async function isVisitingJobCategory(jobCatId: string | null): Promise<boolean> 
  * Visiting doctors require a positive consultant fee; all other job categories clear it.
  * When `feeProvided` is false (update without the field), keep an existing positive fee.
  */
+/**
+ * The job category the consultant fee follows: the Doctor role's (a Doctor can also be a
+ * Property Admin), else the only role's.
+ */
+function feeJobCategoryOf(roles: Array<{ roleCode?: string | null; jobCategoryId?: string | null }>): string | null {
+  const doctor = roles.find((r) => (r.roleCode || '').toUpperCase() === 'DOCTOR')
+  if (doctor) return doctor.jobCategoryId ?? null
+  return roles.length === 1 ? (roles[0]!.jobCategoryId ?? null) : null
+}
+
 async function resolveConsultantFeeForJobCat(
   jobCatId: string | null,
   rawFee: unknown,
@@ -238,6 +154,8 @@ function formatUserResponse(user: unknown): Record<string, unknown> | null {
     ...plain,
     userLocations: enrichedULocs,
     userRoles: enrichedULocs,
+    // The person's roles (one per department), each with the properties it covers.
+    roles: groupUserRoles(uLocs.filter((ul) => !ul.isDeleted) as unknown as Parameters<typeof groupUserRoles>[0]),
   }
 }
 
@@ -476,43 +394,85 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
     const uName = username ? username.trim() : null
     const jCategoryId = jobCategoryId || job_category_id || null
     const mgrId = managerId || manager_id || null
-    if (RETIRED_ROLE_CODES.includes(String(roleCode || '').toUpperCase())) {
-      res.status(400).json({ success: false, message: 'The Manager role is retired. Use Admin or an employee role.' })
-      return
-    }
-    {
-      // Reports to: an admin of each property, checked before the user is created.
-      const locList = (
-        (propertyIds ??
-          req.body.locIds ??
-          req.body.locationIds ??
-          (defaultLocationId ? [defaultLocationId] : [])) as unknown[]
-      ).filter((l): l is string => typeof l === 'string' && l.trim() !== '')
-      const pm = req.body.propertyManagers || req.body.property_managers
-      const reportMap: Record<string, string | null> = {}
-      if (pm && typeof pm === 'object') {
-        for (const [l, m] of Object.entries(pm as Record<string, unknown>)) {
-          reportMap[l] = typeof m === 'string' && m.trim() ? m.trim() : null
-        }
-      } else if (mgrId) {
-        for (const l of locList) reportMap[l] = String(mgrId)
+
+    // Roles: `roles` (one entry per role, each with its own properties), or the single-role
+    // fields (roleCode, departmentId, jobCategoryId, propertyIds) as one role.
+    const rolesInput = readRolesInput(req.body as Record<string, unknown>)
+    const legacyLocIds = (() => {
+      const raw = propertyIds !== undefined ? propertyIds : (req.body.locIds ?? req.body.locationIds)
+      if (Array.isArray(raw)) {
+        return Array.from(
+          new Set(raw.filter((id: unknown): id is string => typeof id === 'string' && id.trim() !== '')),
+        )
       }
-      const reportError = await validateReportingAdmins(reportMap)
-      if (reportError) {
-        res.status(400).json({ success: false, message: reportError })
-        return
-      }
-    }
-    const isSuperAdminTarget = isSuperAdminRoleCode(roleCode)
+      return defaultLocationId ? [String(defaultLocationId)] : []
+    })()
+    const roleInputs: RoleInput[] = rolesInput ?? [
+      { roleCode: String(roleCode || ''), departmentId, jobCategoryId: jCategoryId, locIds: legacyLocIds },
+    ]
+    const isSuperAdminTarget = roleInputs.some((r) => isSuperAdminRoleCode(r.roleCode))
     const operatingUserIdForGuard = (req as AuthenticatedRequest).user?.id || null
 
     if (isSuperAdminTarget) {
       await assertCallerIsSuperAdmin(operatingUserIdForGuard)
+      if (roleInputs.length > 1) {
+        res.status(400).json({ success: false, message: 'A Super Admin cannot hold other roles.' })
+        return
+      }
       if (!password || (!uName && !email)) {
         res.status(400).json({
           success: false,
           message: 'A Super Admin needs a username (or email) and a password to log in.',
         })
+        return
+      }
+      // Super admins get every property; syncSuperAdminLocations below writes the final rows.
+      const allProperties = await Property.findAll({ where: { isDeleted: false }, attributes: ['id'] })
+      roleInputs[0]!.locIds = allProperties.map((p) => p.id)
+    }
+
+    if (roleInputs.every((r) => r.locIds.length === 0)) {
+      res.status(400).json({ success: false, message: 'At least one property location is required' })
+      return
+    }
+
+    // Checked before anything is written, so a bad role never leaves a half-made user behind.
+    const resolvedRoles: ResolvedRole[] = await resolveRoles(roleInputs)
+    const allLocIds = Array.from(new Set(resolvedRoles.flatMap((r) => r.locIds)))
+    // Consultant fee follows the Doctor role's job category (Visiting needs a fee).
+    const feeJobCatId = feeJobCategoryOf(resolvedRoles)
+    const feeResult = await resolveConsultantFeeForJobCat(
+      feeJobCatId,
+      req.body.consultantFee ?? req.body.consultant_fee,
+    )
+    if (!feeResult.ok) {
+      res.status(400).json({ success: false, message: feeResult.error })
+      return
+    }
+
+    const hasPropMgrMap =
+      (req.body.propertyManagers && typeof req.body.propertyManagers === 'object') ||
+      (req.body.property_managers && typeof req.body.property_managers === 'object')
+    const propMgrMap = (req.body.propertyManagers || req.body.property_managers || {}) as Record<string, unknown>
+    const cleanMgrId = sanitizeUuid(mgrId)
+    const managerFor = (pId: string): string | null => {
+      if (!hasPropMgrMap) return cleanMgrId
+      const raw = propMgrMap[pId]
+      return typeof raw === 'string' && raw.trim() !== '' ? sanitizeUuid(raw) : null
+    }
+    {
+      // Reports to: an admin of each property, checked before the user is created.
+      const reportMap: Record<string, string | null> = {}
+      if (hasPropMgrMap) {
+        for (const [l, m] of Object.entries(propMgrMap)) {
+          reportMap[l] = typeof m === 'string' && m.trim() ? m.trim() : null
+        }
+      } else if (mgrId) {
+        for (const l of allLocIds) reportMap[l] = String(mgrId)
+      }
+      const reportError = await validateReportingAdmins(reportMap)
+      if (reportError) {
+        res.status(400).json({ success: false, message: reportError })
         return
       }
     }
@@ -538,16 +498,6 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
 
     const passwordHash = password ? await bcrypt.hash(password, 10) : await bcrypt.hash('Password@123', 10)
     const operatingUserId = (req as AuthenticatedRequest).user?.id || null
-
-    const user = await User.create({
-      username: uName || undefined,
-      email: email || undefined,
-      phone: phone || undefined,
-      passwordHash,
-      status: 'ACTIVE',
-      createdBy: operatingUserId,
-      updatedBy: operatingUserId,
-    })
 
     let photoUrl: string | null = req.body.photoUrl || req.body.photo_url || null
     const uploadedFile =
@@ -578,144 +528,99 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
       finalEmpCode = candidate
     }
 
-    await UserDetail.create({
-      userId: user.id,
-      firstName: fName,
-      lastName: lName || null,
-      employeeCode: finalEmpCode,
-      dateOfJoining: req.body.dateOfJoining || req.body.date_of_joining || new Date().toISOString().split('T')[0],
-      phone: phone || null,
-      gender: req.body.gender || null,
-      dateOfBirth: req.body.dateOfBirth || req.body.date_of_birth || null,
-      emergencyContact: req.body.emergencyContact || req.body.emergency_contact || null,
-      bloodGroup: req.body.bloodGroup || req.body.blood_group || null,
-      qualification: req.body.qualification || null,
-      experience: req.body.experience || null,
-      address: req.body.address || null,
-      photoUrl: photoUrl || null,
-      weekOffDays: normalizeWeekOffDays(req.body as Record<string, unknown>) ?? null,
-      createdBy: operatingUserId,
-      updatedBy: operatingUserId,
-    })
-
-    // Validate and sanitize Role, Operational Department, and Job Category
-    const roleDeptValidation = await validateAndSanitizeRoleDeptJobCat(roleCode, departmentId, jCategoryId)
-    if (!roleDeptValidation.valid) {
-      res.status(400).json({ success: false, message: roleDeptValidation.error })
-      return
-    }
-
-    const cleanDeptId = roleDeptValidation.cleanDeptId
-    const cleanJobCatId = roleDeptValidation.cleanJobCatId
-
-    const feeResult = await resolveConsultantFeeForJobCat(
-      cleanJobCatId,
-      req.body.consultantFee ?? req.body.consultant_fee,
-    )
-    if (!feeResult.ok) {
-      res.status(400).json({ success: false, message: feeResult.error })
-      return
-    }
-    await UserDetail.update(
-      { consultantFee: feeResult.value, updatedBy: operatingUserId },
-      { where: { userId: user.id } },
-    )
-
-    let targetRoleId: string | null = null
-    if (roleCode) {
-      const targetRole = await Role.findOne({ where: { code: roleCode } })
-      if (targetRole) targetRoleId = targetRole.id
-    }
-
-    // Insert user_locations and employee_managers mapping
     const cleanCompId = sanitizeUuid(companyId)
-    const cleanMgrId = sanitizeUuid(mgrId)
-
-    const locationIds =
-      propertyIds !== undefined ? propertyIds : req.body.locIds !== undefined ? req.body.locIds : req.body.locationIds
-    let pIdsToCreate: string[] = []
-    if (locationIds && Array.isArray(locationIds)) {
-      pIdsToCreate = Array.from(
-        new Set(locationIds.filter((id: unknown): id is string => typeof id === 'string' && id.trim() !== '')),
-      )
-    } else if (defaultLocationId) {
-      pIdsToCreate = [defaultLocationId]
-    }
-
-    if (isSuperAdminTarget) {
-      // Super admins get every property; syncSuperAdminLocations below writes the final rows.
-      const allProperties = await Property.findAll({ where: { isDeleted: false }, attributes: ['id'] })
-      pIdsToCreate = allProperties.map((p) => p.id)
-    }
-
-    if (pIdsToCreate.length === 0) {
-      res.status(400).json({ success: false, message: 'At least one property location is required' })
-      return
-    }
-
-    const hasPropMgrMap =
-      (req.body.propertyManagers && typeof req.body.propertyManagers === 'object') ||
-      (req.body.property_managers && typeof req.body.property_managers === 'object')
-    const propMgrMap = req.body.propertyManagers || req.body.property_managers || {}
-
-    for (const pId of pIdsToCreate) {
-      const rawPropMgr = propMgrMap[pId]
-      let specificMgrId: string | null = null
-
-      if (hasPropMgrMap) {
-        if (
-          rawPropMgr !== undefined &&
-          rawPropMgr !== null &&
-          typeof rawPropMgr === 'string' &&
-          rawPropMgr.trim() !== ''
-        ) {
-          specificMgrId = sanitizeUuid(rawPropMgr)
-        } else {
-          specificMgrId = null
-        }
-      } else {
-        specificMgrId = cleanMgrId
-      }
-
-      await UserLocation.create({
-        userId: user.id,
-        locId: pId,
-        roleId: targetRoleId,
-        companyId: cleanCompId,
-        departmentId: cleanDeptId,
-        jobCategoryId: cleanJobCatId,
-        createdBy: operatingUserId,
-        updatedBy: operatingUserId,
-      })
-
-      if (specificMgrId) {
-        await EmployeeManager.create({
-          userId: user.id,
-          managerId: specificMgrId,
-          locId: pId,
+    const transaction = await sequelize.transaction()
+    let userId: string
+    try {
+      const user = await User.create(
+        {
+          username: uName || undefined,
+          email: email || undefined,
+          phone: phone || undefined,
+          passwordHash,
+          status: 'ACTIVE',
           createdBy: operatingUserId,
           updatedBy: operatingUserId,
+        },
+        { transaction },
+      )
+      userId = user.id
+
+      await UserDetail.create(
+        {
+          userId: user.id,
+          firstName: fName,
+          lastName: lName || null,
+          employeeCode: finalEmpCode,
+          dateOfJoining: req.body.dateOfJoining || req.body.date_of_joining || new Date().toISOString().split('T')[0],
+          phone: phone || null,
+          gender: req.body.gender || null,
+          dateOfBirth: req.body.dateOfBirth || req.body.date_of_birth || null,
+          emergencyContact: req.body.emergencyContact || req.body.emergency_contact || null,
+          bloodGroup: req.body.bloodGroup || req.body.blood_group || null,
+          qualification: req.body.qualification || null,
+          experience: req.body.experience || null,
+          address: req.body.address || null,
+          photoUrl: photoUrl || null,
+          weekOffDays: normalizeWeekOffDays(req.body as Record<string, unknown>) ?? null,
+          consultantFee: feeResult.value,
+          createdBy: operatingUserId,
+          updatedBy: operatingUserId,
+        },
+        { transaction },
+      )
+
+      if (!isSuperAdminTarget) {
+        // One user_locations row per role × property.
+        await syncUserRoles({
+          userId: user.id,
+          roles: resolvedRoles,
+          companyId: cleanCompId,
+          operatingUserId,
+          transaction,
         })
+        for (const pId of allLocIds) {
+          const specificMgrId = managerFor(pId)
+          if (specificMgrId) {
+            await EmployeeManager.create(
+              {
+                userId: user.id,
+                managerId: specificMgrId,
+                locId: pId,
+                createdBy: operatingUserId,
+                updatedBy: operatingUserId,
+              },
+              { transaction },
+            )
+          }
+        }
       }
+      await transaction.commit()
+    } catch (tErr) {
+      await transaction.rollback()
+      throw tErr
     }
 
     if (isSuperAdminTarget) {
-      await syncSuperAdminLocations(user.id, operatingUserId)
+      await syncSuperAdminLocations(userId, operatingUserId)
     }
 
     // Doctors can carry specializations in the same request as the user.
     let specializations: Awaited<ReturnType<typeof syncDoctorSpecializations>> = []
     const specializationInput = readSpecializationInput(req.body)
-    if (specializationInput.specializationIds && (roleCode || '').toUpperCase() === 'DOCTOR') {
+    if (
+      specializationInput.specializationIds &&
+      resolvedRoles.some((r) => (r.roleCode || '').toUpperCase() === 'DOCTOR')
+    ) {
       specializations = await syncDoctorSpecializations({
-        userId: user.id,
+        userId,
         specializationIds: specializationInput.specializationIds,
         primarySpecializationId: specializationInput.primarySpecializationId ?? null,
         operatingUserId,
       })
     }
 
-    const createdUser = await User.findByPk(user.id, {
+    const createdUser = await User.findByPk(userId, {
       include: [
         { model: UserDetail, as: 'profile' },
         {
@@ -811,7 +716,18 @@ export async function getUserAccessibleProperties(req: Request, res: Response): 
       ],
     })) as (User & { assignedProperties?: Property[] }) | null
 
-    const assigned = user?.assignedProperties || []
+    let assigned = user?.assignedProperties || []
+    // Admin web works by admin role: a Doctor or Nurse who is also a Property Admin sees only the
+    // properties they administer.
+    const adminRows = await UserLocation.findAll({
+      where: { userId, isDeleted: false },
+      attributes: ['locId'],
+      include: [{ model: Role, as: 'role', attributes: ['code'], where: { code: 'ADMIN' }, required: true }],
+    })
+    if (adminRows.length > 0) {
+      const adminLocIds = new Set(adminRows.map((r) => r.locId))
+      assigned = assigned.filter((p) => adminLocIds.has(p.id))
+    }
     if (assigned.length > 0) {
       res.status(200).json({
         success: true,
@@ -865,30 +781,29 @@ export async function updateUserProperties(req: AuthenticatedRequest, res: Respo
       return
     }
 
-    const existingLocs = await UserLocation.findAll({
-      where: { userId },
-      include: [{ model: Role, as: 'role' }],
-    })
-    const primaryLoc = existingLocs[0]
+    // The property list belongs to the primary role; the person's other roles keep theirs.
+    const roleInputs = await currentRoleInputs(userId)
+    if (roleInputs.length === 0) {
+      res.status(400).json({ success: false, message: 'Give this user a role before choosing properties.' })
+      return
+    }
+    roleInputs[0]!.locIds = pIds
+    const resolvedRoles = await resolveRoles(roleInputs)
+    const firstRow = await UserLocation.findOne({ where: { userId }, attributes: ['companyId'] })
 
-    const roleIdToUse = primaryLoc?.roleId || null
-    const companyIdToUse = primaryLoc?.companyId || null
-    const deptIdToUse = primaryLoc?.departmentId || null
-    const jobCatIdToUse = primaryLoc?.jobCategoryId || null
-
-    await UserLocation.destroy({ where: { userId }, force: true })
-
-    for (const pId of pIds) {
-      await UserLocation.create({
+    const transaction = await sequelize.transaction()
+    try {
+      await syncUserRoles({
         userId,
-        locId: pId,
-        roleId: roleIdToUse,
-        companyId: companyIdToUse,
-        departmentId: deptIdToUse,
-        jobCategoryId: jobCatIdToUse,
-        createdBy: operatingUserId,
-        updatedBy: operatingUserId,
+        roles: resolvedRoles,
+        companyId: firstRow?.companyId ?? null,
+        operatingUserId,
+        transaction,
       })
+      await transaction.commit()
+    } catch (tErr) {
+      await transaction.rollback()
+      throw tErr
     }
 
     const updatedUser = await User.findByPk(userId, {
@@ -913,7 +828,9 @@ export async function updateUserProperties(req: AuthenticatedRequest, res: Respo
     })
   } catch (err: unknown) {
     if (err instanceof HttpError) {
-      res.status(err.status).json({ success: false, message: err.message })
+      res
+        .status(err.status)
+        .json({ success: false, message: err.message, ...(err.details ? { details: err.details } : {}) })
       return
     }
     const message = err instanceof Error ? err.message : 'Unknown error'
@@ -966,27 +883,16 @@ export async function assignUserRole(req: Request, res: Response): Promise<void>
 
     const jCategoryId = jobCategoryId || job_category_id || undefined
 
-    const roleDeptValidation = await validateAndSanitizeRoleDeptJobCat(targetRole.code, departmentId, jCategoryId)
-    if (!roleDeptValidation.valid) {
-      res.status(400).json({ success: false, message: roleDeptValidation.error })
-      return
-    }
-
-    const cleanDeptId = roleDeptValidation.cleanDeptId
-    const cleanJobCatId = roleDeptValidation.cleanJobCatId
-
-    const userLocs = await UserLocation.findAll({ where: { userId } })
-    if (userLocs.length > 0) {
-      await UserLocation.update(
-        {
-          roleId: targetRole.id,
-          companyId: companyId || undefined,
-          departmentId: cleanDeptId,
-          jobCategoryId: cleanJobCatId,
-          updatedBy: operatingUserId,
-        },
-        { where: { userId } },
-      )
+    // The role replaces the person's primary role; their other roles stay.
+    const roleInputs = await currentRoleInputs(userId)
+    if (roleInputs.length > 0) {
+      roleInputs[0] = {
+        ...roleInputs[0]!,
+        roleCode: targetRole.code,
+        roleName: null,
+        departmentId: departmentId ?? null,
+        jobCategoryId: jCategoryId ?? null,
+      }
     } else {
       const pId = locationId || locId
       if (!pId) {
@@ -996,16 +902,28 @@ export async function assignUserRole(req: Request, res: Response): Promise<void>
         })
         return
       }
-      await UserLocation.create({
-        userId,
-        locId: pId,
-        roleId: targetRole.id,
-        companyId: companyId || undefined,
-        departmentId: cleanDeptId,
-        jobCategoryId: cleanJobCatId,
-        createdBy: operatingUserId,
-        updatedBy: operatingUserId,
+      roleInputs.push({
+        roleCode: targetRole.code,
+        departmentId: departmentId ?? null,
+        jobCategoryId: jCategoryId ?? null,
+        locIds: [String(pId)],
       })
+    }
+    const resolvedRoles = await resolveRoles(roleInputs)
+
+    const transaction = await sequelize.transaction()
+    try {
+      await syncUserRoles({
+        userId,
+        roles: resolvedRoles,
+        companyId: sanitizeUuid(companyId),
+        operatingUserId,
+        transaction,
+      })
+      await transaction.commit()
+    } catch (tErr) {
+      await transaction.rollback()
+      throw tErr
     }
 
     res.status(200).json({
@@ -1014,7 +932,9 @@ export async function assignUserRole(req: Request, res: Response): Promise<void>
     })
   } catch (err: unknown) {
     if (err instanceof HttpError) {
-      res.status(err.status).json({ success: false, message: err.message })
+      res
+        .status(err.status)
+        .json({ success: false, message: err.message, ...(err.details ? { details: err.details } : {}) })
       return
     }
     const message = err instanceof Error ? err.message : 'Unknown error'
@@ -1067,8 +987,7 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
     const empCode = employeeCode || employee_code
     const uName = username ? username.trim() : null
     const jCategoryId = jobCategoryId || job_category_id || undefined
-    const mgrId = managerId || manager_id || undefined
-    void mgrId
+    const rolesInput = readRolesInput(req.body as Record<string, unknown>)
 
     // Super admin role changes: only super admins may make them, and the last / seeded / own
     // super admin role cannot be removed.
@@ -1078,14 +997,21 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
       const requestedRole = await Role.findByPk(sanitizeUuid(roleId) || undefined)
       requestedRoleCode = requestedRole?.code?.toUpperCase() || null
     }
+    if (rolesInput && rolesInput.length > 0) requestedRoleCode = rolesInput[0]!.roleCode.toUpperCase() || null
     const isCurrentlySuperAdmin = await isUserSuperAdmin(user.id)
-    const becomesSuperAdmin = isSuperAdminRoleCode(requestedRoleCode)
+    const becomesSuperAdmin =
+      isSuperAdminRoleCode(requestedRoleCode) || !!rolesInput?.some((r) => isSuperAdminRoleCode(r.roleCode))
     const isSuperAdminDemotion = isCurrentlySuperAdmin && !!requestedRoleCode && !becomesSuperAdmin
     const finalIsSuperAdmin = becomesSuperAdmin || (isCurrentlySuperAdmin && !isSuperAdminDemotion)
     if (isCurrentlySuperAdmin || becomesSuperAdmin) await assertCallerIsSuperAdmin(operatingUserId)
+    if (becomesSuperAdmin && rolesInput && rolesInput.length > 1) {
+      res.status(400).json({ success: false, message: 'A Super Admin cannot hold other roles.' })
+      return
+    }
     if (isSuperAdminDemotion) {
       await assertCanDemoteSuperAdmin(user, operatingUserId)
       const propertyKeys = [
+        'roles',
         'propertyIds',
         'property_ids',
         'properties',
@@ -1105,11 +1031,165 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
       res.status(400).json({ success: false, message: 'A Super Admin needs a password to log in.' })
       return
     }
+    if (requestedRoleCode && RETIRED_ROLE_CODES.includes(requestedRoleCode)) {
+      res.status(400).json({ success: false, message: 'The Manager role is retired. Use Admin or an employee role.' })
+      return
+    }
 
     if (uName && uName !== user.username) {
       const taken = await checkUsernameAvailability(uName, { excludeUserId: user.id })
       if (taken) {
         res.status(400).json({ success: false, message: 'Username is already existing' })
+        return
+      }
+    }
+
+    let targetRoleCode: string | null = roleCode || null
+    if (!targetRoleCode && roleId) {
+      const roleObj = await Role.findByPk(sanitizeUuid(roleId) || undefined)
+      if (roleObj) targetRoleCode = roleObj.code
+    }
+
+    const rawPIds =
+      propertyIds !== undefined
+        ? propertyIds
+        : property_ids !== undefined
+          ? property_ids
+          : properties !== undefined
+            ? properties
+            : locIds !== undefined
+              ? locIds
+              : loc_ids !== undefined
+                ? loc_ids
+                : locationIds !== undefined
+                  ? locationIds
+                  : location_ids !== undefined
+                    ? location_ids
+                    : locations !== undefined
+                      ? locations
+                      : undefined
+
+    let pIdsArray: string[] | undefined = undefined
+    if (rawPIds !== undefined) {
+      if (Array.isArray(rawPIds)) {
+        pIdsArray = rawPIds.filter((pid) => typeof pid === 'string' && pid.trim() !== '')
+      } else if (typeof rawPIds === 'string' && rawPIds.trim() !== '') {
+        pIdsArray = [rawPIds.trim()]
+      }
+    }
+
+    const currentRoles = await currentRoleInputs(user.id)
+    if (pIdsArray === undefined && currentRoles.length === 0 && !rolesInput) {
+      const headerLocId =
+        (req.headers['x-location-id'] as string) ||
+        (req.headers['x-property-id'] as string) ||
+        (req.query.locationId as string) ||
+        (req.query.propertyId as string)
+      if (headerLocId && headerLocId.trim() !== '') {
+        pIdsArray = [headerLocId.trim()]
+      }
+    }
+    if (pIdsArray !== undefined) pIdsArray = Array.from(new Set(pIdsArray))
+
+    // The roles to save, or null when this request leaves them alone. `roles` replaces the
+    // whole set; the single-role fields change only the primary role (the others stay).
+    const touchesLegacyRole =
+      !!targetRoleCode || departmentId !== undefined || jCategoryId !== undefined || pIdsArray !== undefined
+    let roleInputs: RoleInput[] | null = null
+    if (rolesInput) {
+      roleInputs = rolesInput
+    } else if (touchesLegacyRole) {
+      const primary = currentRoles[0]
+      if (pIdsArray !== undefined && pIdsArray.length === 0) {
+        res.status(400).json({ success: false, message: 'At least one property location is required' })
+        return
+      }
+      const merged: RoleInput = {
+        roleCode: targetRoleCode || primary?.roleCode || '',
+        roleName: primary?.roleName ?? null,
+        departmentId: departmentId !== undefined ? departmentId : (primary?.departmentId ?? null),
+        ...(primary ? { originalDepartmentId: primary.departmentId ?? null } : {}),
+        jobCategoryId: jCategoryId !== undefined ? jCategoryId : (primary?.jobCategoryId ?? null),
+        locIds: pIdsArray ?? primary?.locIds ?? [],
+      }
+      if (!merged.roleCode) {
+        res.status(400).json({ success: false, message: 'Choose a role for this user.' })
+        return
+      }
+      roleInputs = [merged, ...currentRoles.slice(1)]
+    }
+    if (finalIsSuperAdmin) roleInputs = null
+
+    // Validate before writing anything.
+    const resolvedRoles = roleInputs ? await resolveRoles(roleInputs) : null
+    const allLocIds = resolvedRoles ? Array.from(new Set(resolvedRoles.flatMap((r) => r.locIds))) : null
+
+    // Consultant fee follows the Doctor role's job category (Visiting needs a fee).
+    const feeJobCatId = feeJobCategoryOf(resolvedRoles ?? currentRoles)
+    const feeProvided =
+      Object.prototype.hasOwnProperty.call(req.body, 'consultantFee') ||
+      Object.prototype.hasOwnProperty.call(req.body, 'consultant_fee')
+    const existingDetailForFee = await UserDetail.findOne({ where: { userId: user.id } })
+    const feeResult = await resolveConsultantFeeForJobCat(
+      feeJobCatId,
+      req.body.consultantFee ?? req.body.consultant_fee,
+      {
+        feeProvided,
+        existingFee: existingDetailForFee?.consultantFee,
+      },
+    )
+    if (!feeResult.ok) {
+      res.status(400).json({ success: false, message: feeResult.error })
+      return
+    }
+
+    // Reports to (employee_managers), per property.
+    const firstRow = await UserLocation.findOne({ where: { userId: user.id }, attributes: ['locId', 'companyId'] })
+    const cleanCompId = sanitizeUuid(companyId || user.companyId || firstRow?.companyId)
+    const cleanMgrId =
+      managerId !== undefined || manager_id !== undefined ? sanitizeUuid(managerId || manager_id) : null
+    const targetSinglePropId = sanitizeUuid(
+      req.body.propertyId ||
+        req.body.property_id ||
+        req.body.property ||
+        req.body.locId ||
+        req.body.loc_id ||
+        req.body.locationId ||
+        req.body.location_id,
+    )
+    const hasManagerIdInBody =
+      Object.prototype.hasOwnProperty.call(req.body, 'managerId') ||
+      Object.prototype.hasOwnProperty.call(req.body, 'manager_id')
+
+    const propMgrMap: Record<string, string | null> = {}
+    const rawPropMgrInput = req.body.propertyManagers || req.body.property_managers
+    if (rawPropMgrInput && typeof rawPropMgrInput === 'object') {
+      Object.entries(rawPropMgrInput).forEach(([pId, mId]) => {
+        if (typeof pId === 'string' && pId.trim()) {
+          propMgrMap[pId.trim()] = typeof mId === 'string' && mId.trim() ? sanitizeUuid(mId) : null
+        }
+      })
+    }
+    let effectivePropId = targetSinglePropId
+    if (!effectivePropId && hasManagerIdInBody) {
+      const headerLoc = (req.headers['x-location-id'] as string) || (req.headers['x-property-id'] as string)
+      effectivePropId = sanitizeUuid(headerLoc || firstRow?.locId)
+    }
+    if (effectivePropId && hasManagerIdInBody) {
+      const rawMgrVal = req.body.managerId ?? req.body.manager_id
+      propMgrMap[effectivePropId] = typeof rawMgrVal === 'string' && rawMgrVal.trim() ? sanitizeUuid(rawMgrVal) : null
+    }
+    const hasPropMgrMap = Object.keys(propMgrMap).length > 0
+    {
+      // Reports to must be an admin of that same property.
+      const reportMap: Record<string, string | null> = { ...propMgrMap }
+      if (!hasPropMgrMap && hasManagerIdInBody && cleanMgrId) {
+        const currentLocIds = Array.from(new Set(currentRoles.flatMap((r) => r.locIds)))
+        for (const l of allLocIds ?? currentLocIds) reportMap[l] = cleanMgrId
+      }
+      const reportError = await validateReportingAdmins(reportMap)
+      if (reportError) {
+        res.status(400).json({ success: false, message: reportError })
         return
       }
     }
@@ -1121,8 +1201,6 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
     if (phone !== undefined) userUpdatePayload.phone = phone || null
     if (password) userUpdatePayload.passwordHash = await bcrypt.hash(password, 10)
     if (defaultLocationId !== undefined) userUpdatePayload.defaultLocationId = sanitizeUuid(defaultLocationId)
-
-    await user.update(userUpdatePayload)
 
     // Update UserDetail record
     const detailUpdatePayload: Record<string, unknown> = { updatedBy: operatingUserId }
@@ -1148,6 +1226,7 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
     if (req.body.address !== undefined) detailUpdatePayload.address = req.body.address || null
     const weekOffDaysUpdate = normalizeWeekOffDays(req.body as Record<string, unknown>)
     if (weekOffDaysUpdate !== undefined) detailUpdatePayload.weekOffDays = weekOffDaysUpdate
+    detailUpdatePayload.consultantFee = feeResult.value
     const uploadedFile =
       req.file ||
       (req.files && typeof req.files === 'object' && ('photo' in req.files || 'avatar' in req.files)
@@ -1163,252 +1242,56 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
       detailUpdatePayload.photoUrl = await uploadBase64ToS3(rawPhoto, 'users/avatars')
     }
 
-    const existingDetail = await UserDetail.findOne({ where: { userId: user.id } })
-    if (existingDetail) {
-      await existingDetail.update(detailUpdatePayload)
-    } else {
-      await UserDetail.create({
-        userId: user.id,
-        firstName: fName || 'DefaultFirst',
-        lastName: lName || null,
-        employeeCode: empCode || null,
-        dateOfJoining: req.body.dateOfJoining || req.body.date_of_joining || new Date().toISOString().split('T')[0],
-        phone: phone || null,
-        gender: req.body.gender || null,
-        dateOfBirth: req.body.dateOfBirth || req.body.date_of_birth || null,
-        emergencyContact: req.body.emergencyContact || req.body.emergency_contact || null,
-        bloodGroup: req.body.bloodGroup || req.body.blood_group || null,
-        qualification: req.body.qualification || null,
-        experience: req.body.experience || null,
-        address: req.body.address || null,
-        photoUrl: (detailUpdatePayload.photoUrl as string) || null,
-        weekOffDays: normalizeWeekOffDays(req.body as Record<string, unknown>) ?? null,
-        createdBy: operatingUserId,
-        updatedBy: operatingUserId,
-      })
-    }
+    const transaction = await sequelize.transaction()
+    try {
+      await user.update(userUpdatePayload, { transaction })
 
-    let targetRoleId: string | null = roleId ? sanitizeUuid(roleId) : null
-    let targetRoleCode: string | null = roleCode || null
-    if (targetRoleId && !targetRoleCode) {
-      const roleObj = await Role.findByPk(targetRoleId)
-      if (roleObj) targetRoleCode = roleObj.code
-    } else if (!targetRoleId && targetRoleCode) {
-      const targetRole = await Role.findOne({ where: { code: targetRoleCode } })
-      if (targetRole) targetRoleId = targetRole.id
-    }
-
-    // Update UserLocations and EmployeeManagers if propertyIds passed
-    const existingLocs = await UserLocation.findAll({
-      where: { userId: user.id },
-      include: [{ model: Role, as: 'role' }],
-    })
-    const primaryUserLoc = existingLocs[0] as (UserLocation & { role?: Role }) | undefined
-    const effectiveRoleCode = targetRoleCode || primaryUserLoc?.role?.code
-
-    const rawDeptInput = departmentId !== undefined ? departmentId : primaryUserLoc?.departmentId
-    const rawJobCatInput =
-      jobCategoryId !== undefined || job_category_id !== undefined
-        ? jobCategoryId || job_category_id
-        : primaryUserLoc?.jobCategoryId
-
-    const roleDeptValidation = await validateAndSanitizeRoleDeptJobCat(effectiveRoleCode, rawDeptInput, rawJobCatInput)
-    if (!roleDeptValidation.valid) {
-      res.status(400).json({ success: false, message: roleDeptValidation.error })
-      return
-    }
-
-    const cleanCompId = sanitizeUuid(companyId || user.companyId || primaryUserLoc?.companyId)
-    const cleanDeptId = roleDeptValidation.cleanDeptId
-    const cleanJobCatId = roleDeptValidation.cleanJobCatId
-    const cleanMgrId =
-      managerId !== undefined || manager_id !== undefined ? sanitizeUuid(managerId || manager_id) : null
-
-    const feeProvided =
-      Object.prototype.hasOwnProperty.call(req.body, 'consultantFee') ||
-      Object.prototype.hasOwnProperty.call(req.body, 'consultant_fee')
-    const existingDetailForFee = await UserDetail.findOne({ where: { userId: user.id } })
-    const feeResult = await resolveConsultantFeeForJobCat(
-      cleanJobCatId,
-      req.body.consultantFee ?? req.body.consultant_fee,
-      { feeProvided, existingFee: existingDetailForFee?.consultantFee },
-    )
-    if (!feeResult.ok) {
-      res.status(400).json({ success: false, message: feeResult.error })
-      return
-    }
-    await UserDetail.update(
-      { consultantFee: feeResult.value, updatedBy: operatingUserId },
-      { where: { userId: user.id } },
-    )
-
-    // Extract target single propertyId/locId strictly from req.body
-    const targetSinglePropId = sanitizeUuid(
-      req.body.propertyId ||
-        req.body.property_id ||
-        req.body.property ||
-        req.body.locId ||
-        req.body.loc_id ||
-        req.body.locationId ||
-        req.body.location_id,
-    )
-
-    const hasManagerIdInBody =
-      Object.prototype.hasOwnProperty.call(req.body, 'managerId') ||
-      Object.prototype.hasOwnProperty.call(req.body, 'manager_id')
-
-    const propMgrMap: Record<string, string | null> = {}
-    const rawPropMgrInput = req.body.propertyManagers || req.body.property_managers
-    if (rawPropMgrInput && typeof rawPropMgrInput === 'object') {
-      Object.entries(rawPropMgrInput).forEach(([pId, mId]) => {
-        if (typeof pId === 'string' && pId.trim()) {
-          const cleanKey = pId.trim()
-          const cleanVal = typeof mId === 'string' && mId.trim() ? sanitizeUuid(mId) : null
-          propMgrMap[cleanKey] = cleanVal
-        }
-      })
-    }
-
-    let effectivePropId = targetSinglePropId
-    if (!effectivePropId && hasManagerIdInBody) {
-      const headerLoc = (req.headers['x-location-id'] as string) || (req.headers['x-property-id'] as string)
-      const primaryLocId = primaryUserLoc?.locId
-      effectivePropId = sanitizeUuid(headerLoc || primaryLocId)
-    }
-
-    if (effectivePropId && hasManagerIdInBody) {
-      const rawMgrVal = req.body.managerId ?? req.body.manager_id
-      const cleanSpecificMgr = typeof rawMgrVal === 'string' && rawMgrVal.trim() ? sanitizeUuid(rawMgrVal) : null
-      propMgrMap[effectivePropId] = cleanSpecificMgr
-    }
-
-    const hasPropMgrMap = Object.keys(propMgrMap).length > 0
-
-    const rawPIds =
-      propertyIds !== undefined
-        ? propertyIds
-        : property_ids !== undefined
-          ? property_ids
-          : properties !== undefined
-            ? properties
-            : locIds !== undefined
-              ? locIds
-              : loc_ids !== undefined
-                ? loc_ids
-                : locationIds !== undefined
-                  ? locationIds
-                  : location_ids !== undefined
-                    ? location_ids
-                    : locations !== undefined
-                      ? locations
-                      : undefined
-
-    console.log('==================================================')
-    console.log('[BE updateUser] User ID:', user.id)
-    console.log('[BE updateUser] Request Body:', JSON.stringify(req.body))
-    console.log('[BE updateUser] Target Single Property ID:', targetSinglePropId)
-    console.log('[BE updateUser] Has ManagerId In Body:', hasManagerIdInBody)
-    console.log('[BE updateUser] Constructed propMgrMap:', JSON.stringify(propMgrMap))
-    console.log('==================================================')
-
-    let pIdsArray: string[] | undefined = undefined
-    if (rawPIds !== undefined) {
-      if (Array.isArray(rawPIds)) {
-        pIdsArray = rawPIds.filter((id) => typeof id === 'string' && id.trim() !== '')
-      } else if (typeof rawPIds === 'string' && rawPIds.trim() !== '') {
-        pIdsArray = [rawPIds.trim()]
+      if (existingDetailForFee) {
+        await existingDetailForFee.update(detailUpdatePayload, { transaction })
+      } else {
+        await UserDetail.create(
+          {
+            userId: user.id,
+            firstName: fName || 'DefaultFirst',
+            lastName: lName || null,
+            employeeCode: empCode || null,
+            dateOfJoining: req.body.dateOfJoining || req.body.date_of_joining || new Date().toISOString().split('T')[0],
+            phone: phone || null,
+            gender: req.body.gender || null,
+            dateOfBirth: req.body.dateOfBirth || req.body.date_of_birth || null,
+            emergencyContact: req.body.emergencyContact || req.body.emergency_contact || null,
+            bloodGroup: req.body.bloodGroup || req.body.blood_group || null,
+            qualification: req.body.qualification || null,
+            experience: req.body.experience || null,
+            address: req.body.address || null,
+            photoUrl: (detailUpdatePayload.photoUrl as string) || null,
+            weekOffDays: weekOffDaysUpdate ?? null,
+            consultantFee: feeResult.value,
+            createdBy: operatingUserId,
+            updatedBy: operatingUserId,
+          },
+          { transaction },
+        )
       }
-    }
 
-    if (pIdsArray === undefined && existingLocs.length === 0) {
-      const headerLocId =
-        (req.headers['x-location-id'] as string) ||
-        (req.headers['x-property-id'] as string) ||
-        (req.query.locationId as string) ||
-        (req.query.propertyId as string)
-      if (headerLocId && headerLocId.trim() !== '') {
-        pIdsArray = [headerLocId.trim()]
-      }
-    }
-
-    const hasAnyFieldToUpdate =
-      targetRoleId !== null ||
-      departmentId !== undefined ||
-      jCategoryId !== undefined ||
-      hasPropMgrMap ||
-      (hasManagerIdInBody && cleanMgrId !== null) ||
-      companyId !== undefined
-
-    if (requestedRoleCode && RETIRED_ROLE_CODES.includes(requestedRoleCode)) {
-      res.status(400).json({ success: false, message: 'The Manager role is retired. Use Admin or an employee role.' })
-      return
-    }
-    {
-      // Reports to must be an admin of that same property.
-      const reportMap: Record<string, string | null> = { ...propMgrMap }
-      if (!hasPropMgrMap && hasManagerIdInBody && cleanMgrId) {
-        for (const l of pIdsArray ?? existingLocs.map((e) => e.locId)) reportMap[l] = cleanMgrId
-      }
-      const reportError = await validateReportingAdmins(reportMap)
-      if (reportError) {
-        res.status(400).json({ success: false, message: reportError })
-        return
-      }
-    }
-
-    if (finalIsSuperAdmin) {
-      // Super admins hold every property, whatever list was sent.
-      const transaction = await sequelize.transaction()
-      try {
+      if (finalIsSuperAdmin) {
+        // Super admins hold every property, whatever list was sent.
         await syncSuperAdminLocations(user.id, operatingUserId, transaction)
-        await transaction.commit()
-      } catch (tErr) {
-        await transaction.rollback()
-        throw tErr
-      }
-    } else if (pIdsArray !== undefined) {
-      const pIds = Array.from(new Set(pIdsArray))
-      console.log('[BE updateUser] Full property array overwrite mode. Deduplicated pIds to save:', pIds)
-      if (pIds.length === 0) {
-        res.status(400).json({ success: false, message: 'At least one property location is required' })
-        return
-      }
+      } else if (resolvedRoles && allLocIds) {
+        // One user_locations row per role × property; rows that stay keep their id.
+        await syncUserRoles({
+          userId: user.id,
+          roles: resolvedRoles,
+          companyId: cleanCompId,
+          operatingUserId,
+          transaction,
+        })
 
-      const transaction = await sequelize.transaction()
-      try {
-        await UserLocation.destroy({ where: { userId: user.id }, force: true, transaction })
+        // Reports to: rewritten for the properties the person now works at.
         await EmployeeManager.destroy({ where: { userId: user.id }, force: true, transaction })
-
-        for (const pId of pIds) {
-          let specificMgrId: string | null = null
-
-          if (pId in propMgrMap) {
-            specificMgrId = propMgrMap[pId] ?? null
-          } else if (hasPropMgrMap) {
-            specificMgrId = null
-          } else {
-            specificMgrId = cleanMgrId
-          }
-
-          console.log(`[BE updateUser] Creating UserLocation for userId=${user.id}, locId=${pId}`)
-          await UserLocation.create(
-            {
-              userId: user.id,
-              locId: pId,
-              roleId: targetRoleId || primaryUserLoc?.roleId || null,
-              companyId: cleanCompId,
-              departmentId: cleanDeptId,
-              jobCategoryId: cleanJobCatId,
-              createdBy: operatingUserId,
-              updatedBy: operatingUserId,
-            },
-            { transaction },
-          )
-
+        for (const pId of allLocIds) {
+          const specificMgrId = pId in propMgrMap ? (propMgrMap[pId] ?? null) : hasPropMgrMap ? null : cleanMgrId
           if (specificMgrId) {
-            console.log(
-              `[BE updateUser] Inserting EmployeeManager: userId=${user.id}, locId=${pId}, managerId=${specificMgrId}`,
-            )
             await EmployeeManager.create(
               {
                 userId: user.id,
@@ -1419,91 +1302,48 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
               },
               { transaction },
             )
-          } else {
-            console.log(`[BE updateUser] No manager assigned for locId=${pId}`)
           }
         }
-        await transaction.commit()
-        console.log('[BE updateUser] Transaction committed successfully!')
-      } catch (tErr) {
-        await transaction.rollback()
-        console.error('[BE updateUser] Transaction failed & rolled back:', tErr)
-        throw tErr
-      }
-    } else if (hasAnyFieldToUpdate) {
-      console.log('[BE updateUser] Partial property / manager update mode.')
-      const updatePayload: Record<string, unknown> = { updatedBy: operatingUserId }
-      if (targetRoleId) updatePayload.roleId = targetRoleId
-      if (companyId !== undefined) updatePayload.companyId = cleanCompId
-      if (departmentId !== undefined) updatePayload.departmentId = cleanDeptId
-      if (jCategoryId !== undefined) updatePayload.jobCategoryId = cleanJobCatId
-
-      if (Object.keys(updatePayload).length > 1) {
-        console.log('[BE updateUser] Updating UserLocation common fields:', updatePayload)
-        await UserLocation.update(updatePayload, { where: { userId: user.id } })
-      }
-
-      if (hasPropMgrMap) {
-        for (const [pId, mId] of Object.entries(propMgrMap)) {
-          console.log(`[BE updateUser] Processing location manager mapping for pId=${pId}, mId=${mId}`)
-          // Ensure UserLocation exists for this property
-          const uLocExists = await UserLocation.findOne({ where: { userId: user.id, locId: pId } })
-          if (!uLocExists) {
-            console.log(`[BE updateUser] UserLocation for pId=${pId} did not exist. Creating default UserLocation.`)
-            await UserLocation.create({
-              userId: user.id,
-              locId: pId,
-              roleId: targetRoleId || primaryUserLoc?.roleId || null,
-              companyId: cleanCompId || primaryUserLoc?.companyId || null,
-              departmentId: cleanDeptId || primaryUserLoc?.departmentId || null,
-              jobCategoryId: cleanJobCatId || primaryUserLoc?.jobCategoryId || null,
-              createdBy: operatingUserId,
-              updatedBy: operatingUserId,
-            })
+      } else {
+        if (companyId !== undefined) {
+          await UserLocation.update(
+            { companyId: cleanCompId, updatedBy: operatingUserId },
+            { where: { userId: user.id }, transaction },
+          )
+        }
+        if (hasPropMgrMap) {
+          // Only these properties' reporting changes; the others keep theirs.
+          for (const [pId, mId] of Object.entries(propMgrMap)) {
+            await EmployeeManager.destroy({ where: { userId: user.id, locId: pId }, force: true, transaction })
+            if (mId) {
+              await EmployeeManager.create(
+                { userId: user.id, managerId: mId, locId: pId, createdBy: operatingUserId, updatedBy: operatingUserId },
+                { transaction },
+              )
+            }
           }
-
-          // Update employee_managers table for pId
-          console.log(`[BE updateUser] Destroying existing EmployeeManager entries for userId=${user.id}, locId=${pId}`)
-          const deletedCount = await EmployeeManager.destroy({ where: { userId: user.id, locId: pId }, force: true })
-          console.log(`[BE updateUser] Successfully destroyed ${deletedCount} EmployeeManager record(s).`)
-
-          if (mId) {
-            console.log(
-              `[BE updateUser] Inserting new EmployeeManager entry: userId=${user.id}, locId=${pId}, managerId=${mId}`,
-            )
-            const createdEmpMgr = await EmployeeManager.create({
-              userId: user.id,
-              managerId: mId,
-              locId: pId,
-              createdBy: operatingUserId,
-              updatedBy: operatingUserId,
-            })
-            console.log(`[BE updateUser] Inserted EmployeeManager record ID: ${createdEmpMgr.id}`)
-          } else {
-            console.log(
-              `[BE updateUser] Manager unassigned for locId=${pId}. Old manager record removed, no new entry created.`,
+        } else if (cleanMgrId) {
+          const currentLocIds = Array.from(new Set(currentRoles.flatMap((r) => r.locIds)))
+          for (const pId of currentLocIds) {
+            await EmployeeManager.destroy({ where: { userId: user.id, locId: pId }, force: true, transaction })
+            await EmployeeManager.create(
+              {
+                userId: user.id,
+                managerId: cleanMgrId,
+                locId: pId,
+                createdBy: operatingUserId,
+                updatedBy: operatingUserId,
+              },
+              { transaction },
             )
           }
         }
-      } else if (cleanMgrId) {
-        const currentLocs = await UserLocation.findAll({ where: { userId: user.id } })
-        for (const loc of currentLocs) {
-          console.log(`[BE updateUser] Fallback manager update for locId=${loc.locId}`)
-          await EmployeeManager.destroy({ where: { userId: user.id, locId: loc.locId }, force: true })
-          await EmployeeManager.create({
-            userId: user.id,
-            managerId: cleanMgrId,
-            locId: loc.locId,
-            createdBy: operatingUserId,
-            updatedBy: operatingUserId,
-          })
-        }
       }
-    } else {
-      console.log('[BE updateUser] No location/manager update fields provided in req.body. Skipping location updates.')
+      await transaction.commit()
+    } catch (tErr) {
+      await transaction.rollback()
+      throw tErr
     }
-    console.log('==================================================')
-    console.log('--------------------------------------------------')
 
     const specializationInput = readSpecializationInput(req.body)
     if (specializationInput.specializationIds) {

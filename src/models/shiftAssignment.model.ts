@@ -17,6 +17,8 @@ export interface ShiftAssignmentAttributes extends BaseAttributes {
   floorId?: string | null
   amenityId?: string | null
   slotTimeRange?: string | null
+  /** The role (user_locations row) this shift is for; null = all of the person's roles at the property. */
+  userLocationId?: string | null
   isActive: boolean
   isDeleted: boolean
 }
@@ -32,6 +34,7 @@ export type ShiftAssignmentCreationAttributes = Optional<
   | 'floorId'
   | 'amenityId'
   | 'slotTimeRange'
+  | 'userLocationId'
   | 'isActive'
   | 'isDeleted'
   | 'createdBy'
@@ -57,6 +60,7 @@ export class ShiftAssignment
   declare floorId: string | null
   declare amenityId: string | null
   declare slotTimeRange: string | null
+  declare userLocationId: string | null
   declare isActive: boolean
   declare isDeleted: boolean
 
@@ -85,6 +89,7 @@ ShiftAssignment.init(
     floorId: { type: DataTypes.UUID, allowNull: true },
     amenityId: { type: DataTypes.UUID, allowNull: true },
     slotTimeRange: { type: DataTypes.STRING(20), allowNull: true },
+    userLocationId: { type: DataTypes.UUID, allowNull: true },
     isActive: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
     isDeleted: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
   },

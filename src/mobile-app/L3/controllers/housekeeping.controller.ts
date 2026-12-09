@@ -202,6 +202,14 @@ function assignmentInclude() {
       as: 'shift',
       attributes: ['id', 'name', 'shiftCode', 'startTime', 'endTime'],
     },
+    // The role the shift is for: shifts limited to another role (e.g. Driver) are not HK tasks.
+    {
+      model: UserLocation,
+      as: 'userLocation',
+      attributes: ['id', 'departmentId'],
+      required: false,
+      include: [{ model: Department, as: 'department', attributes: ['code', 'name'] }],
+    },
     {
       model: ShiftArea,
       as: 'area',
@@ -508,6 +516,20 @@ async function ensureEmployeeShiftDates(
   }
 }
 
+/** A shift for all of the person's roles, or one limited to a Housekeeping role. */
+function isHousekeepingShift(assignment: unknown): boolean {
+  const a = assignment as
+    | { userLocationId?: string | null; userLocation?: { department?: { code?: string; name?: string } | null } | null }
+    | null
+    | undefined
+  if (!a?.userLocationId) return true
+  const dept = a.userLocation?.department
+  return (
+    HK_DEPARTMENT_CODES.includes((dept?.code || '').toUpperCase() as (typeof HK_DEPARTMENT_CODES)[number]) ||
+    /housekeeping|cleaning/i.test(dept?.name || '')
+  )
+}
+
 async function loadTasksForRange(
   employeeId: string,
   locationId: string,
@@ -566,6 +588,7 @@ async function loadTasksForRange(
 
   const byId = new Map<string, ShiftDateWithRelations>()
   for (const row of [...owned, ...covered]) {
+    if (!isHousekeepingShift(row.shiftAssignment)) continue
     byId.set(row.id, row)
   }
 

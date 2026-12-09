@@ -168,7 +168,8 @@ export const REPORTS: ReportDefinition[] = [
       { key: 'createdAt', header: 'Added to Property', type: 'datetime' },
     ],
     sql: (status) => `
-      SELECT COALESCE(${fullName('ud')}, us.username, us.email) AS name, ud.employeeCode, ro.name AS role,
+      SELECT COALESCE(${fullName('ud')}, us.username, us.email) AS name, ud.employeeCode,
+        COALESCE(ul.roleName, ro.name) AS role,
         dp.name AS department, jc.name AS jobCategory, us.email, COALESCE(ud.phone, us.phone) AS phone, ud.gender,
         ${ymd('ud.dateOfJoining')} AS dateOfJoining, ud.qualification, ud.experience,
         IF(ul.isActive = 1 AND us.isActive = 1, 'ACTIVE', 'INACTIVE') AS status,

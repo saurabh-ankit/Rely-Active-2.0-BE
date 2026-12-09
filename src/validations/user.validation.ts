@@ -111,6 +111,20 @@ const profileFields = {
     .optional(),
 }
 
+/** One role of a person: Operational Staff / Other (+ name) / any single role, with its properties. */
+const roleEntrySchema = z
+  .object({
+    roleCode: z.string().trim().min(1, 'Choose a role'),
+    roleName: z.string().max(100, 'Role names can be at most 100 characters').nullable().optional(),
+    departmentId: z.string().nullable().optional(),
+    originalDepartmentId: z.string().nullable().optional(),
+    jobCategoryId: z.string().nullable().optional(),
+    locIds: z.array(z.string()).min(1, 'Choose at least one property for each role'),
+  })
+  .passthrough()
+
+const rolesField = z.array(roleEntrySchema).min(1, 'Add at least one role').optional()
+
 export const createUserSchema = z
   .object({
     firstName: optionalNameField,
@@ -159,6 +173,7 @@ export const createUserSchema = z
     primarySpecializationId: z.string().optional(),
     managerId: z.string().optional(),
     manager_id: z.string().optional(),
+    roles: rolesField,
     ...profileFields,
   })
   .passthrough()
@@ -267,6 +282,7 @@ export const updateUserSchema = z
     manager_id: z.string().nullable().optional(),
     propertyManagers: z.record(z.string(), z.string().nullable().optional()).optional(),
     property_managers: z.record(z.string(), z.string().nullable().optional()).optional(),
+    roles: rolesField,
     ...profileFields,
   })
   .passthrough()

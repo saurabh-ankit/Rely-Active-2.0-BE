@@ -81,8 +81,12 @@ export const updateRolePoliciesSchema = z.object({
 })
 
 // ── Employee shift assignments ────────────────────────────────────────────────
+/** The role a shift is for (a user_locations row); null / omitted = all of the person's roles. */
+const shiftRoleRef = uuid.nullable().optional()
+
 export const createEmployeeShiftSchema = z
   .object({
+    userLocationId: shiftRoleRef,
     employeeId: uuid,
     shiftId: uuid,
     startDate: dateYmd,
@@ -152,6 +156,8 @@ const optionalUuidList = z.array(z.union([uuid, z.literal('none')])).optional()
 export const bulkCreateEmployeeShiftSchema = z
   .object({
     employeeIds: z.array(uuid).min(1, 'employeeIds is required'),
+    /** employeeId → the role (user_locations row) the shift is for; missing / null = all roles. */
+    employeeRoles: z.record(z.string(), uuid.nullable()).optional(),
     shiftId: uuid,
     startDate: dateYmd,
     endDate: dateYmd,
@@ -208,6 +214,7 @@ export const bulkCreateEmployeeShiftSchema = z
 
 export const updateEmployeeShiftSchema = z
   .object({
+    userLocationId: shiftRoleRef,
     employeeId: uuid.optional(),
     shiftId: uuid.optional(),
     startDate: dateYmd.optional(),

@@ -1,6 +1,7 @@
 import { Op, type Transaction } from 'sequelize'
 import { ShiftEmployeeDateStatus } from '../enums/roster.enum.js'
 import { ShiftAssignment, ShiftDate } from '../models/index.js'
+import { roleLabelOf } from '../services/userRoles.service.js'
 
 /**
  * One rule for "is this person free?", used by every roster path (create, edit, cover, swap,
@@ -9,6 +10,9 @@ import { ShiftAssignment, ShiftDate } from '../models/index.js'
  *  - days they cover on someone else's roster, at any location.
  * Overnight shifts run into the next morning; back-to-back shifts (one ends 16:00, the next starts
  * 16:00) do not clash.
+ *
+ * The check is per person, never per role: someone with several roles (e.g. Operational Staff and
+ * Driver) still does one duty at a time. Don't filter it by role, department or property.
  */
 
 export interface DutyInterval {
@@ -20,6 +24,8 @@ export interface StaffClash {
   locationId: string
   locationName: string
   shiftName: string
+  /** The role the clashing shift is for ("Driver"), or null for a shift covering all roles. */
+  roleLabel: string | null
   /** Day the clashing duty starts on (YYYY-MM-DD). */
   date: string
   start: string
@@ -89,7 +95,19 @@ const overlaps = (a: DutyInterval, b: DutyInterval) =>
 type RowWithRelations = ShiftAssignment & {
   shift?: { name?: string; startTime?: string; endTime?: string } | null
   location?: { id?: string; property_name?: string } | null
+  userLocation?: { roleName?: string | null; role?: { name?: string | null } | null } | null
 }
+
+/** Joins the role a shift is for, for labels. */
+const roleAssociation = {
+  association: 'userLocation',
+  required: false,
+  attributes: ['id', 'roleName'],
+  include: [{ association: 'role', attributes: ['name'] }],
+}
+
+const roleLabelOfRow = (row: RowWithRelations): string | null =>
+  row.userLocation ? roleLabelOf(row.userLocation) || null : null
 
 /**
  * First duty of `employeeId` (at any location) that overlaps one of `intervals`, or null.
@@ -112,6 +130,7 @@ export async function findStaffClash(params: {
   const include = [
     { association: 'shift', required: false, attributes: ['id', 'name', 'startTime', 'endTime'] },
     { association: 'location', required: false, attributes: ['id', 'property_name'] },
+    roleAssociation,
   ]
 
   const clashOf = (
@@ -125,6 +144,7 @@ export async function findStaffClash(params: {
           locationId: row.locationId,
           locationName: row.location?.property_name || 'another property',
           shiftName: row.shift?.name || 'Shift',
+          roleLabel: roleLabelOfRow(row),
           date,
           start: window.start || '00:00',
           end: window.end || '23:59',
@@ -205,13 +225,16 @@ export function clashMessage(clash: StaffClash, viewerLocationId: string | null 
   if (viewerLocationId && clash.locationId !== viewerLocationId) {
     return `${prefix}Busy at another property on ${clash.date} (${clash.start}–${clash.end})`
   }
-  return `${prefix}Overlaps ${clash.shiftName} (${clash.start}–${clash.end}) on ${clash.date}`
+  const role = clash.roleLabel ? ` — ${clash.roleLabel}` : ''
+  return `${prefix}Overlaps ${clash.shiftName}${role} (${clash.start}–${clash.end}) on ${clash.date}`
 }
 
 export interface StaffDuty extends DutyInterval {
   locationId: string
   locationName: string
   shiftName: string
+  /** The role the shift is for, or null for a shift covering all of the person's roles. */
+  roleLabel: string | null
 }
 
 /** Every duty of `employeeId` (any location) that starts between two dates: own rosters and covers. */
@@ -220,6 +243,7 @@ export async function listStaffDuties(employeeId: string, fromYmd: string, toYmd
   const include = [
     { association: 'shift', required: false, attributes: ['id', 'name', 'startTime', 'endTime'] },
     { association: 'location', required: false, attributes: ['id', 'property_name'] },
+    roleAssociation,
   ]
   const rows = (await ShiftAssignment.findAll({
     where: { employeeId, isDeleted: false, startDate: { [Op.lte]: toYmd }, endDate: { [Op.gte]: fromYmd } },
@@ -251,6 +275,7 @@ export async function listStaffDuties(employeeId: string, fromYmd: string, toYmd
         locationId: row.locationId,
         locationName: row.location?.property_name || '',
         shiftName: row.shift?.name || 'Shift',
+        roleLabel: roleLabelOfRow(row),
       })
     }
   }
@@ -272,6 +297,7 @@ export async function listStaffDuties(employeeId: string, fromYmd: string, toYmd
       locationId: row.locationId,
       locationName: row.location?.property_name || '',
       shiftName: row.shift?.name || 'Shift',
+      roleLabel: roleLabelOfRow(row),
     })
   }
   return out.sort((a, b) => a.start.getTime() - b.start.getTime())
