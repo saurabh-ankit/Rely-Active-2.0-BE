@@ -1,10 +1,18 @@
 import type { Request, Response } from 'express'
 import bcrypt from 'bcryptjs'
+import { Op } from 'sequelize'
 import { NotificationAppSurface, NotificationRecipientType } from '../../enums/notification.enum.js'
 import { User, UserDetail, UserLocation, Role, Department } from '../../models/index.js'
 import { generateToken } from '../../utils/jwt.js'
 import { AuthorizationService } from '../../services/authorization.service.js'
 import { registerDeviceTokenSafe } from '../../services/notifications/notificationDeviceToken.service.js'
+import {
+  buildCrmRedirectUrl,
+  checkCrmUserAccess,
+  computePlatformAccess,
+  isCrmIntegrationEnabled,
+  verifyCrmCredentials,
+} from '../../services/crmIntegration.service.js'
 import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
 import type { LoginInput } from '../../validations/login.validation.js'
 
@@ -33,8 +41,8 @@ export async function login(req: Request, res: Response): Promise<void> {
 
     const user = await User.findOne({
       where: {
-        username: trimmedUsername,
         isDeleted: false,
+        [Op.or]: [{ username: trimmedUsername }, { email: trimmedUsername.toLowerCase() }],
       },
       include: [
         { model: UserDetail, as: 'profile' },
@@ -52,6 +60,47 @@ export async function login(req: Request, res: Response): Promise<void> {
     })
 
     if (!user || !user.passwordHash) {
+      // Fallback: if user exists only in CRM DB (e.g., created before sync), verify directly via CRM
+      if (isCrmIntegrationEnabled()) {
+        const crmCheck = await verifyCrmCredentials({ username: trimmedUsername, password: strPassword })
+        if (crmCheck.valid && crmCheck.user) {
+          const crmRedirectUrl = buildCrmRedirectUrl(req.headers.origin)
+          const platformAccess = {
+            crmEnabled: true,
+            canAccessActive: false,
+            canAccessCrm: true,
+            isActiveAdmin: false,
+            isDualAdmin: false,
+            canSwitchPlatform: false,
+            targetPlatform: 'CRM' as const,
+            crmEmail: crmCheck.user.email,
+            crmRole: crmCheck.user.role,
+            crmRedirectUrl,
+          }
+          res.status(200).json({
+            success: true,
+            message: 'Login successful',
+            data: {
+              token: '',
+              platformAccess,
+              user: {
+                id: crmCheck.user.id,
+                username: crmCheck.user.email,
+                email: crmCheck.user.email,
+                phone: crmCheck.user.phoneNumber || null,
+                isSuperAdmin: false,
+                roles: ['CRM_USER'],
+                permissions: [],
+                isCrmUser: true,
+                crmRole: crmCheck.user.role,
+                platformAccess,
+              },
+            },
+          })
+          return
+        }
+      }
+
       res.status(401).json({
         success: false,
         message: 'Invalid credentials.',
@@ -67,7 +116,17 @@ export async function login(req: Request, res: Response): Promise<void> {
       return
     }
 
-    const isMatch = await bcrypt.compare(strPassword, user.passwordHash)
+    let isMatch = await bcrypt.compare(strPassword, user.passwordHash)
+    if (!isMatch && isCrmIntegrationEnabled() && user.isCrmUser) {
+      const crmCheck = await verifyCrmCredentials({
+        username: user.email || trimmedUsername,
+        password: strPassword,
+      })
+      if (crmCheck.valid) {
+        isMatch = true
+      }
+    }
+
     if (!isMatch) {
       res.status(401).json({
         success: false,
@@ -80,25 +139,47 @@ export async function login(req: Request, res: Response): Promise<void> {
     await user.update({ lastLogin })
 
     const authCtx = await AuthorizationService.getUserAuthorizationContext(user.id)
+    const crmAccess = await checkCrmUserAccess({
+      email: user.email,
+      activeUserId: user.id,
+      username: user.username,
+    })
 
-    const token = generateToken({
+    const platformAccess = computePlatformAccess({
       userId: user.id,
       email: user.email,
-      companyId: user.companyId,
-      defaultLocationId: user.defaultLocationId,
-      roles: authCtx.roles,
+      username: user.username,
+      activeRoles: authCtx.roles,
+      isSuperAdmin: authCtx.isSuperAdmin,
+      isCrmUserFlag: user.isCrmUser,
+      crmRoleFallback: user.crmRole,
+      crmAccess,
+      requestOrigin: req.headers.origin,
     })
 
-    await registerDeviceTokenSafe({
-      recipientType: NotificationRecipientType.USER,
-      recipientUserId: user.id,
-      appSurface: NotificationAppSurface.WEB_APP,
-      platform,
-      fcmToken,
-      deviceId,
-      appVersion,
-      createdBy: user.id,
-    })
+    const token =
+      platformAccess.targetPlatform === 'CRM'
+        ? ''
+        : generateToken({
+            userId: user.id,
+            email: user.email,
+            companyId: user.companyId,
+            defaultLocationId: user.defaultLocationId,
+            roles: authCtx.roles,
+          })
+
+    if (platformAccess.targetPlatform !== 'CRM') {
+      await registerDeviceTokenSafe({
+        recipientType: NotificationRecipientType.USER,
+        recipientUserId: user.id,
+        appSurface: NotificationAppSurface.WEB_APP,
+        platform,
+        fcmToken,
+        deviceId,
+        appVersion,
+        createdBy: user.id,
+      })
+    }
 
     const userLocs =
       (user as User & { userLocations?: Array<UserLocation & { role?: Role; department?: Department }> })
@@ -112,6 +193,7 @@ export async function login(req: Request, res: Response): Promise<void> {
       message: 'Login successful',
       data: {
         token,
+        platformAccess,
         user: {
           id: user.id,
           username: user.username,
@@ -124,6 +206,9 @@ export async function login(req: Request, res: Response): Promise<void> {
           roles: authCtx.roles,
           permissions: authCtx.permissions,
           scopes: authCtx.scopes,
+          isCrmUser: user.isCrmUser,
+          crmRole: user.crmRole,
+          platformAccess,
           department: primaryDept
             ? {
                 id: primaryDept.id,
@@ -180,6 +265,21 @@ export async function getMe(req: AuthenticatedRequest, res: Response): Promise<v
     }
 
     const authCtx = await AuthorizationService.getUserAuthorizationContext(user.id)
+    const crmAccess = await checkCrmUserAccess({
+      email: user.email,
+      activeUserId: user.id,
+      username: user.username,
+    })
+    const platformAccess = computePlatformAccess({
+      userId: user.id,
+      email: user.email,
+      username: user.username,
+      activeRoles: authCtx.roles,
+      isSuperAdmin: authCtx.isSuperAdmin,
+      isCrmUserFlag: user.isCrmUser,
+      crmRoleFallback: user.crmRole,
+      crmAccess,
+    })
 
     const userLocs =
       (user as User & { userLocations?: Array<UserLocation & { role?: Role; department?: Department }> })
@@ -202,6 +302,9 @@ export async function getMe(req: AuthenticatedRequest, res: Response): Promise<v
         roles: authCtx.roles,
         permissions: authCtx.permissions,
         scopes: authCtx.scopes,
+        isCrmUser: user.isCrmUser,
+        crmRole: user.crmRole,
+        platformAccess,
         department: primaryDept
           ? {
               id: primaryDept.id,

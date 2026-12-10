@@ -13,6 +13,10 @@ export interface UserAttributes extends BaseAttributes {
   passwordHash?: string | null
   status: UserStatus
   lastLogin?: Date | null
+  isCrmUser?: boolean
+  crmRole?: string | null
+  crmReportingToId?: string | null
+  sourceSystem?: string
   isActive?: boolean
   isDeleted?: boolean
 }
@@ -28,6 +32,10 @@ export type UserCreationAttributes = Optional<
   | 'passwordHash'
   | 'status'
   | 'lastLogin'
+  | 'isCrmUser'
+  | 'crmRole'
+  | 'crmReportingToId'
+  | 'sourceSystem'
   | 'isActive'
   | 'isDeleted'
   | 'createdBy'
@@ -48,6 +56,10 @@ export class User extends BaseModel<UserAttributes, UserCreationAttributes> impl
   declare passwordHash: string | null
   declare status: UserStatus
   declare lastLogin: Date | null
+  declare isCrmUser: boolean
+  declare crmRole: string | null
+  declare crmReportingToId: string | null
+  declare sourceSystem: string
   declare isActive: boolean
   declare isDeleted: boolean
   declare profile?: UserDetail | null
@@ -91,6 +103,24 @@ User.init(
       type: DataTypes.DATE,
       allowNull: true,
       comment: 'Timestamp of the most recent successful login',
+    },
+    isCrmUser: {
+      type: DataTypes.BOOLEAN,
+      allowNull: false,
+      defaultValue: false,
+    },
+    crmRole: {
+      type: DataTypes.STRING(100),
+      allowNull: true,
+    },
+    crmReportingToId: {
+      type: DataTypes.STRING(36),
+      allowNull: true,
+    },
+    sourceSystem: {
+      type: DataTypes.STRING(20),
+      allowNull: false,
+      defaultValue: 'ACTIVE',
     },
     isActive: {
       type: DataTypes.BOOLEAN,

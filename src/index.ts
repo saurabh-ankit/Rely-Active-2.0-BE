@@ -9,6 +9,7 @@ import './models/index.js'
 import { startMonthlyPackageResetCron } from './services/cron/monthlyPackageReset.js'
 import { startTicketAutoAssignExpiryCron } from './services/cron/ticketAutoAssignExpiry.js'
 import { syncResourceCatalog } from './services/resourceCatalog.service.js'
+import { ensureCrmSchemaAndRole } from './services/crmIntegration.service.js'
 
 const port = Number(process.env.PORT) || 3002
 const corsOrigins = (process.env.CORS_ORIGINS || 'http://localhost:5173,http://localhost:5174')
@@ -27,6 +28,8 @@ async function startServer() {
     await sequelize.sync()
     console.log('✅ Database models synchronized successfully!')
     logger.info('Database models synchronized successfully')
+
+    await ensureCrmSchemaAndRole()
 
     // Keep permission resources (modules / sub-modules) in step with the catalogue.
     try {

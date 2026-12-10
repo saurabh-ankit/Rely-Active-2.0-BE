@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express'
 import { Op } from 'sequelize'
 import { Department, JobCategory } from '../../models/index.js'
+import { ensureCrmDepartmentAndJobCategories } from '../../services/crmIntegration.service.js'
 
 /**
  * Seed or ensure standard operational departments and their job categories exist.
@@ -201,6 +202,9 @@ async function ensureStandardDepartmentsAndJobCategories() {
       })
     }
   }
+
+  // Ensure CRM department exists without overwriting CRM-synced job categories
+  await ensureCrmDepartmentAndJobCategories()
 }
 
 export async function getAllDepartments(req: Request, res: Response): Promise<void> {
