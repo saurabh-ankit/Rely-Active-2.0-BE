@@ -6,6 +6,7 @@ import { HospitalizationStatus } from '../enums/hospitalization.enum.js'
 import { ResidentInOutStatus } from '../enums/residentInOut.enum.js'
 import { PausableServiceType, ServicePauseStatus } from '../enums/residentServicePause.enum.js'
 import { HttpError } from '../middlewares/error/http-error.js'
+import { assertSubjectAlive } from '../models/deceasedGuard.js'
 import {
   Resident,
   ResidentFamilyMember,
@@ -191,6 +192,7 @@ export const nurseTaskAvailability = (
 
 /** Rejects (409) any nursing action for someone in hospital or out. */
 export async function assertNurseCanAct(subject: AvailabilitySubject): Promise<void> {
+  await assertSubjectAlive({ get: () => subject })
   const availability = residentAvailability(await loadAvailability([subject.residentId]), subject)
   if (!availability) return
   const state = availability.status === 'HOSPITALIZED' ? 'hospitalized' : 'out'

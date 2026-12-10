@@ -37,6 +37,7 @@ import { formatTimeLabel, unitNoun } from '../../amenityBooking.service.js'
 import { PausableServiceType } from '../../../enums/residentServicePause.enum.js'
 import { addDaysYmd, parseTimeToMinutes } from '../../../utils/roster.util.js'
 import {
+  addDays,
   daysInclusive,
   endOfMonth,
   localDay,
@@ -120,8 +121,9 @@ export const foodOrderSource: UsageSource = {
 }
 
 /**
- * What a care task charge bills after pauses: a session done while the task (or its package) was
- * paused is not billed; a monthly add-on fee loses its paused days. Null: nothing to bill.
+ * What a care task charge bills after pauses and stops: a session done while the task (or its
+ * package) was paused is not billed; a monthly add-on fee loses its paused days, and every day
+ * from the one the task was stopped. Null: nothing to bill.
  */
 export function billableTaskAmount(
   ctx: Pick<UnitBillingContext, 'pauses'>,
@@ -133,8 +135,9 @@ export function billableTaskAmount(
     ...pausesOf(ctx.pauses, PausableServiceType.CARE_TASK, charge.taskAssignmentId ?? ''),
     ...pausesOf(ctx.pauses, PausableServiceType.CARE_PACKAGE, assignment?.packageSubscriptionId ?? ''),
   ]
-  if (!windows.length) return { total, note: '' }
   const monthlyFee = assignment?.source !== 'PACKAGE' && String(assignment?.billingType ?? '').startsWith('MONTH')
+  const stoppedDay = monthlyFee && assignment?.isStopped ? localDay(assignment.stoppedAt) : null
+  if (!windows.length && !stoppedDay) return { total, note: '' }
   if (!monthlyFee) return isMomentHeld(windows, new Date(charge.completedAt as Date)) ? null : { total, note: '' }
 
   const month = localDay(charge.completedAt) as string
@@ -145,14 +148,21 @@ export function billableTaskAmount(
     toDay(assignment?.endDate),
   )
   if (!active) return { total, note: '' }
-  const paused = clipRanges(fullPausedDays(windows), active.from, active.to).reduce(
+  const activeDays = daysInclusive(active.from, active.to)
+  const used = stoppedDay ? overlapRange(active.from, active.to, null, addDays(stoppedDay, -1)) : active
+  if (!used) return null
+  const usedDays = daysInclusive(used.from, used.to)
+  const paused = clipRanges(fullPausedDays(windows), used.from, used.to).reduce(
     (sum, r) => sum + daysInclusive(r.from, r.to),
     0,
   )
-  if (!paused) return { total, note: '' }
-  const activeDays = daysInclusive(active.from, active.to)
-  const reduced = roundMoney((total * (activeDays - paused)) / activeDays)
-  return reduced > 0 ? { total: reduced, note: ` · ${paused} paused day(s) not charged` } : null
+  const stopped = activeDays - usedDays
+  if (!paused && !stopped) return { total, note: '' }
+  const reduced = roundMoney((total * (usedDays - paused)) / activeDays)
+  const note = [paused ? `${paused} paused day(s)` : '', stopped ? `${stopped} stopped day(s)` : '']
+    .filter(Boolean)
+    .join(' and ')
+  return reduced > 0 ? { total: reduced, note: ` · ${note} not charged` } : null
 }
 
 /**
@@ -175,7 +185,15 @@ export const additionalTaskSource: UsageSource = {
         {
           model: CareTaskAssignment,
           as: 'taskAssignment',
-          attributes: ['source', 'billingType', 'packageSubscriptionId', 'startDate', 'endDate'],
+          attributes: [
+            'source',
+            'billingType',
+            'packageSubscriptionId',
+            'startDate',
+            'endDate',
+            'isStopped',
+            'stoppedAt',
+          ],
           required: false,
         },
       ],

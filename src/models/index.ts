@@ -244,6 +244,8 @@ import {
   type ResidentHospitalizationCaregiverAttributes,
   type ResidentHospitalizationCaregiverCreationAttributes,
 } from './residentHospitalizationCaregiver.model.js'
+import { ResidentLifeRecord } from './residentLifeRecord.model.js'
+import { assertSubjectAlive } from './deceasedGuard.js'
 import {
   ResidentInOutLog,
   type ResidentInOutLogAttributes,
@@ -1479,3 +1481,53 @@ FeedbackAnswer.belongsTo(FeedbackFormRecipient, { foreignKey: 'recipientId', as:
 FeedbackAnswer.belongsTo(FeedbackQuestion, { foreignKey: 'questionId', as: 'question' })
 
 export { Advertisement, FeedbackForm, FeedbackQuestion, FeedbackFormRecipient, FeedbackAnswer }
+
+// ── Resident life record (MCCD) ────────────────────────────────────────────
+ResidentLifeRecord.belongsTo(Resident, { foreignKey: 'residentId', as: 'resident' })
+ResidentLifeRecord.belongsTo(ResidentFamilyMember, {
+  foreignKey: 'familyMemberId',
+  as: 'familyMember',
+  constraints: false,
+})
+ResidentLifeRecord.belongsTo(User, { foreignKey: 'initiatedBy', as: 'initiator', constraints: false })
+ResidentLifeRecord.belongsTo(User, { foreignKey: 'confirmedBy', as: 'confirmer', constraints: false })
+ResidentLifeRecord.belongsTo(User, { foreignKey: 'rejectedBy', as: 'rejecter', constraints: false })
+// Nothing new can be started for someone whose death is recorded.
+for (const model of [
+  PackageSubscription,
+  FnbResidentPackage,
+  CareTaskAssignment,
+  ResidentMedication,
+  ResidentInsulin,
+  DoctorAppointment,
+  AmenitySlotBooking,
+  EventRegistration,
+  FnbResidentOrder,
+  ResidentServicePause,
+  ResidentHospitalization,
+  ResidentInOutLog,
+]) {
+  ;(model as unknown as typeof ResidentLifeRecord).addHook('beforeCreate', assertSubjectAlive)
+}
+
+export { ResidentLifeRecord }
+
+// Their clinical records are read-only too, whichever app or route tries to add or change one.
+for (const model of [
+  ResidentVital,
+  ResidentAllergy,
+  ResidentFluidBalance,
+  ResidentIncident,
+  ResidentLabReport,
+  ResidentDocument,
+  ResidentConditionLog,
+  ResidentMedicationAdministration,
+  ResidentCareTaskCompletion,
+  ResidentCareTeam,
+]) {
+  ;(model as unknown as typeof ResidentLifeRecord).addHook('beforeCreate', assertSubjectAlive)
+  ;(model as unknown as typeof ResidentLifeRecord).addHook('beforeUpdate', assertSubjectAlive)
+}
+for (const model of [ResidentMedication, ResidentInsulin, CareTaskAssignment]) {
+  ;(model as unknown as typeof ResidentLifeRecord).addHook('beforeUpdate', assertSubjectAlive)
+}

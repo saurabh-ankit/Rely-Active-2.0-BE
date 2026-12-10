@@ -1,3 +1,4 @@
+import { blockDeceasedWrites } from '../../middlewares/blockDeceasedWrites.js'
 import { Router } from 'express'
 import {
   createResident,
@@ -86,6 +87,18 @@ import {
   pauseResidentServices,
   resumeResidentServices,
 } from '../controllers/residentServicePause.controller.js'
+import {
+  getLifeRecord,
+  initiateResidentMccd,
+  getResidentHospitalDeathDefaults,
+  recordResidentHospitalDeath,
+  saveResidentMccdDocument,
+} from '../controllers/residentLifeRecord.controller.js'
+import {
+  lifeRecordMomentSchema,
+  recordHospitalDeathSchema,
+  saveMccdDocumentSchema,
+} from '../../validations/residentLifeRecord.validation.js'
 import { getResidentInOut, markIn, markOut } from '../controllers/residentInOut.controller.js'
 import { markResidentInSchema, markResidentOutSchema } from '../../validations/residentInOut.validation.js'
 import {
@@ -130,6 +143,8 @@ const router = Router()
 router.use(authenticate)
 // `?familyMemberId=` scopes clinical routes to one family member; read before validateQuery strips it.
 router.use(captureFamilyMember)
+// A person whose death is recorded can be read, not changed.
+router.use('/:residentId', blockDeceasedWrites)
 
 const uploadResidentPhoto = upload.fields([
   { name: 'photo', maxCount: 1 },
@@ -369,6 +384,40 @@ router.post(
   validateParams(residentIdParamSchema),
   validateBody(markResidentInSchema),
   markIn,
+)
+
+// ── MCCD / life record ─────────────────────────────────────────────────────
+router.get('/:residentId/life-record', authenticate, validateParams(residentIdParamSchema), getLifeRecord)
+router.post(
+  '/:residentId/life-record',
+  authenticate,
+  validateParams(residentIdParamSchema),
+  validateBody(lifeRecordMomentSchema),
+  initiateResidentMccd,
+)
+
+router.put(
+  '/:residentId/life-record/document',
+  authenticate,
+  validateParams(residentIdParamSchema),
+  upload.single('certificateFile'),
+  validateBody(saveMccdDocumentSchema),
+  saveResidentMccdDocument,
+)
+
+router.get(
+  '/:residentId/life-record/hospital-death',
+  authenticate,
+  validateParams(residentIdParamSchema),
+  getResidentHospitalDeathDefaults,
+)
+router.post(
+  '/:residentId/life-record/hospital-death',
+  authenticate,
+  validateParams(residentIdParamSchema),
+  upload.single('certificateFile'),
+  validateBody(recordHospitalDeathSchema),
+  recordResidentHospitalDeath,
 )
 
 // ── Hospitalization ────────────────────────────────────────────────────────

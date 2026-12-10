@@ -1,4 +1,5 @@
 import type { Response } from 'express'
+import { hasPausedFoodPackage } from '../../../services/residentServiceStatus.service.js'
 import { Op } from 'sequelize'
 import {
   FnbDish,
@@ -287,6 +288,11 @@ export async function placeMealOrder(req: AuthenticatedRequest, res: Response): 
         },
       ],
     })
+
+    if (!activePkg && (await hasPausedFoodPackage(resident.id, familyMemberId))) {
+      res.status(409).json({ success: false, message: 'Your food service is paused, so you cannot place orders' })
+      return
+    }
 
     const globalSlots = await FnbGlobalMealSlot.findAll()
     const slotMap = new Map<string, string>()

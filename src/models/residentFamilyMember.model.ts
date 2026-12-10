@@ -20,6 +20,8 @@ export interface ResidentFamilyMemberAttributes extends BaseAttributes {
   passwordHash?: string | null
   email?: string | null
   isHospitalized?: boolean
+  /** True once a doctor has confirmed their MCCD. */
+  isDeceased?: boolean
   isDeleted?: boolean
 }
 
@@ -37,6 +39,7 @@ export type ResidentFamilyMemberCreationAttributes = Optional<
   | 'passwordHash'
   | 'email'
   | 'isHospitalized'
+  | 'isDeceased'
   | 'isDeleted'
   | 'createdBy'
   | 'updatedBy'
@@ -64,6 +67,7 @@ export class ResidentFamilyMember
   declare passwordHash: string | null
   declare email: string | null
   declare isHospitalized: boolean
+  declare isDeceased: boolean
   declare isDeleted: boolean
 }
 
@@ -130,6 +134,7 @@ ResidentFamilyMember.init(
       allowNull: false,
       defaultValue: false,
     },
+    isDeceased: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
     isDeleted: {
       type: DataTypes.BOOLEAN,
       defaultValue: false,

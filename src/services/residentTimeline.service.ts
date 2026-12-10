@@ -12,6 +12,7 @@ import {
   ResidentFluidBalance,
   ResidentHospitalization,
   ResidentInOutLog,
+  ResidentLifeRecord,
   ResidentServicePause,
   ResidentIncident,
   ResidentInsulin,
@@ -305,6 +306,60 @@ const exitTimes = (outAt: Date, inAt: Date | null) =>
   inAt
     ? `OUT: ${formatMoment(outAt)}  |  IN: ${formatMoment(inAt)}  |  Away: ${formatAway(outAt, inAt)}`
     : `OUT: ${formatMoment(outAt)}  |  IN: not yet returned`
+
+async function loadLifeRecords(who: TimelineSubject, range: DateRange): Promise<PendingEvent[]> {
+  const rows = await ResidentLifeRecord.findAll({
+    where: {
+      ...subjectWhere(who.residentId, who.familyMemberId),
+      ...anyColumnInRange(['createdAt', 'confirmedAt', 'rejectedAt', 'documentSavedAt'], range),
+    },
+    order: [['createdAt', 'DESC']],
+    limit: SOURCE_ROW_LIMIT,
+  })
+  const events: PendingEvent[] = []
+  for (const row of rows) {
+    const add = (stage: string, title: string, description: string, at: Date, userId: string | null) =>
+      events.push({
+        id: `life_record:${row.id}:${stage}`,
+        type: 'life_record',
+        title,
+        description,
+        at: toIso(at),
+        createdAt: toIso(at),
+        userId,
+        meta: { lifeRecordId: row.id, stage },
+      })
+    add('initiated', 'MCCD Initiated', `Incident: ${formatMoment(row.incidentAt)}`, row.createdAt!, row.initiatedBy)
+    if (row.confirmedAt && row.confirmedDeathAt) {
+      const stopped = (row.stoppedServices ?? []).map((s) => s.label).join(', ')
+      add(
+        'confirmed',
+        'Death Recorded',
+        joinParts(
+          `${row.confirmedBy ? 'MCCD confirmed' : 'Recorded from the hospital MCCD'}: ${formatMoment(row.confirmedDeathAt)}`,
+          stopped ? `Services stopped: ${stopped}` : 'No services were running',
+        ),
+        row.confirmedAt,
+        row.confirmedBy,
+      )
+    }
+    if (row.documentSavedAt) {
+      add(
+        'completed',
+        'MCCD Completed',
+        joinParts(
+          'Death certificate details saved',
+          row.certificateNumber ? `Certificate no: ${row.certificateNumber}` : null,
+        ),
+        row.documentSavedAt,
+        row.documentSavedBy,
+      )
+    }
+    if (row.rejectedAt)
+      add('rejected', 'MCCD Rejected', 'The MCCD request was rejected', row.rejectedAt, row.rejectedBy)
+  }
+  return events
+}
 
 async function loadInOut(who: TimelineSubject, range: DateRange): Promise<PendingEvent[]> {
   const rows = await ResidentInOutLog.findAll({
@@ -929,6 +984,7 @@ export async function getResidentTimeline(
     hospitalizations,
     servicePauses,
     inOut,
+    lifeRecords,
   ] = await Promise.all([
     wants('allergy') ? loadAllergies(who, range) : [],
     wants('vital') ? loadVitals(who, range) : [],
@@ -945,6 +1001,7 @@ export async function getResidentTimeline(
     wants('hospitalization') ? loadHospitalizations(who, range) : [],
     wants('service_pause') ? loadServicePauses(who, range) : [],
     wants('in_out') ? loadInOut(who, range) : [],
+    wants('life_record') ? loadLifeRecords(who, range) : [],
   ])
 
   const pending = [
@@ -961,6 +1018,7 @@ export async function getResidentTimeline(
     ...incidents,
     ...fluidBalances,
     ...hospitalizations,
+    ...lifeRecords,
     // Ahead of the per-service entries, so the summary leads when they share a moment.
     ...inOut,
     ...servicePauses,

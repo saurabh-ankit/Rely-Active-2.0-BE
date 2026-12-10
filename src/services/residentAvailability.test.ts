@@ -23,6 +23,13 @@ const db = vi.hoisted(() => ({
   pauses: [] as unknown[],
   members: [] as unknown[],
   exits: [] as unknown[],
+  deceased: false,
+}))
+
+vi.mock('../models/deceasedGuard.js', () => ({
+  assertSubjectAlive: async () => {
+    if (db.deceased) throw Object.assign(new Error('Death recorded'), { status: 409 })
+  },
 }))
 
 vi.mock('../models/index.js', () => ({
@@ -56,6 +63,7 @@ beforeEach(() => {
   db.pauses = []
   db.exits = []
   db.members = []
+  db.deceased = false
 })
 
 describe('resident who is out', () => {
@@ -192,6 +200,13 @@ describe('nurse', () => {
     await expect(assertNurseCanAct({ residentId: 'r1' })).rejects.toMatchObject({ status: 409 })
     await expect(assertNurseCanAct({ residentId: 'r1', familyMemberId: 'fm1' })).resolves.toBeUndefined()
     hospitalize()
+    await expect(assertNurseCanAct({ residentId: 'r1' })).rejects.toMatchObject({ status: 409 })
+  })
+})
+
+describe('deceased person', () => {
+  it('blocks every nursing action', async () => {
+    db.deceased = true
     await expect(assertNurseCanAct({ residentId: 'r1' })).rejects.toMatchObject({ status: 409 })
   })
 })

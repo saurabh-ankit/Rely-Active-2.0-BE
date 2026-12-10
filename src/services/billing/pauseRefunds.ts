@@ -29,6 +29,20 @@ export interface PackageCharge {
   discountRatio: number
 }
 
+/** The charges that a bill's own package lines stand for. */
+export const chargesOfLines = (lines: ServiceLine[]): PackageCharge[] =>
+  lines.map((l) => ({
+    serviceType: l.serviceType,
+    sourceId: l.sourceId,
+    name: l.name,
+    residentId: l.residentId,
+    familyMemberId: l.familyMemberId,
+    from: l.serviceStartDate,
+    to: l.serviceEndDate,
+    total: l.total,
+    discountRatio: 0,
+  }))
+
 /** Pause refund already on a bill, by `${serviceType}:${sourceId}:${yyyy-mm}`. */
 export type RefundedAmounts = Map<string, number>
 

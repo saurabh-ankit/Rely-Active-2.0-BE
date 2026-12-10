@@ -13,7 +13,7 @@ import { createNotificationEvent, type NotificationRecipientInput } from './noti
 const PROPERTY_ADMIN_ROLE_CODE = 'ADMIN'
 
 /** Every super admin, plus the admins of the resident's property. */
-async function listAdminRecipients(locationId: string): Promise<NotificationRecipientInput[]> {
+export async function listAdminRecipients(locationId: string): Promise<NotificationRecipientInput[]> {
   const roles = await Role.findAll({
     where: { code: { [Op.in]: [SUPER_ADMIN_ROLE_CODE, PROPERTY_ADMIN_ROLE_CODE] } },
     attributes: ['id', 'code'],

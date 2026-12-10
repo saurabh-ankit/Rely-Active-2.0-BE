@@ -1,3 +1,5 @@
+import { assertSubjectAlive } from '../../../models/deceasedGuard.js'
+import { HttpError } from '../../../middlewares/error/http-error.js'
 import { randomUUID } from 'node:crypto'
 import type { Response } from 'express'
 import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
@@ -105,6 +107,16 @@ async function assertAppointmentAccess(
   })
   if (!appointment) {
     return { ok: false, status: 404, message: 'Appointment not found' }
+  }
+
+  // The diagnosis of someone whose death is recorded can be read, not changed.
+  if (req.method !== 'GET') {
+    try {
+      await assertSubjectAlive(appointment)
+    } catch (err) {
+      if (err instanceof HttpError) return { ok: false, status: err.status, message: err.message }
+      throw err
+    }
   }
 
   if (await isAdminOrSuperAdmin(req)) {

@@ -43,13 +43,13 @@ export const pausesOf = (pauses: PauseMap, type: PausableServiceType, sourceId: 
   pauses.get(`${type}:${sourceId}`) ?? []
 
 /**
- * Whole days a recurring service was paused: the pause day and the resume day are charged, the days
- * between are not. For a pause still open only days already over count (today may be the resume day).
- * Overlapping and adjoining ranges are merged.
+ * Days a recurring service is not charged for a pause: from the pause day up to the day before it
+ * was resumed (the resume day is charged). For a pause still open only days already over count
+ * (today may be the resume day). Overlapping and adjoining ranges are merged.
  */
 export function fullPausedDays(windows: PauseWindow[], today: string = todayDay()): DayRange[] {
   const ranges = windows
-    .map((w) => ({ from: addDays(w.pausedDay, 1), to: addDays(w.resumedDay ?? today, -1) }))
+    .map((w) => ({ from: w.pausedDay, to: addDays(w.resumedDay ?? today, -1) }))
     .filter((r) => r.from <= r.to)
     .sort((a, b) => a.from.localeCompare(b.from))
   const merged: DayRange[] = []

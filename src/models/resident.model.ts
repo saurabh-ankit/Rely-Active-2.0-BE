@@ -39,6 +39,8 @@ export interface ResidentAttributes extends BaseAttributes {
   status: ResidentStatus
   /** True from the moment a hospitalization note is submitted until the resident returns. */
   isHospitalized?: boolean
+  /** True once a doctor has confirmed their MCCD. */
+  isDeceased?: boolean
   isActive?: boolean
   isDeleted?: boolean
 }
@@ -67,6 +69,7 @@ export type ResidentCreationAttributes = Optional<
   | 'careLevel'
   | 'status'
   | 'isHospitalized'
+  | 'isDeceased'
   | 'isActive'
   | 'isDeleted'
   | 'createdBy'
@@ -109,6 +112,7 @@ export class Resident extends BaseModel<ResidentAttributes, ResidentCreationAttr
   declare careLevel: CareLevel | null
   declare status: ResidentStatus
   declare isHospitalized: boolean
+  declare isDeceased: boolean
   declare isActive: boolean
   declare isDeleted: boolean
 }
@@ -226,6 +230,7 @@ Resident.init(
       allowNull: false,
       defaultValue: false,
     },
+    isDeceased: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
     isActive: {
       type: DataTypes.BOOLEAN,
       defaultValue: true,

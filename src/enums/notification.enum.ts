@@ -50,4 +50,5 @@ export enum NotificationModule {
   GATE = 'GATE',
   AMENITIES = 'AMENITIES',
   HOSPITALIZATION = 'HOSPITALIZATION',
+  LIFE_RECORD = 'LIFE_RECORD',
 }

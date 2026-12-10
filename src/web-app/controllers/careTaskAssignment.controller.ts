@@ -442,6 +442,8 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
     }
 
     const isPending = pendingOnly === 'true' || pendingOnly === '1'
+    // Stopped tasks are asked for as a record, so those of an ended care package count too.
+    const wantsStopped = !isPending && status === 'STOPPED'
 
     if (isPending) {
       andConditions.push({ status: 'ACTIVE' })
@@ -487,23 +489,25 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
     }
 
     // For PACKAGE tasks, exclude any task whose package subscription is NOT currently ACTIVE (e.g. package stopped)
-    andConditions.push(
-      Sequelize.literal(`
-        (
-          CareTaskAssignment.source != 'PACKAGE'
-          OR (
-            CareTaskAssignment.packageSubscriptionId IS NOT NULL
-            AND EXISTS (
-              SELECT 1 FROM package_subscriptions ps
-              WHERE ps.id = CareTaskAssignment.packageSubscriptionId
-                AND ps.status = 'ACTIVE'
-                AND ps.isDeleted = false
-                AND (ps.endDate IS NULL OR DATE(ps.endDate) >= CURRENT_DATE)
+    if (!wantsStopped) {
+      andConditions.push(
+        Sequelize.literal(`
+          (
+            CareTaskAssignment.source != 'PACKAGE'
+            OR (
+              CareTaskAssignment.packageSubscriptionId IS NOT NULL
+              AND EXISTS (
+                SELECT 1 FROM package_subscriptions ps
+                WHERE ps.id = CareTaskAssignment.packageSubscriptionId
+                  AND ps.status = 'ACTIVE'
+                  AND ps.isDeleted = false
+                  AND (ps.endDate IS NULL OR DATE(ps.endDate) >= CURRENT_DATE)
+              )
             )
           )
-        )
-      `),
-    )
+        `),
+      )
+    }
 
     const where = { [Op.and]: andConditions }
 
@@ -543,6 +547,7 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
         'status',
         'customInstructions',
         'isStopped',
+        'stoppedAt',
         'completionCount',
         'completedAt',
         'nurseId',
@@ -710,7 +715,7 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
     const enrichedAssignments = assignments
       .filter((a) => {
         // If it's a package task, double-check that its package subscription is currently active
-        if (a.source === 'PACKAGE') {
+        if (a.source === 'PACKAGE' && !wantsStopped) {
           if (!a.packageSubscription || a.packageSubscription.status !== SubscriptionStatus.ACTIVE) {
             return false
           }
@@ -758,6 +763,7 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
       endDate: string | Date | null
       durationMinutes: number
       status: string
+      stoppedAt: string | Date | null
       isStopped: boolean
       source: string
       rawAssignment: Record<string, unknown>
@@ -948,6 +954,7 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
         durationMinutes: Number(item.durationMinutes || 15),
         status: String(item.status || 'ACTIVE'),
         isStopped: Boolean(item.isStopped),
+        stoppedAt: (item.stoppedAt as string | Date | null | undefined) ?? null,
         source: String(item.source || 'ADDON'),
         rawAssignment: {
           id: item.id,

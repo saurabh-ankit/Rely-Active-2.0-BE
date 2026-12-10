@@ -100,6 +100,18 @@ import {
   hospitalizationReviewIdParamSchema,
   listHospitalizationReviewsQuerySchema,
 } from '../../../validations/residentHospitalization.validation.js'
+import {
+  confirmLifeRecord,
+  listLifeRecordResidents,
+  listLifeRecords,
+  recordResidentDeath,
+  rejectLifeRecord,
+} from '../controllers/doctorLifeRecord.controller.js'
+import {
+  confirmResidentMccdSchema,
+  lifeRecordIdParamSchema,
+  lifeRecordMomentSchema,
+} from '../../../validations/residentLifeRecord.validation.js'
 import { listLocationMedicines } from '../controllers/doctorMedication.controller.js'
 import {
   listLabTestSettingsForDoctor,
@@ -297,6 +309,18 @@ router.post(
   validateBody(createDoctorHospitalizationRequestSchema),
   initiateHospitalization,
 )
+
+// ── Doctor Life Records (MCCD) ───────────────────────────────────────────────
+router.get('/doctor/life-records', listLifeRecords)
+router.get('/doctor/life-records/residents', listLifeRecordResidents)
+router.post('/doctor/life-records', validateBody(confirmResidentMccdSchema), recordResidentDeath)
+router.post(
+  '/doctor/life-records/:id/confirm',
+  validateParams(lifeRecordIdParamSchema),
+  validateBody(lifeRecordMomentSchema),
+  confirmLifeRecord,
+)
+router.post('/doctor/life-records/:id/reject', validateParams(lifeRecordIdParamSchema), rejectLifeRecord)
 
 // ── Doctor Appointment Diagnosis (consultants table) ─────────────────────────
 router.get('/doctor/appointments/:appointmentId/diagnosis', getAppointmentDiagnosis)

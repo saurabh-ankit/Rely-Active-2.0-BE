@@ -14,6 +14,7 @@ export const RESIDENT_TIMELINE_EVENT_TYPES = [
   'hospitalization',
   'service_pause',
   'in_out',
+  'life_record',
 ] as const
 
 const optionalDate = z

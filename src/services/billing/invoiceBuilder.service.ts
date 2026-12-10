@@ -31,7 +31,7 @@ import {
   resolveBillTo,
   residentName,
 } from './context.js'
-import { PAUSABLE_RECURRING, PAUSE_REFUND, pauseRefundLines, refundKey } from './pauseRefunds.js'
+import { PAUSABLE_RECURRING, PAUSE_REFUND, chargesOfLines, pauseRefundLines, refundKey } from './pauseRefunds.js'
 import type { PackageCharge, RefundedAmounts } from './pauseRefunds.js'
 import { RECURRING_SOURCES } from './sources/recurring.sources.js'
 import { getTaxConfig } from './tax.service.js'
@@ -255,6 +255,22 @@ async function recurringLines(ctx: UnitBillingContext, mode: BillingMode, start:
     }
   }
   return { lines, itemsBySource }
+}
+
+/**
+ * Paused days of the packages on a CUSTOM bill, taken off on that same bill. (A MONTHLY bill is made
+ * in advance, so its paused days come back on a later one — see packagePauseRefunds.)
+ */
+function ownPauseRefunds(
+  ctx: UnitBillingContext,
+  lines: ServiceLine[],
+  itemsBySource: Map<RecurringSource, RecurringItem[]>,
+): ServiceLine[] {
+  const items = new Map<string, RecurringItem>()
+  for (const [source, list] of itemsBySource) {
+    for (const item of list) items.set(`${source.serviceType}:${item.sourceId}`, item)
+  }
+  return pauseRefundLines({ charges: chargesOfLines(lines), refunded: new Map(), pauses: ctx.pauses, items })
 }
 
 /**
@@ -650,7 +666,7 @@ export async function buildInvoicePreview(opts: BuildOptions): Promise<InvoicePr
   const monthly = opts.billingMode === BillingMode.MONTHLY
   const pauseRefunds = monthly
     ? await packagePauseRefunds(ctx, invoices, start, itemsBySource, adjustments, opts.transaction)
-    : []
+    : ownPauseRefunds(ctx, recurring, itemsBySource)
   const credits = monthly ? await creditLines(invoices, start, opts.transaction) : []
   const servicesPeriod = usageWindow(ctx, invoices, opts.billingMode, start, end)
   const usage = servicesPeriod
@@ -755,7 +771,11 @@ export async function getUnbilledForResident(unitId: string, residentId: string,
   const ctx = await loadUnitContext(unitId)
   const invoices = await unitInvoices(unitId, undefined)
   const next = nextBillableStart(invoices, ctx)
-  const recurring = next <= upTo ? (await recurringLines(ctx, BillingMode.CUSTOM, next, upTo)).lines : []
+  let recurring: ServiceLine[] = []
+  if (next <= upTo) {
+    const { lines, itemsBySource } = await recurringLines(ctx, BillingMode.CUSTOM, next, upTo)
+    recurring = [...lines, ...ownPauseRefunds(ctx, lines, itemsBySource)]
+  }
   const usage = ctx.usageFromDate && ctx.usageFromDate <= upTo ? await usageLines(ctx, ctx.usageFromDate, upTo) : []
   const lines = (await labelOldFlats(ctx, [...recurring, ...usage]))
     .filter((l) => l.residentId === residentId)
