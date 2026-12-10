@@ -1,9 +1,10 @@
 import type { Request, Response } from 'express'
-import { Op } from 'sequelize'
 import { Department, JobCategory } from '../../models/index.js'
 
 /**
- * Seed or ensure standard operational departments and their job categories exist.
+ * Ensure standard operational departments and their job categories exist.
+ * Runs on every GET /departments, so it only creates or re-enables: it never deletes. The one-time
+ * removal of obsolete departments / job categories is migration 20261210120000.
  */
 async function ensureStandardDepartmentsAndJobCategories() {
   const TARGET_DEPARTMENTS = [
@@ -74,56 +75,6 @@ async function ensureStandardDepartmentsAndJobCategories() {
     },
   ]
 
-  // Find obsolete departments (NUR, DOC, ADM, FIN)
-  const obsoleteDepts = await Department.findAll({ where: { code: ['NUR', 'DOC', 'ADM', 'FIN'] } })
-  const obsoleteDeptIds = obsoleteDepts.map((d) => d.id)
-
-  const OBSOLETE_JOB_CAT_NAMES = [
-    'Civil Maintenance',
-    'General Maintenance',
-    'HVAC',
-    'Biomedical Equipment',
-    'Front Desk',
-    'Resident Services',
-    'Guest Services',
-    'Event Planning',
-    'Community Activities',
-    'Recreation',
-    'Entertainment',
-    'Catering',
-    'Nutrition & Dietary',
-    'Food Production',
-    'Food Service',
-    'Kitchen Operations',
-    'Stewarding',
-    'Chef & Kitchen Staff',
-    'Dining Service Staff',
-    'F&B Manager / Supervisor',
-    'Meal Delivery Executive',
-    'Cleaning Services',
-    'Room Attendant',
-    'Laundry Services',
-    'Waste Management',
-    'Housekeeper / Cleaner',
-    'Housekeeping Supervisor',
-    'Linen & Laundry Attendant',
-  ]
-
-  // Hard delete obsolete job categories (including any under NUR, DOC, ADM, FIN)
-  await JobCategory.destroy({
-    where: {
-      [Op.or]: [
-        { name: { [Op.in]: OBSOLETE_JOB_CAT_NAMES } },
-        ...(obsoleteDeptIds.length > 0 ? [{ departmentId: { [Op.in]: obsoleteDeptIds } }] : []),
-      ],
-    },
-  })
-
-  // Hard delete obsolete departments (NUR, DOC, ADM, FIN)
-  await Department.destroy({
-    where: { code: ['NUR', 'DOC', 'ADM', 'FIN'] },
-  })
-
   for (const deptData of TARGET_DEPARTMENTS) {
     let dept = await Department.findOne({ where: { code: deptData.code } })
     if (!dept) {
@@ -156,56 +107,12 @@ async function ensureStandardDepartmentsAndJobCategories() {
         await jc.save()
       }
     }
-
-    // Strictly clean up obsolete job categories for Gate & Security in DB so ONLY Visitor Management is kept
-    if (deptData.code === 'SEC') {
-      await JobCategory.destroy({
-        where: {
-          departmentId: dept.id,
-          code: { [Op.ne]: 'SEC_VISITOR' },
-          name: { [Op.ne]: 'Visitor Management' },
-        },
-      })
-    }
-
-    // Strictly clean up obsolete job categories for Event in DB so ONLY Event Operations is kept
-    if (deptData.code === 'EVT') {
-      await JobCategory.destroy({
-        where: {
-          departmentId: dept.id,
-          code: { [Op.ne]: 'EVT_OPS' },
-          name: { [Op.ne]: 'Event Operations' },
-        },
-      })
-    }
-
-    // Strictly clean up obsolete job categories for Food & Beverage in DB so ONLY F&B Operations is kept
-    if (deptData.code === 'FNB') {
-      await JobCategory.destroy({
-        where: {
-          departmentId: dept.id,
-          code: { [Op.ne]: 'FNB_OPS' },
-          name: { [Op.ne]: 'F&B Operations' },
-        },
-      })
-    }
-
-    // Strictly clean up obsolete job categories for Housekeeping in DB so ONLY Housekeeping Operations is kept
-    if (deptData.code === 'HK') {
-      await JobCategory.destroy({
-        where: {
-          departmentId: dept.id,
-          code: { [Op.ne]: 'HK_OPS' },
-          name: { [Op.ne]: 'Housekeeping Operations' },
-        },
-      })
-    }
   }
 }
 
 export async function getAllDepartments(req: Request, res: Response): Promise<void> {
   try {
-    // Ensure standard operational departments exist and clean up Gate & Security job categories
+    // Ensure standard operational departments and job categories exist
     await ensureStandardDepartmentsAndJobCategories()
 
     const isTicketsFlow = req.query.for === 'tickets' || req.query.ticketsOnly === 'true'

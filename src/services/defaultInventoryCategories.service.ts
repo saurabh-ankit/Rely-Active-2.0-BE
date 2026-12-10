@@ -7,9 +7,13 @@ const DEFAULT_CATEGORIES = [{ name: 'Pharmacy', description: 'Medicines and phar
 /**
  * Makes sure each default category exists (matched by name, ignoring case) and is
  * available at the given locations — or at every active location when none are given.
- * Safe to run repeatedly.
+ * Safe to run repeatedly. Returns how many category-location links it added.
  */
-export async function ensureDefaultInventoryCategories(locationIds?: string[], userId: string | null = null) {
+export async function ensureDefaultInventoryCategories(
+  locationIds?: string[],
+  userId: string | null = null,
+): Promise<number> {
+  let linkedCount = 0
   const ids =
     locationIds ??
     (await Property.findAll({ attributes: ['id'], where: { isDeleted: false } })).map((p) => p.id as string)
@@ -38,6 +42,8 @@ export async function ensureDefaultInventoryCategories(locationIds?: string[], u
       await InventoryCategoryLocation.bulkCreate(
         missing.map((locationId) => ({ categoryId: category.id, locationId, createdBy: userId, updatedBy: userId })),
       )
+      linkedCount += missing.length
     }
   }
+  return linkedCount
 }
