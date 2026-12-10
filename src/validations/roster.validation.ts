@@ -81,12 +81,14 @@ export const updateRolePoliciesSchema = z.object({
 })
 
 // ── Employee shift assignments ────────────────────────────────────────────────
-/** The role a shift is for (a user_locations row); null / omitted = all of the person's roles. */
-const shiftRoleRef = uuid.nullable().optional()
+/** The one role a shift is for (a user_locations row). Omitted = the server picks it (department, or their only role). */
+const shiftRoleRef = z.string({ error: 'A roster is for one role: choose the role' }).uuid().optional()
 
 export const createEmployeeShiftSchema = z
   .object({
     userLocationId: shiftRoleRef,
+    /** The department the roster is in; the role must be in it. */
+    departmentId: uuid.optional(),
     employeeId: uuid,
     shiftId: uuid,
     startDate: dateYmd,
@@ -156,8 +158,12 @@ const optionalUuidList = z.array(z.union([uuid, z.literal('none')])).optional()
 export const bulkCreateEmployeeShiftSchema = z
   .object({
     employeeIds: z.array(uuid).min(1, 'employeeIds is required'),
-    /** employeeId → the role (user_locations row) the shift is for; missing / null = all roles. */
-    employeeRoles: z.record(z.string(), uuid.nullable()).optional(),
+    /** The department the roster is in: each employee is rostered for their one role in it, at this property. */
+    departmentId: z.string({ error: 'Choose the department this roster is for' }).uuid('Invalid department'),
+    /** employeeId → the role (user_locations row) the shift is for; missing = their role in the department. */
+    employeeRoles: z
+      .record(z.string(), z.string({ error: 'A roster is for one role: choose a role for each employee' }).uuid())
+      .optional(),
     shiftId: uuid,
     startDate: dateYmd,
     endDate: dateYmd,

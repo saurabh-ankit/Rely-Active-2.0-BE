@@ -60,7 +60,9 @@ import {
   type StaffClash,
 } from '../../utils/staffAvailability.util.js'
 import {
+  employeeNameFor,
   holdsDepartmentAt,
+  rolesAt,
   limitedRoleOf,
   resolveShiftRole,
   shiftRoleLabel,
@@ -687,15 +689,16 @@ export const createEmployeeShift = async (req: AuthenticatedRequest, res: Respon
       return res.status(400).json(errorResponse(medicalLocationError))
     }
 
-    // The role this shift is for (null = all of the person's roles here).
+    // The one role this shift is for, at this property (and in the roster's department when given).
     const shiftRole = await resolveShiftRole({
       employeeId,
       locationId,
-      requested: req.body.userLocationId === undefined ? undefined : req.body.userLocationId || null,
+      requested: req.body.userLocationId,
+      departmentId: req.body.departmentId,
       hasPlace: !!(resolvedAreaId || resolvedAmenityId || hasUnitHierarchy),
     })
     if (shiftRole.error !== undefined) {
-      return res.status(400).json(errorResponse(shiftRole.error))
+      return res.status(400).json(errorResponse(`${await employeeNameFor(employeeId)} ${shiftRole.error}`))
     }
 
     // One duty at a time across every property and role (see utils/staffAvailability).
@@ -992,21 +995,20 @@ export const updateEmployeeShift = async (req: AuthenticatedRequest, res: Respon
       }
     }
 
-    // The role this shift is for: kept unless sent, and re-checked against the (next) employee.
+    // The one role this shift is for: kept unless sent, and re-checked against the (next) employee.
+    // A different employee takes the same department's role.
+    const currentRole = await limitedRoleOf(assignment)
+    const employeeChanged = nextEmp !== assignmentData.employeeId
     const shiftRole = await resolveShiftRole({
       employeeId: nextEmp,
       locationId,
-      requested:
-        payload.userLocationId !== undefined
-          ? payload.userLocationId || null
-          : nextEmp !== assignmentData.employeeId
-            ? null
-            : undefined,
+      requested: payload.userLocationId,
+      departmentId: employeeChanged ? (currentRole?.departmentId ?? null) : null,
       hasPlace: !!(nextAreaId || nextAmenityId || nextBlockId || nextFloorId || nextUnitId),
-      current: assignment.userLocationId,
+      current: employeeChanged ? null : assignment.userLocationId,
     })
     if (shiftRole.error !== undefined) {
-      return res.status(400).json(errorResponse(shiftRole.error))
+      return res.status(400).json(errorResponse(`${await employeeNameFor(nextEmp)} ${shiftRole.error}`))
     }
 
     const conflict = await checkShiftAssignmentOverlap(
@@ -1778,22 +1780,34 @@ export const bulkCreateEmployeeShifts = async (req: AuthenticatedRequest, res: R
 
     const conflicts: string[] = []
 
-    // The role each employee's shift is for (null = all of their roles here).
-    const employeeRoles = (req.body.employeeRoles || {}) as Record<string, string | null>
-    const roleByEmployee: Record<string, string | null> = {}
+    // The one role each employee is rostered for: their role in the roster's department, at this property.
+    const employeeRoles = (req.body.employeeRoles || {}) as Record<string, string>
+    const roleByEmployee: Record<string, string> = {}
+    const roleProblems: string[] = []
     const hasPlaceTarget = hasAreaTarget || hasAmenityTarget || hasUnitHierarchyTarget
     for (const employeeId of employeeIds) {
       const shiftRole = await resolveShiftRole({
         employeeId,
         locationId,
-        requested: employeeRoles[employeeId] === undefined ? undefined : employeeRoles[employeeId] || null,
+        requested: employeeRoles[employeeId],
+        departmentId: req.body.departmentId,
         hasPlace: hasPlaceTarget,
       })
       if (shiftRole.error !== undefined) {
-        conflicts.push(`${employeeMap[String(employeeId)] || 'Unknown Employee'}: ${shiftRole.error}`)
+        roleProblems.push(`${employeeMap[String(employeeId)] || 'Unknown employee'} ${shiftRole.error}`)
       } else {
         roleByEmployee[String(employeeId)] = shiftRole.userLocationId
       }
+    }
+    if (roleProblems.length > 0) {
+      return res
+        .status(400)
+        .json(
+          errorResponse(
+            roleProblems.length === 1 ? roleProblems[0]! : 'Some employees cannot be rostered in this department here',
+            { conflicts: roleProblems },
+          ),
+        )
     }
 
     for (const employeeId of employeeIds) {
@@ -1826,7 +1840,7 @@ export const bulkCreateEmployeeShifts = async (req: AuthenticatedRequest, res: R
       if (!effectiveDays || effectiveDays.length === 0) continue
       for (const target of targets) {
         assignmentData.push({
-          userLocationId: roleByEmployee[String(employeeId)] ?? null,
+          userLocationId: roleByEmployee[String(employeeId)]!,
           employeeId,
           shiftId,
           locationId,
@@ -2684,6 +2698,9 @@ export const coverShiftEmployeeDate = async (req: AuthenticatedRequest, res: Res
           ),
         )
     }
+    if (!coverRole && (await rolesAt(coveredByEmployeeId, locationId)).length === 0) {
+      return res.status(400).json(errorResponse('Choose someone who works at this property to cover the shift.'))
+    }
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const assignment = (shiftDate as any).shiftAssignment
@@ -2820,13 +2837,18 @@ export const swapShiftEmployeeDates = async (req: AuthenticatedRequest, res: Res
       [targetAssignment, sourceEmpId],
     ] as const) {
       const role = await limitedRoleOf(assignmentForRole, transaction)
-      if (role && !(await holdsDepartmentAt(taker, locationId, role.departmentId, transaction))) {
+      const allowed = role
+        ? await holdsDepartmentAt(taker, locationId, role.departmentId, transaction)
+        : (await rolesAt(taker, locationId, transaction)).length > 0
+      if (!allowed) {
         await transaction.rollback()
         return res
           .status(400)
           .json(
             errorResponse(
-              `One of these shifts is for the ${shiftRoleLabel(role)} role (${role.department?.name || 'its department'}); both employees need that department at this property to swap.`,
+              role
+                ? `One of these shifts is for the ${shiftRoleLabel(role)} role (${role.department?.name || 'its department'}); both employees need that department at this property to swap.`
+                : 'Both employees need a role at this property to swap.',
             ),
           )
       }
