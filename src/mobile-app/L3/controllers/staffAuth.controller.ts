@@ -7,6 +7,8 @@ import { generateToken, verifyToken } from '../../../utils/jwt.js'
 import { AuthorizationService } from '../../../services/authorization.service.js'
 import { registerDeviceTokenSafe } from '../../../services/notifications/notificationDeviceToken.service.js'
 import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
+import { describeStaffLocations } from '../../../utils/staffLocation.util.js'
+import { groupUserRoles, roleLabelOf } from '../../../services/userRoles.service.js'
 
 const ALLOWED_L3_DEPT_CODES = ['FNB', 'SEC', 'CON', 'RNM', 'HK', 'HOUSEKEEPING', 'EVT', 'EVENTS', 'MED', 'ATT']
 
@@ -41,26 +43,15 @@ export function isHousekeepingDepartment(deptName?: string | null, deptCode?: st
   return nameUpper.includes('HOUSEKEEPING') || nameUpper.includes('CLEANING')
 }
 
-/** Role code/name for Department Manager (admin web), not L3 field staff. */
-export function isDepartmentManagerRole(roleCode?: string | null, roleName?: string | null): boolean {
-  const code = (roleCode || '').toUpperCase()
-  if (code === 'MANAGER') return true
-  const name = (roleName || '').toUpperCase()
-  return name.includes('DEPARTMENT MANAGER') || name === 'MANAGER'
-}
-
-/** Role code/name for Operational Staff (L3 field staff). */
+/** Role code/name for Operational Staff and named Other roles (L3 field staff). */
 export function isOperationalStaffRole(roleCode?: string | null, roleName?: string | null): boolean {
   const code = (roleCode || '').toUpperCase()
-  if (code === 'EMPLOYEE') return true
+  if (code === 'EMPLOYEE' || code === 'OTHER') return true
   const name = (roleName || '').toUpperCase()
   return name.includes('OPERATIONAL STAFF') || name.includes('EMPLOYEE')
 }
 
-/**
- * Housekeeping Department Managers use the admin web app (Shift & Roster),
- * not the L3 mobile staff app. Only Operational Staff may use L3 for HK.
- */
+/** Only Operational Staff use the L3 app for Housekeeping; admins use the web app. */
 export function isL3EligibleUserLocation(ul: {
   department?: { name?: string | null; code?: string | null } | null
   role?: { name?: string | null; code?: string | null } | null
@@ -68,11 +59,100 @@ export function isL3EligibleUserLocation(ul: {
   const dept = ul.department
   if (!dept || !isAllowedL3Department(dept.name, dept.code)) return false
   if (isHousekeepingDepartment(dept.name, dept.code)) {
-    if (isDepartmentManagerRole(ul.role?.code, ul.role?.name)) return false
     return isOperationalStaffRole(ul.role?.code, ul.role?.name)
   }
   return true
 }
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+/**
+ * What the L3 app needs to know about a staff member: their flows (one per role: the role's
+ * department, at the properties it covers), the primary one (kept as `department` for older
+ * app builds), and the properties they work at.
+ */
+function describeStaffUser(
+  user: User,
+  userLocs: any[],
+  authCtx: Awaited<ReturnType<typeof AuthorizationService.getUserAuthorizationContext>>,
+) {
+  const activeLocs = userLocs.filter((ul) => ul.isActive !== false && !ul.isDeleted)
+  const userDepts = activeLocs
+    .map((ul) => ul.department)
+    .filter((d): d is Department => Boolean(d && d.isActive !== false))
+  const eligibleLocs = activeLocs.filter((ul) => isL3EligibleUserLocation(ul))
+
+  const flows = groupUserRoles(eligibleLocs.filter((ul) => ul.department && ul.department.isActive !== false)).map(
+    (r) => ({
+      roleCode: r.roleCode,
+      roleName: r.roleName,
+      label: r.label,
+      department: r.department,
+      jobCategory: r.jobCategory,
+      locIds: r.locIds,
+      locations: r.locations,
+    }),
+  )
+
+  const primaryFlow = flows[0]
+  const primaryDept: { id: string; code: string; name: string } | null =
+    primaryFlow?.department ||
+    (() => {
+      const d = userDepts.find((x) => isAllowedL3Department(x.name, x.code)) || userDepts[0]
+      return d ? { id: d.id, code: d.code, name: d.name } : null
+    })()
+  const primaryUserLoc =
+    eligibleLocs.find((ul) => ul.departmentId === primaryDept?.id) ||
+    eligibleLocs[0] ||
+    activeLocs.find((ul) => ul.departmentId === primaryDept?.id) ||
+    activeLocs[0]
+
+  // A Doctor or Nurse who is also a Property Admin: admin-only properties are not staff-app properties.
+  const isAdminRow = (ul: any) => ['ADMIN', 'SUPER_ADMIN'].includes(String(ul.role?.code || '').toUpperCase())
+  const workLocs = activeLocs.some((ul) => !isAdminRow(ul)) ? activeLocs.filter((ul) => !isAdminRow(ul)) : activeLocs
+
+  const seen = new Set<string>()
+  const userLocList = workLocs
+    .map((ul) => ({
+      id: String(ul.locId),
+      name: String(ul.property?.property_name || ul.property?.propertyName || ul.property?.name || 'Property'),
+    }))
+    .filter((l) => Boolean(l.id && l.id !== 'undefined' && l.id !== 'null'))
+    .filter((l) => (seen.has(l.id) ? false : (seen.add(l.id), true)))
+
+  const deptSeen = new Set<string>()
+  const assignedDepartments = userDepts
+    .filter((d) => (deptSeen.has(d.id) ? false : (deptSeen.add(d.id), true)))
+    .map((d) => ({ id: d.id, code: d.code, name: d.name }))
+
+  const payload = {
+    id: user.id,
+    username: user.username,
+    email: user.email,
+    phone: user.phone,
+    companyId: user.companyId,
+    defaultLocationId: primaryUserLoc?.locId || user.defaultLocationId,
+    department: primaryDept,
+    jobCategory: primaryUserLoc?.jobCategory
+      ? {
+          id: primaryUserLoc.jobCategory.id,
+          code: primaryUserLoc.jobCategory.code,
+          name: primaryUserLoc.jobCategory.name,
+        }
+      : null,
+    role: primaryUserLoc ? roleLabelOf(primaryUserLoc) || authCtx.roles[0] || 'STAFF' : authCtx.roles[0] || 'STAFF',
+    roleCode: primaryUserLoc?.role?.code || null,
+    roleName: primaryUserLoc?.roleName || null,
+    profile: (user as User & { profile?: unknown }).profile || null,
+    assignedDepartments,
+    assignedLocations: userLocList,
+    assignedLocationIds: userLocList.map((l) => l.id),
+    /** One per role the person can work as in the app; the app picks one (the active flow). */
+    flows,
+    isSuperAdmin: authCtx.isSuperAdmin,
+  }
+  return { payload, primaryUserLoc, eligibleLocs, primaryDept }
+}
+/* eslint-enable @typescript-eslint/no-explicit-any */
 
 /**
  * POST /api/v1/mobile/l3/auth/login
@@ -151,9 +231,6 @@ export async function staffLogin(req: Request, res: Response): Promise<void> {
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const userLocs = (userWithAssoc.userLocations || []) as any[]
-    const userDepts = userLocs
-      .map((ul) => ul.department)
-      .filter((d): d is Department => Boolean(d && d.isActive !== false))
 
     const authCtx = await AuthorizationService.getUserAuthorizationContext(user.id)
 
@@ -173,25 +250,6 @@ export async function staffLogin(req: Request, res: Response): Promise<void> {
       .map((ul) => ul.department)
       .filter((d): d is Department => Boolean(d && d.isActive !== false))
 
-    const isHkManagerOnly =
-      !authCtx.isSuperAdmin &&
-      !isNurseOrMedical &&
-      eligibleLocs.length === 0 &&
-      userLocs.some(
-        (ul) =>
-          isHousekeepingDepartment(ul.department?.name, ul.department?.code) &&
-          isDepartmentManagerRole(ul.role?.code, ul.role?.name),
-      )
-
-    if (isHkManagerOnly) {
-      res.status(403).json({
-        success: false,
-        message:
-          'Access restricted: Housekeeping Department Managers use the admin web app. Only Housekeeping Operational Staff can log in to the L3 Mobile App.',
-      })
-      return
-    }
-
     const hasAllowedDept =
       authCtx.isSuperAdmin || isNurseOrMedical || eligibleDepts.some((d) => isAllowedL3Department(d.name, d.code))
 
@@ -204,17 +262,7 @@ export async function staffLogin(req: Request, res: Response): Promise<void> {
       return
     }
 
-    const primaryDept =
-      eligibleDepts.find((d) => isAllowedL3Department(d.name, d.code)) ||
-      userDepts.find((d) => isAllowedL3Department(d.name, d.code)) ||
-      eligibleDepts[0] ||
-      userDepts[0] ||
-      null
-    const primaryUserLoc =
-      eligibleLocs.find((ul) => ul.departmentId === primaryDept?.id) ||
-      eligibleLocs[0] ||
-      userLocs.find((ul) => ul.departmentId === primaryDept?.id) ||
-      userLocs[0]
+    const { payload: staffPayload, primaryUserLoc } = describeStaffUser(user, userLocs, authCtx)
 
     const token = generateToken({
       userId: user.id,
@@ -235,47 +283,12 @@ export async function staffLogin(req: Request, res: Response): Promise<void> {
       createdBy: user.id,
     })
 
-    const userLocList = userLocs
-      .map((ul) => ({
-        id: String(ul.locId),
-        name: String(ul.property?.property_name || ul.property?.propertyName || ul.property?.name || 'Property'),
-      }))
-      .filter((l) => Boolean(l.id && l.id !== 'undefined' && l.id !== 'null'))
-
     res.status(200).json({
       success: true,
       message: 'Staff mobile login successful',
       data: {
         token,
-        user: {
-          id: user.id,
-          username: user.username,
-          email: user.email,
-          phone: user.phone,
-          companyId: user.companyId,
-          defaultLocationId: primaryUserLoc?.locId || user.defaultLocationId,
-          department: primaryDept
-            ? {
-                id: primaryDept.id,
-                code: primaryDept.code,
-                name: primaryDept.name,
-              }
-            : null,
-          jobCategory: primaryUserLoc?.jobCategory
-            ? {
-                id: primaryUserLoc.jobCategory.id,
-                code: primaryUserLoc.jobCategory.code,
-                name: primaryUserLoc.jobCategory.name,
-              }
-            : null,
-          role: primaryUserLoc?.role?.name || authCtx.roles[0] || 'STAFF',
-          roleCode: primaryUserLoc?.role?.code || null,
-          profile: userWithAssoc.profile || null,
-          assignedDepartments: userDepts.map((d) => ({ id: d.id, code: d.code, name: d.name })),
-          assignedLocations: userLocList,
-          assignedLocationIds: userLocList.map((l) => l.id),
-          isSuperAdmin: authCtx.isSuperAdmin,
-        },
+        user: staffPayload,
       },
     })
   } catch (error) {
@@ -326,73 +339,36 @@ export async function getStaffProfile(req: Request, res: Response): Promise<void
       return
     }
 
-    const userWithAssoc = user as User & { profile?: unknown; userLocations?: unknown[] }
-
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const userLocs = (userWithAssoc.userLocations || []) as any[]
-    const userDepts = userLocs
-      .map((ul) => ul.department)
-      .filter((d): d is Department => Boolean(d && d.isActive !== false))
-
+    const userLocs = ((user as User & { userLocations?: unknown[] }).userLocations || []) as any[]
     const authCtx = await AuthorizationService.getUserAuthorizationContext(user.id)
-    const eligibleLocs = userLocs.filter((ul) => isL3EligibleUserLocation(ul))
-    const eligibleDepts = eligibleLocs
-      .map((ul) => ul.department)
-      .filter((d): d is Department => Boolean(d && d.isActive !== false))
+    const { payload } = describeStaffUser(user, userLocs, authCtx)
 
-    const primaryDept =
-      eligibleDepts.find((d) => isAllowedL3Department(d.name, d.code)) ||
-      userDepts.find((d) => isAllowedL3Department(d.name, d.code)) ||
-      eligibleDepts[0] ||
-      userDepts[0] ||
-      null
-    const primaryUserLoc =
-      eligibleLocs.find((ul) => ul.departmentId === primaryDept?.id) ||
-      eligibleLocs[0] ||
-      userLocs.find((ul) => ul.departmentId === primaryDept?.id) ||
-      userLocs[0]
-
-    const userLocList = userLocs
-      .map((ul) => ({
-        id: String(ul.locId),
-        name: String(ul.property?.property_name || ul.property?.propertyName || ul.property?.name || 'Property'),
-      }))
-      .filter((l) => Boolean(l.id && l.id !== 'undefined' && l.id !== 'null'))
-
-    res.status(200).json({
-      success: true,
-      data: {
-        id: user.id,
-        username: user.username,
-        email: user.email,
-        phone: user.phone,
-        companyId: user.companyId,
-        defaultLocationId: primaryUserLoc?.locId || user.defaultLocationId,
-        department: primaryDept
-          ? {
-              id: primaryDept.id,
-              code: primaryDept.code,
-              name: primaryDept.name,
-            }
-          : null,
-        jobCategory: primaryUserLoc?.jobCategory
-          ? {
-              id: primaryUserLoc.jobCategory.id,
-              code: primaryUserLoc.jobCategory.code,
-              name: primaryUserLoc.jobCategory.name,
-            }
-          : null,
-        role: primaryUserLoc?.role?.name || authCtx.roles[0] || 'STAFF',
-        roleCode: primaryUserLoc?.role?.code || null,
-        profile: userWithAssoc.profile || null,
-        assignedDepartments: userDepts.map((d) => ({ id: d.id, code: d.code, name: d.name })),
-        assignedLocations: userLocList,
-        assignedLocationIds: userLocList.map((l) => l.id),
-        isSuperAdmin: authCtx.isSuperAdmin,
-      },
-    })
+    res.status(200).json({ success: true, data: payload })
   } catch (err) {
     console.error('Error fetching staff profile:', err)
     res.status(500).json({ success: false, message: 'Failed to fetch staff profile' })
+  }
+}
+
+/**
+ * GET /api/v1/mobile/l3/staff/my-locations
+ * The properties this staff member works at, what's on now / next at each, and the one the app
+ * is showing (the request's active property; see utils/staffLocation).
+ */
+export async function getMyLocations(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const userId = req.user?.id
+    if (!userId) {
+      res.status(401).json({ success: false, message: 'Unauthorized' })
+      return
+    }
+    const locations = await describeStaffLocations(userId)
+    res.status(200).json({
+      success: true,
+      data: { activeLocationId: req.user?.defaultLocationId ?? null, locations },
+    })
+  } catch (err) {
+    res.status(500).json({ success: false, message: err instanceof Error ? err.message : 'Failed to load locations' })
   }
 }

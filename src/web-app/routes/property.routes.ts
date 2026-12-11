@@ -20,6 +20,7 @@ import {
   updatePropertySchema,
 } from '../../validations/property.validation.js'
 import { authenticate } from '../../middlewares/authenticate.js'
+import { getPropertyAdmins } from '../controllers/propertyAdmin.controller.js'
 import { propertyIdByIdParamSchema, setPropertyAmenitiesSchema } from '../../validations/amenity.validation.js'
 
 const router = express.Router()
@@ -40,6 +41,8 @@ router.put(
   validateBody(setPropertyAmenitiesSchema),
   setPropertyAmenitiesForProperty,
 )
+// Reporting: the property's admins (who its employees can report to).
+router.get('/:id/admins', getPropertyAdmins)
 router.get('/:id', getPropertyById)
 router.put('/:id', validateBody(updatePropertySchema), updateProperty)
 router.delete('/:id', deleteProperty)

@@ -35,6 +35,7 @@ import {
   isAdminOrSuperAdmin,
   rosterGateMessage,
 } from './medical.controller.js'
+import { activePropertyOf } from '../../../utils/staffLocation.util.js'
 
 function formatResidentProfile(resident: Resident) {
   const unit = resident.unit as
@@ -139,7 +140,7 @@ export async function assertDoctorClinicalAccess(
   }
 
   // Care is per person: a family member's chart needs that member (not just the household) on the team.
-  const subjects = await getStaffCareTeamSubjects(doctorId)
+  const subjects = await getStaffCareTeamSubjects(doctorId, undefined, activePropertyOf(req))
   if (subjects.some((s) => s.residentId === String(residentId) && s.familyMemberId === familyMemberId)) {
     // In-house doctors reach their care team only on rostered days.
     const resident = await Resident.findByPk(String(residentId), { attributes: ['locId'] })

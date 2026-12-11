@@ -18,6 +18,7 @@ import { NotificationActorType, NotificationRecipientType, NotificationSeverity 
 import { TicketActivityType, TicketStatus } from '../enums/ticket.enum.js'
 import { HttpError } from '../middlewares/error/http-error.js'
 import { getShiftInfoForEmployees } from './staffShift.service.js'
+import { COMBINABLE_ROLE_CODES } from './userRoles.service.js'
 import {
   listLocationStaffRecipients,
   publishTicketNotificationSafe,
@@ -150,7 +151,7 @@ export interface AutoAssignCandidate {
 
 /**
  * Staff who can take the ticket now, best first:
- * role EMPLOYEE at the property, in the ticket's department (its job category first), on shift
+ * Operational Staff or an Other role at the property, in the ticket's department (its job category first), on shift
  * now; ordered by TAT load, then open tickets, then whoever was assigned least recently.
  */
 export async function rankCandidates(ticket: Ticket, excludeUserIds: string[] = []): Promise<AutoAssignCandidate[]> {
@@ -159,7 +160,16 @@ export async function rankCandidates(ticket: Ticket, excludeUserIds: string[] = 
   const postings = await UserLocation.findAll({
     where: { locId: ticket.locId, departmentId: ticket.departmentId, isActive: true, isDeleted: false },
     attributes: ['userId', 'jobCategoryId'],
-    include: [{ model: Role, as: 'role', attributes: ['code'], where: { code: 'EMPLOYEE' }, required: true }],
+    // Operational Staff and named Other roles (e.g. a Driver in Concierge).
+    include: [
+      {
+        model: Role,
+        as: 'role',
+        attributes: ['code'],
+        where: { code: { [Op.in]: COMBINABLE_ROLE_CODES } },
+        required: true,
+      },
+    ],
   })
 
   const exclude = new Set(excludeUserIds)
@@ -173,7 +183,7 @@ export async function rankCandidates(ticket: Ticket, excludeUserIds: string[] = 
   // The job category's staff when there are any on shift, otherwise the whole department.
   const pools = inJobCategory.size > 0 ? [inJobCategory, inDepartment] : [inDepartment]
 
-  const shifts = await getShiftInfoForEmployees([...inDepartment], ticket.locId)
+  const shifts = await getShiftInfoForEmployees([...inDepartment], ticket.locId, ticket.departmentId)
 
   for (const pool of pools) {
     const onShift = [...pool].filter((id) => shifts[id]?.isOnShift)
@@ -616,7 +626,7 @@ export async function findOpenOfferForStaff(ticketId: string, userId: string) {
 }
 
 /** Offers waiting for this staff member (the Staff App's "Waiting for you"). */
-export async function listOffersForStaff(userId: string) {
+export async function listOffersForStaff(userId: string, locId?: string | null) {
   const attempts = await TicketAutoAssignAttempt.findAll({
     where: { userId, status: 'OFFERED', expiresAt: { [Op.gt]: new Date() } },
     include: [
@@ -624,6 +634,8 @@ export async function listOffersForStaff(userId: string) {
         model: Ticket,
         as: 'ticket',
         required: true,
+        // Staff app: only offers at the property the app is on.
+        ...(locId ? { where: { locId } } : {}),
         include: [
           { model: PropertyUnit, as: 'unit', attributes: ['id', 'unit_number'], required: false },
           { model: JobCategory, as: 'jobCategory', attributes: ['id', 'name'], required: false },

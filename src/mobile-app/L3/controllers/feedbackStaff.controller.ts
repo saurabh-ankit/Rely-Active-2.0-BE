@@ -2,6 +2,7 @@ import type { Response } from 'express'
 import { FeedbackRecipientStatus } from '../../../enums/feedback.enum.js'
 import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
 import { HttpError } from '../../../middlewares/error/http-error.js'
+import { activePropertyOf } from '../../../utils/staffLocation.util.js'
 import {
   getRespondentForm,
   listActiveAdvertisements,
@@ -23,15 +24,17 @@ function getEmployee(req: AuthenticatedRequest): FeedbackRespondent {
   if (!req.user?.id || req.user.residentId) {
     throw new HttpError(403, 'This is only available to employees')
   }
-  return { userId: req.user.id }
+  // Only forms from the property active in the staff app.
+  return { userId: req.user.id, locationId: activePropertyOf(req) }
 }
 
 /** GET /api/v1/mobile/l3/advertisements — active ads at the employee's current property. */
 export async function getStaffAdvertisements(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     getEmployee(req)
-    if (!req.locationId) throw new HttpError(400, 'Employee is not linked to a property')
-    const advertisements = await listActiveAdvertisements(req.locationId)
+    const locationId = activePropertyOf(req)
+    if (!locationId) throw new HttpError(400, 'Employee is not linked to a property')
+    const advertisements = await listActiveAdvertisements(locationId)
     res.status(200).json({ success: true, data: advertisements })
   } catch (err) {
     sendError(res, err, 'Get Staff Advertisements Error:')

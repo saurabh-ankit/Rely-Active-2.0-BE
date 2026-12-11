@@ -26,7 +26,6 @@ import {
   SubscriptionStatus,
   User,
   UserDetail,
-  UserLocation,
 } from '../../../models/index.js'
 import { AuthorizationService } from '../../../services/authorization.service.js'
 import { completeCareTask } from '../../../web-app/controllers/careTaskAssignment.controller.js'
@@ -36,6 +35,7 @@ import {
   loadAvailability,
   residentAvailability,
 } from '../../../services/residentAvailability.service.js'
+import { activePropertyOf } from '../../../utils/staffLocation.util.js'
 
 export interface EmployeeShiftScope {
   shiftAssignmentId: string
@@ -75,7 +75,7 @@ export async function isAdminOrSuperAdmin(authReq: AuthenticatedRequest): Promis
 
   // 2. Check roles array from JWT token
   const tokenRoles = (authReq.user.roles || []).map((r) => String(r).toUpperCase().trim())
-  const adminRoleNames = ['SUPER_ADMIN', 'SUPERADMIN', 'ADMIN', 'PROPERTY_ADMIN', 'COMPANY_ADMIN', 'MANAGER']
+  const adminRoleNames = ['SUPER_ADMIN', 'SUPERADMIN', 'ADMIN', 'PROPERTY_ADMIN', 'COMPANY_ADMIN']
   if (tokenRoles.some((r) => adminRoleNames.includes(r))) {
     return true
   }
@@ -102,6 +102,8 @@ export async function isAdminOrSuperAdmin(authReq: AuthenticatedRequest): Promis
 export async function getStaffCareTeamSubjects(
   userId: string,
   role?: 'DOCTOR' | 'NURSE',
+  /** Only people at this property (the staff app's active property). */
+  locId?: string | null,
 ): Promise<Array<{ residentId: string; familyMemberId: string | null }>> {
   const rows = await ResidentCareTeam.findAll({
     where: { userId, isActive: true, isDeleted: false, ...(role ? { role } : {}) },
@@ -111,7 +113,7 @@ export async function getStaffCareTeamSubjects(
         model: Resident,
         as: 'resident',
         attributes: ['id', 'isResiding'],
-        where: { isDeleted: false },
+        where: { isDeleted: false, ...(locId ? { locId } : {}) },
         required: true,
       },
       {
@@ -135,7 +137,12 @@ export async function getStaffCareTeamSubjects(
  * Resolves active resident IDs assigned to a Doctor or Nurse via ResidentCareTeam.
  * These are households; use getStaffCareTeamSubjects for the exact people.
  */
-export async function getStaffCareTeamResidentIds(userId: string, role?: 'DOCTOR' | 'NURSE'): Promise<string[]> {
+export async function getStaffCareTeamResidentIds(
+  userId: string,
+  role?: 'DOCTOR' | 'NURSE',
+  /** Only people at this property (the staff app's active property). */
+  locId?: string | null,
+): Promise<string[]> {
   const where: WhereOptions = {
     userId,
     isActive: true,
@@ -151,7 +158,7 @@ export async function getStaffCareTeamResidentIds(userId: string, role?: 'DOCTOR
         model: Resident,
         as: 'resident',
         attributes: ['id'],
-        where: { isResiding: true, isDeleted: false },
+        where: { isResiding: true, isDeleted: false, ...(locId ? { locId } : {}) },
         required: true,
       },
     ],
@@ -413,45 +420,11 @@ export function doesResidentMatchShiftScope(
 }
 
 /**
- * Resolves the location/property ID for the current request.
- * Priority:
- * 1. Query / Header propertyId or locationId
- * 2. req.user.defaultLocationId (from JWT token)
- * 3. UserLocation table for the authenticated user
- * 4. User table defaultLocationId
+ * The property this staff-app request works on: the app's active property, sent as the
+ * x-location-id header and checked in `authenticate` (see utils/staffLocation).
  */
 export async function resolveUserLocationId(req: AuthenticatedRequest): Promise<string | null> {
-  const queryLoc = (req.query.propertyId ||
-    req.query.locationId ||
-    req.headers['x-property-id'] ||
-    req.headers['x-location-id']) as string | undefined
-
-  if (queryLoc && queryLoc !== 'all' && queryLoc !== 'global' && queryLoc !== '00000000-0000-0000-0000-000000000000') {
-    return queryLoc.trim()
-  }
-
-  if (req.user?.defaultLocationId && req.user.defaultLocationId !== '00000000-0000-0000-0000-000000000000') {
-    return req.user.defaultLocationId
-  }
-
-  if (req.user?.id) {
-    const userLoc = await UserLocation.findOne({
-      where: { userId: req.user.id, isActive: true, isDeleted: false },
-      attributes: ['locId'],
-    })
-    if (userLoc?.locId && userLoc.locId !== '00000000-0000-0000-0000-000000000000') {
-      return userLoc.locId
-    }
-
-    const dbUser = await User.findByPk(req.user.id, {
-      attributes: ['id', 'defaultLocationId'],
-    })
-    if (dbUser?.defaultLocationId && dbUser.defaultLocationId !== '00000000-0000-0000-0000-000000000000') {
-      return dbUser.defaultLocationId
-    }
-  }
-
-  return null
+  return activePropertyOf(req)
 }
 
 /**
@@ -566,10 +539,12 @@ async function listCareTeamResidents(req: Request, res: Response, role: 'DOCTOR'
       const targetStaffId = (staffIdParam as string) || authReq.user?.id || null
       if (targetStaffId) {
         careTeamSubjectKeys = new Set(
-          (await getStaffCareTeamSubjects(targetStaffId, role)).map((s) => `${s.residentId}:${s.familyMemberId ?? ''}`),
+          (await getStaffCareTeamSubjects(targetStaffId, role, locId)).map(
+            (s) => `${s.residentId}:${s.familyMemberId ?? ''}`,
+          ),
         )
         // 1. Resident Care Team Filter
-        const careTeamResidentIds = await getStaffCareTeamResidentIds(targetStaffId, role)
+        const careTeamResidentIds = await getStaffCareTeamResidentIds(targetStaffId, role, locId)
         if (careTeamResidentIds.length === 0) {
           res.status(200).json({
             success: true,
@@ -962,7 +937,7 @@ export async function getDoctorResidentDetails(req: Request, res: Response): Pro
     if (!isAdmin) {
       const targetStaffId = (req.query.doctorId as string) || (req.query.nurseId as string) || authReq.user?.id || null
       if (targetStaffId) {
-        const subjects = await getStaffCareTeamSubjects(targetStaffId)
+        const subjects = await getStaffCareTeamSubjects(targetStaffId, undefined, activePropertyOf(authReq))
         const residentIdStr = String(id)
         if (!subjects.some((s) => s.residentId === residentIdStr && s.familyMemberId === familyMemberId)) {
           res.status(403).json({
@@ -1145,7 +1120,7 @@ export async function getDoctorResidentCareTasks(req: Request, res: Response): P
       const targetStaffId = (req.query.doctorId as string) || (req.query.nurseId as string) || authReq.user?.id || null
       if (targetStaffId) {
         const familyMemberId = familyMemberOf(res)
-        const subjects = await getStaffCareTeamSubjects(targetStaffId)
+        const subjects = await getStaffCareTeamSubjects(targetStaffId, undefined, activePropertyOf(authReq))
         if (!subjects.some((s) => s.residentId === residentId && s.familyMemberId === familyMemberId)) {
           res.status(403).json({
             success: false,
@@ -1351,15 +1326,8 @@ export async function getDoctorResidentCareTasks(req: Request, res: Response): P
 export async function getAvailableCareTasks(req: Request, res: Response): Promise<void> {
   try {
     const authReq = req as AuthenticatedRequest
-    const queryPropertyId = req.query.propertyId as string | undefined
-    let locId: string | null = null
-    if (queryPropertyId === 'all' || queryPropertyId === 'global') {
-      locId = 'all'
-    } else if (queryPropertyId && queryPropertyId.trim()) {
-      locId = queryPropertyId.trim()
-    } else {
-      locId = await resolveUserLocationId(authReq)
-    }
+    // The active property's care tasks plus the global ones.
+    const locId = await resolveUserLocationId(authReq)
 
     const search = typeof req.query.search === 'string' ? req.query.search.trim() : ''
 

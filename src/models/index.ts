@@ -702,6 +702,12 @@ FnbResidentOrder.belongsTo(ResidentFamilyMember, { foreignKey: 'familyMemberId',
 FnbResidentOrder.belongsTo(FnbResidentPackage, { foreignKey: 'residentPackageId', as: 'residentPackage' })
 FnbResidentOrder.belongsTo(FnbPropertySpecialSlot, { foreignKey: 'specialMealSlotId', as: 'specialMealSlot' })
 FnbResidentOrder.belongsTo(FnbGlobalMealSlot, { foreignKey: 'mealSlotId', as: 'globalMealSlot' })
+// Orders store the property meal slot id in mealSlotId (the global link above matches only legacy rows)
+FnbResidentOrder.belongsTo(FnbPropertyMealSlot, {
+  foreignKey: 'mealSlotId',
+  as: 'propertyMealSlot',
+  constraints: false,
+})
 FnbResidentOrder.hasMany(FnbResidentOrderDetail, { foreignKey: 'orderId', as: 'details' })
 
 FnbResidentOrderDetail.belongsTo(FnbResidentOrder, { foreignKey: 'orderId', as: 'order' })
@@ -935,6 +941,9 @@ ShiftAssignment.belongsTo(PropertyUnit, { foreignKey: 'unitId', as: 'unit' })
 ShiftAssignment.belongsTo(PropertyBlock, { foreignKey: 'blockId', as: 'block' })
 ShiftAssignment.belongsTo(PropertyFloor, { foreignKey: 'floorId', as: 'floor' })
 ShiftAssignment.belongsTo(Amenity, { foreignKey: 'amenityId', as: 'amenity' })
+// The role a shift is for; null = all of the person's roles at that property.
+ShiftAssignment.belongsTo(UserLocation, { foreignKey: 'userLocationId', as: 'userLocation' })
+UserLocation.hasMany(ShiftAssignment, { foreignKey: 'userLocationId', as: 'shiftAssignments' })
 PropertyUnit.hasMany(ShiftAssignment, { foreignKey: 'unitId', as: 'employeeShiftAssignments' })
 PropertyBlock.hasMany(ShiftAssignment, { foreignKey: 'blockId', as: 'employeeShiftAssignments' })
 PropertyFloor.hasMany(ShiftAssignment, { foreignKey: 'floorId', as: 'employeeShiftAssignments' })

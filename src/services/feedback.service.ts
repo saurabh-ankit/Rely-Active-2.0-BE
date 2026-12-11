@@ -25,7 +25,8 @@ export const DEFAULT_RATING_SCALE = 5
 export const FORM_LOCKED_MESSAGE = 'This form already has responses and can no longer be edited.'
 
 /** Whoever is answering: a resident (L1 app) or an employee (L3 app). */
-export type FeedbackRespondent = { residentId: string } | { userId: string }
+/** An employee may be limited to one property (the staff app's active property). */
+export type FeedbackRespondent = { residentId: string } | { userId: string; locationId?: string | null }
 
 export const isFormExpired = (form: Pick<FeedbackForm, 'expiryDate'>): boolean =>
   new Date(form.expiryDate).getTime() <= Date.now()
@@ -127,6 +128,11 @@ function respondentWhere(respondent: FeedbackRespondent) {
 
 const liveFormWhere = { status: FeedbackFormStatus.SENT, isDeleted: false }
 
+/** Only forms from the respondent's property, when one is given. */
+function propertyFormWhere(respondent: FeedbackRespondent) {
+  return 'userId' in respondent && respondent.locationId ? { locationId: respondent.locationId } : {}
+}
+
 /**
  * Forms sent to this person. `PENDING` (default) returns unanswered forms that have not
  * expired; `SUBMITTED` returns the ones already answered.
@@ -144,6 +150,7 @@ export async function listRespondentForms(
         required: true,
         where: {
           ...liveFormWhere,
+          ...propertyFormWhere(respondent),
           ...(status === FeedbackRecipientStatus.PENDING ? { expiryDate: { [Op.gt]: new Date() } } : {}),
         },
         include: [{ model: FeedbackQuestion, as: 'questions', attributes: ['id'] }],
@@ -170,7 +177,14 @@ async function findRespondentRecipient(
 ): Promise<FeedbackFormRecipient> {
   const recipient = await FeedbackFormRecipient.findOne({
     where: { formId, ...respondentWhere(respondent) },
-    include: [{ model: FeedbackForm, as: 'form', required: true, where: liveFormWhere }],
+    include: [
+      {
+        model: FeedbackForm,
+        as: 'form',
+        required: true,
+        where: { ...liveFormWhere, ...propertyFormWhere(respondent) },
+      },
+    ],
     transaction,
     ...(transaction ? { lock: transaction.LOCK.UPDATE } : {}),
   })

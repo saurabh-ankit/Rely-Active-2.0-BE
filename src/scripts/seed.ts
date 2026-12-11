@@ -1,10 +1,11 @@
 import bcrypt from 'bcryptjs'
-import { Op } from 'sequelize'
 import sequelize from '../config/db/index.js'
 import { Department, JobCategory, Property, Resource, Role, User, UserDetail, UserLocation } from '../models/index.js'
+import { ensureDefaultInventoryCategories } from '../services/defaultInventoryCategories.service.js'
 
 export async function seedRbacData() {
-  console.log('🌱 Starting RBAC & Super Admin Seeder...')
+  /** What this run actually created; existing rows are never changed. */
+  const added: string[] = []
 
   await sequelize.authenticate()
 
@@ -21,7 +22,7 @@ export async function seedRbacData() {
     { name: 'Operational Staff', code: 'EMPLOYEE', description: 'Operational staff member', isSystem: true },
     { name: 'Doctor', code: 'DOCTOR', description: 'Medical practitioner', isSystem: true },
     { name: 'Nurse', code: 'NURSE', description: 'Nursing staff member', isSystem: true },
-    { name: 'Caretaker', code: 'CARETAKER', description: 'Assigned resident caretaker', isSystem: true },
+    { name: 'Caregiver', code: 'CARETAKER', description: 'Assigned resident caregiver', isSystem: true },
     { name: 'Vendor', code: 'VENDOR', description: 'External contractor', isSystem: true },
   ]
 
@@ -30,13 +31,13 @@ export async function seedRbacData() {
 
   const createdRoles: Record<string, Role> = {}
   for (const r of rolesData) {
-    const [role] = await Role.findOrCreate({
+    const [role, created] = await Role.findOrCreate({
       where: { code: r.code },
       defaults: r,
     })
     createdRoles[r.code] = role
+    if (created) added.push(`role ${r.code}`)
   }
-  console.log(`✅ Roles seeded: ${Object.keys(createdRoles).length}`)
 
   // ── 2. Resources (Modules) ──────────────────────────────────────────────────
   const resourcesData = [
@@ -103,12 +104,12 @@ export async function seedRbacData() {
   ]
 
   for (const resItem of resourcesData) {
-    await Resource.findOrCreate({
+    const [, created] = await Resource.findOrCreate({
       where: { key: resItem.key },
       defaults: resItem,
     })
+    if (created) added.push(`module ${resItem.key}`)
   }
-  console.log(`✅ Resources (Modules) seeded: ${resourcesData.length}`)
 
   // ── 3. Departments ─────────────────────────────────────────────────────────
   const departmentsData = [
@@ -118,42 +119,8 @@ export async function seedRbacData() {
     { code: 'EVT', name: 'Events', description: 'Community events & activities' },
     { code: 'SEC', name: 'Gate & Security', description: 'Security guards & entry control' },
     { code: 'HK', name: 'Housekeeping', description: 'Cleaning & facilities upkeep' },
+    { code: 'ATT', name: 'Attendance', description: 'Dine-in and event attendance' },
     { code: 'MED', name: 'Medical', description: 'Medical & Healthcare Services' },
-  ]
-
-  // Find obsolete departments (NUR, DOC, ADM, ATT, FIN)
-  const obsoleteDepts = await Department.findAll({ where: { code: ['NUR', 'DOC', 'ADM', 'ATT', 'FIN'] } })
-  const obsoleteDeptIds = obsoleteDepts.map((d) => d.id)
-
-  const OBSOLETE_CATEGORY_NAMES = [
-    'Civil Maintenance',
-    'General Maintenance',
-    'HVAC',
-    'Biomedical Equipment',
-    'Front Desk',
-    'Resident Services',
-    'Guest Services',
-    'Event Planning',
-    'Community Activities',
-    'Recreation',
-    'Entertainment',
-    'Catering',
-    'Nutrition & Dietary',
-    'Food Production',
-    'Food Service',
-    'Kitchen Operations',
-    'Stewarding',
-    'Chef & Kitchen Staff',
-    'Dining Service Staff',
-    'F&B Manager / Supervisor',
-    'Meal Delivery Executive',
-    'Cleaning Services',
-    'Room Attendant',
-    'Laundry Services',
-    'Waste Management',
-    'Housekeeper / Cleaner',
-    'Housekeeping Supervisor',
-    'Linen & Laundry Attendant',
   ]
 
   // ── 4. Job Categories per Department ───────────────────────────────────────
@@ -193,28 +160,13 @@ export async function seedRbacData() {
     // Events (EVT) - ONLY Event Operations
     { departmentCode: 'EVT', code: 'EVT_OPS', name: 'Event Operations', description: 'Event Operations' },
 
+    // Attendance (ATT)
+    { departmentCode: 'ATT', code: 'ATT_OPS', name: 'Attendance Operations', description: 'Attendance Operations' },
+
     // Medical (MED)
     { departmentCode: 'MED', code: 'MED_INHOUSE', name: 'Inhouse', description: 'In-house Medical Staff' },
     { departmentCode: 'MED', code: 'MED_VISITING', name: 'Visiting', description: 'Visiting Medical Staff' },
   ]
-
-  const validCodes = jobCategoriesData.map((jc) => jc.code)
-
-  // Hard delete obsolete job categories
-  await JobCategory.destroy({
-    where: {
-      [Op.or]: [
-        { code: { [Op.notIn]: validCodes } },
-        { name: { [Op.in]: OBSOLETE_CATEGORY_NAMES } },
-        ...(obsoleteDeptIds.length > 0 ? [{ departmentId: { [Op.in]: obsoleteDeptIds } }] : []),
-      ],
-    },
-  })
-
-  // Hard delete obsolete departments (NUR, DOC, ADM, ATT, FIN)
-  await Department.destroy({
-    where: { code: ['NUR', 'DOC', 'ADM', 'ATT', 'FIN'] },
-  })
 
   const createdDepartments: Record<string, Department> = {}
   for (const dep of departmentsData) {
@@ -222,18 +174,14 @@ export async function seedRbacData() {
       where: { code: dep.code },
       defaults: { ...dep, isActive: true },
     })
-    if (!created) {
-      await d.update({ name: dep.name, description: dep.description, isActive: true })
-    }
     createdDepartments[dep.code] = d
+    if (created) added.push(`department ${dep.code}`)
   }
-  console.log(`✅ Departments seeded: ${Object.keys(createdDepartments).length}`)
 
-  let categoryCount = 0
   for (const jc of jobCategoriesData) {
     const parentDept = createdDepartments[jc.departmentCode]
     if (parentDept) {
-      const [cat, created] = await JobCategory.findOrCreate({
+      const [, created] = await JobCategory.findOrCreate({
         where: { code: jc.code },
         defaults: {
           departmentId: parentDept.id,
@@ -243,45 +191,28 @@ export async function seedRbacData() {
           isActive: true,
         },
       })
-      if (!created) {
-        await cat.update({
-          departmentId: parentDept.id,
-          name: jc.name,
-          description: jc.description,
-          isActive: true,
-        })
-      }
-      categoryCount++
+      if (created) added.push(`job category ${jc.code}`)
     }
   }
-  console.log(`✅ Job Categories seeded: ${categoryCount}`)
 
   // ── 5. Seed SUPER_ADMIN User ────────────────────────────────────────────────
+  // The password is set only when the account is created; an existing account is never changed.
   const superAdminEmail = 'superadmin@rely.com'
   const defaultPassword = 'SuperAdmin@123'
-  const hashedPassword = await bcrypt.hash(defaultPassword, 10)
 
-  const [superAdminUser] = await User.findOrCreate({
-    where: { email: superAdminEmail },
-    defaults: {
+  let superAdminUser = await User.findOne({ where: { email: superAdminEmail } })
+  if (!superAdminUser) {
+    superAdminUser = await User.create({
       username: 'superadmin',
       email: superAdminEmail,
       phone: '9999999999',
-      passwordHash: hashedPassword,
+      passwordHash: await bcrypt.hash(defaultPassword, 10),
       status: 'ACTIVE',
       isActive: true,
       isDeleted: false,
-    },
-  })
-
-  // Ensure password and active status are updated
-  await superAdminUser.update({
-    username: 'superadmin',
-    passwordHash: hashedPassword,
-    status: 'ACTIVE',
-    isActive: true,
-    isDeleted: false,
-  })
+    })
+    added.push(`super admin ${superAdminEmail} (password: ${defaultPassword})`)
+  }
 
   await UserDetail.findOrCreate({
     where: { userId: superAdminUser.id },
@@ -312,9 +243,16 @@ export async function seedRbacData() {
     })
   }
 
-  console.log('🎉 Super Admin user seeded successfully!')
-  console.log(`   Email: ${superAdminEmail}`)
-  console.log(`   Password: ${defaultPassword}`)
+  // ── 6. Default inventory categories (Pharmacy) at every location ───────────
+  const linked = await ensureDefaultInventoryCategories()
+  if (linked > 0) added.push(`Pharmacy inventory category at ${linked} location(s)`)
+
+  if (added.length === 0) {
+    console.log('🌱 Base data already present: nothing to seed')
+  } else {
+    console.log(`🌱 Seeded ${added.length} missing item(s):`)
+    added.forEach((item) => console.log(`   + ${item}`))
+  }
 }
 
 if (process.argv[1]?.includes('seed.ts')) {

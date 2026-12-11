@@ -2,8 +2,6 @@ import { QueryTypes } from 'sequelize'
 import sequelize from '../config/db/index.js'
 import type { PermissionSet } from './permission.service.js'
 import { todayYmdLocal } from '../utils/roster.util.js'
-import { PausableServiceType } from '../enums/residentServicePause.enum.js'
-import { notPausedSql } from './residentServicePause.service.js'
 
 /**
  * Read-only "Task Calendar": every dated activity at one property, from every module,
@@ -13,21 +11,18 @@ import { notPausedSql } from './residentServicePause.service.js'
  * hold UTC and are shifted to IST; DATE columns and the date-only asset columns (stored
  * as midnight) are used as stored.
  *
- * High-volume categories (care tasks, shifts, visitor entries, meal orders) return one
+ * High-volume categories (visitor entries, meal orders) return one
  * count per day for multi-day ranges and their full list only for a single day.
  */
 
 export const CALENDAR_CATEGORIES = [
   { key: 'events', label: 'Events' },
   { key: 'appointments', label: 'Doctor Appointments' },
-  { key: 'careTasks', label: 'Care Tasks' },
-  { key: 'shifts', label: 'Staff Shifts' },
   { key: 'amenities', label: 'Amenity Bookings' },
   { key: 'tickets', label: 'Tickets' },
   { key: 'assets', label: 'Asset Maintenance' },
   { key: 'visitors', label: 'Visitors' },
   { key: 'food', label: 'Meal Orders' },
-  { key: 'feedback', label: 'Feedback Forms' },
 ] as const
 
 export type CalendarCategory = (typeof CALENDAR_CATEGORIES)[number]['key']
@@ -81,14 +76,11 @@ export interface CalendarResult {
 const CATEGORY_RESOURCES: Record<CalendarCategory, string[] | null> = {
   events: ['EVENTS.EVENTS', 'EVENTS.REQUESTS'],
   appointments: ['MEDICAL.APPOINTMENTS'],
-  careTasks: ['MEDICAL.CARE_TASKS'],
-  shifts: ['ROSTER.ROSTER'],
   amenities: null,
   tickets: ['TICKETS'],
   assets: ['ASSET.MAINTENANCE', 'ASSET.COMPLIANCE'],
   visitors: ['GNS.PREAPPROVED', 'GNS.ENTRY_LOGS'],
   food: ['FNB.ORDERS'],
-  feedback: ['SETTINGS.FEEDBACK'],
 }
 
 export const MAX_RANGE_DAYS = 62
@@ -386,164 +378,6 @@ async function fetchAppointments(ctx: Ctx): Promise<Part> {
         link: r.shiftEmployeeDateId
           ? `/admin/medical/appointments/${r.shiftEmployeeDateId}`
           : '/admin/medical?section=appointments',
-      }
-    }),
-  )
-}
-
-// ── Care tasks (daily slots, expanded per day) ────────────────────────────────
-
-async function fetchCareTasks(ctx: Ctx): Promise<Part> {
-  const rows = await select(
-    `SELECT cta.id, cta.time, cta.status, cta.isStopped, cta.customInstructions, cta.source,
-            ${plainDay('cta.startDate')} AS sDay, ${plainDay('cta.endDate')} AS eDay,
-            ${istDay('cta.stoppedAt')} AS stoppedDay,
-            ${istDay('cta.completedAt')} AS legacyDoneDay,
-            ${plainDay('ps.endDate')} AS psEnd, ps.status AS psStatus, ps.isDeleted AS psDeleted,
-            ct.careTaskName, r.firstName, r.lastName, fm.firstName AS fmFirst, fm.lastName AS fmLast,
-            nurse.firstName AS nurseFirst, nurse.lastName AS nurseLast, pu.unit_number AS unit
-       FROM care_task_assignments cta
-       JOIN residents r ON r.id = cta.residentId AND r.isDeleted = 0 AND r.isResiding = 1
-       LEFT JOIN resident_family_members fm ON fm.id = cta.familyMemberId
-       LEFT JOIN care_tasks ct ON ct.id = cta.taskId
-       LEFT JOIN package_subscriptions ps ON ps.id = cta.packageSubscriptionId
-       LEFT JOIN user_details nurse ON nurse.userId = cta.nurseId
-       LEFT JOIN property_units pu ON pu.id = r.unitId
-      WHERE cta.isDeleted = 0
-        AND (cta.propertyId = :loc OR r.locId = :loc)
-        AND cta.startDate <= :to
-        AND (cta.endDate IS NULL OR cta.endDate >= :from)
-        AND ((cta.status = 'ACTIVE' AND cta.isStopped = 0) OR cta.stoppedAt IS NOT NULL)
-        AND ${notPausedSql(PausableServiceType.CARE_TASK, 'cta.id')}
-        AND (cta.packageSubscriptionId IS NULL OR ${notPausedSql(PausableServiceType.CARE_PACKAGE, 'cta.packageSubscriptionId')})`,
-    ctx,
-  )
-  if (!rows.length) return part()
-
-  const ids = rows.map((r) => r.id)
-  const done = await select(
-    `SELECT c.residentCareTaskAssignmentId AS aid, c.status, ${istDay('c.completedAt')} AS day,
-            ${istTime('c.completedAt')} AS at, u.firstName, u.lastName
-       FROM resident_care_task_completions c
-       LEFT JOIN user_details u ON u.userId = c.completedBy
-      WHERE c.isDeleted = 0 AND c.residentCareTaskAssignmentId IN (:ids)
-        AND c.completedAt >= :fromUtc AND c.completedAt < :toUtcExcl`,
-    ctx,
-    { ids },
-  )
-  const doneMap = new Map<string, Row>()
-  for (const d of done) doneMap.set(`${d.aid}|${d.day}`, d)
-
-  // One occurrence per assignment per day it is active.
-  const occurrences: Row[] = []
-  for (const r of rows) {
-    // A package task lives only while its package subscription does.
-    if (r.source === 'PACKAGE' && (r.psStatus !== 'ACTIVE' || Number(r.psDeleted))) continue
-    let last = ctx.to
-    if (r.eDay && r.eDay < last) last = r.eDay
-    if (r.psEnd && r.psEnd < last) last = r.psEnd
-    if (r.stoppedDay) {
-      const before = addDays(r.stoppedDay, -1)
-      if (before < last) last = before
-    } else if (r.status !== 'ACTIVE' || Number(r.isStopped)) continue
-    for (let day = r.sDay > ctx.from ? r.sDay : ctx.from; day <= last; day = addDays(day, 1)) {
-      const completion = doneMap.get(`${r.id}|${day}`)
-      let status: string
-      if (completion) status = completion.status === 'CANCELLED' ? 'Cancelled' : 'Completed'
-      else if (r.legacyDoneDay === day) status = 'Completed'
-      else if (day < ctx.today) status = 'Missed'
-      else if (day === ctx.today) status = 'Pending'
-      else status = 'Scheduled'
-      occurrences.push({ ...r, day, dayStatus: status, completion })
-    }
-  }
-
-  const link = '/admin/medical?section=care&tab=assigned'
-  if (!ctx.fullDetail) {
-    return part(
-      [],
-      summarize(occurrences, 'careTasks', 'Care tasks', link, (o) => o.dayStatus),
-    )
-  }
-  return part(
-    occurrences.map((o) => {
-      const resident = fullName(o.fmFirst, o.fmLast) || fullName(o.firstName, o.lastName) || 'Resident'
-      const doneBy = o.completion ? fullName(o.completion.firstName, o.completion.lastName) : null
-      return {
-        id: `careTask:${o.id}:${o.day}`,
-        category: 'careTasks' as const,
-        kind: o.source === 'PACKAGE' ? 'Package care task' : 'Add-on care task',
-        title: `${o.careTaskName || 'Care task'} · ${resident}`,
-        subtitle: o.unit ? `Flat ${o.unit}` : null,
-        startDate: o.day,
-        endDate: o.day,
-        startTime: toHHmm(o.time),
-        endTime: null,
-        status: o.dayStatus,
-        details: details([
-          ['Resident', resident],
-          ['Flat', o.unit],
-          ['Time', o.time],
-          ['Nurse', fullName(o.nurseFirst, o.nurseLast)],
-          ['Done by', doneBy ? `${doneBy}${o.completion?.at ? ` at ${o.completion.at}` : ''}` : null],
-          ['Instructions', o.customInstructions],
-        ]),
-        link,
-      }
-    }),
-  )
-}
-
-// ── Staff shifts ──────────────────────────────────────────────────────────────
-
-async function fetchShifts(ctx: Ctx): Promise<Part> {
-  const rows = await select(
-    `SELECT sd.id, sd.status, sd.leaveType, sd.notes, ${plainDay('sd.date')} AS day,
-            s.name AS shiftName, s.startTime, s.endTime, sa.slotTimeRange, sa.employeeId,
-            emp.firstName, emp.lastName, cov.firstName AS covFirst, cov.lastName AS covLast,
-            ar.areaName AS area
-       FROM shift_dates sd
-       JOIN shift_assignments sa ON sa.id = sd.employeeShiftAssignmentId
-       LEFT JOIN shifts s ON s.id = sa.shiftId
-       LEFT JOIN user_details emp ON emp.userId = sa.employeeId
-       LEFT JOIN user_details cov ON cov.userId = sd.coveredByEmployeeId
-       LEFT JOIN shift_areas ar ON ar.id = COALESCE(sd.areaId, sa.areaId)
-      WHERE sd.locationId = :loc AND sd.isDeleted = 0 AND sa.isDeleted = 0
-        AND sd.date >= :from AND sd.date <= :to`,
-    ctx,
-  )
-  const link = '/admin/shift-roster-management'
-  if (!ctx.fullDetail) {
-    return part(
-      [],
-      summarize(rows, 'shifts', 'Staff on roster', link, (r) => prettyStatus(r.status) || 'Scheduled'),
-    )
-  }
-  return part(
-    rows.map((r) => {
-      const [slotStart, slotEnd] = splitRange(r.slotTimeRange)
-      const employee = fullName(r.firstName, r.lastName) || 'Employee'
-      return {
-        id: `shift:${r.id}`,
-        category: 'shifts' as const,
-        kind: 'Staff shift',
-        title: employee,
-        subtitle: [r.shiftName, r.area].filter(Boolean).join(' · ') || null,
-        startDate: r.day,
-        endDate: r.day,
-        startTime: slotStart || toHHmm(r.startTime),
-        endTime: slotEnd || toHHmm(r.endTime),
-        status: prettyStatus(r.status),
-        details: details([
-          ['Shift', r.shiftName],
-          ['Timing', r.startTime && r.endTime ? `${r.startTime} – ${r.endTime}` : null],
-          ['Slot', r.slotTimeRange],
-          ['Area', r.area],
-          ['Covered by', fullName(r.covFirst, r.covLast)],
-          ['Leave', prettyStatus(r.leaveType)],
-          ['Notes', r.notes],
-        ]),
-        link,
       }
     }),
   )
@@ -953,57 +787,14 @@ async function fetchFood(ctx: Ctx): Promise<Part> {
   )
 }
 
-// ── Feedback forms ────────────────────────────────────────────────────────────
-
-async function fetchFeedback(ctx: Ctx): Promise<Part> {
-  const rows = await select(
-    `SELECT f.id, f.title, f.status, f.audience, 'sent' AS which,
-            ${istDay('f.sentAt')} AS day, ${istTime('f.sentAt')} AS at,
-            (SELECT COUNT(*) FROM feedback_form_recipients fr WHERE fr.formId = f.id) AS recipients
-       FROM feedback_forms f
-      WHERE f.locationId = :loc AND f.isDeleted = 0 AND f.status = 'SENT'
-        AND f.sentAt >= :fromUtc AND f.sentAt < :toUtcExcl
-     UNION ALL
-     SELECT f.id, f.title, f.status, f.audience, 'closes' AS which,
-            ${istDay('f.expiryDate')} AS day, ${istTime('f.expiryDate')} AS at,
-            (SELECT COUNT(*) FROM feedback_form_recipients fr WHERE fr.formId = f.id) AS recipients
-       FROM feedback_forms f
-      WHERE f.locationId = :loc AND f.isDeleted = 0 AND f.status = 'SENT'
-        AND f.expiryDate >= :fromUtc AND f.expiryDate < :toUtcExcl`,
-    ctx,
-  )
-  return part(
-    rows.map((r) => ({
-      id: `feedback:${r.which}:${r.id}`,
-      category: 'feedback' as const,
-      kind: r.which === 'sent' ? 'Feedback form sent' : 'Feedback form closes',
-      title: `${r.which === 'sent' ? 'Sent' : 'Closes'}: ${r.title}`,
-      subtitle: prettyStatus(r.audience),
-      startDate: r.day,
-      endDate: r.day,
-      startTime: r.which === 'sent' ? r.at : null,
-      endTime: null,
-      status: r.which === 'closes' ? (r.day < ctx.today ? 'Closed' : 'Open') : 'Sent',
-      details: details([
-        ['Audience', prettyStatus(r.audience)],
-        ['Recipients', Number(r.recipients) || null],
-      ]),
-      link: '/admin/settings/feedback',
-    })),
-  )
-}
-
 const FETCHERS: Record<CalendarCategory, (ctx: Ctx) => Promise<Part>> = {
   events: fetchEvents,
   appointments: fetchAppointments,
-  careTasks: fetchCareTasks,
-  shifts: fetchShifts,
   amenities: fetchAmenities,
   tickets: fetchTickets,
   assets: fetchAssets,
   visitors: fetchVisitors,
   food: fetchFood,
-  feedback: fetchFeedback,
 }
 
 /** Categories this user may see at the property (super admins: all). */

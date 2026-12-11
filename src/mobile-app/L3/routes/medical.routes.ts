@@ -337,6 +337,8 @@ router.get('/doctor/lab-test-settings', listLabTestSettingsForDoctor)
 
 // ── Doctor Resident Clinical Chart (aggregated from consultants) ─────────────
 router.get('/doctor/residents/:residentId/clinical', getResidentClinical)
+// The active property's medicines (x-location-id header); the path form is kept for older apps.
+router.get('/doctor/medicines', listLocationMedicines)
 router.get('/doctor/locations/:locationId/medicines', listLocationMedicines)
 
 // ── Doctor edits of existing resident clinical rows ──────────────────────────
