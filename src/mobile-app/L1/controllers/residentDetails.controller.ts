@@ -1,3 +1,5 @@
+import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
+import { getServiceStatus } from '../../../services/residentServiceStatus.service.js'
 /**
  * residentDetails.controller.ts
  *
@@ -359,5 +361,20 @@ export async function getResidentDetails(req: Request, res: Response): Promise<v
   } catch (err) {
     console.error('Error fetching resident details:', err)
     res.status(500).json({ success: false, message: 'Failed to fetch resident details' })
+  }
+}
+
+export async function getResidentServiceStatus(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const residentId = req.user?.residentId
+    if (!residentId) {
+      res.status(403).json({ success: false, message: 'This is only available to residents' })
+      return
+    }
+    const data = await getServiceStatus(residentId, req.user?.familyMemberId ?? null)
+    res.status(200).json({ success: true, message: 'Service status fetched', data })
+  } catch (err) {
+    console.error('getResidentServiceStatus', err)
+    res.status(500).json({ success: false, message: 'Failed to fetch the service status' })
   }
 }

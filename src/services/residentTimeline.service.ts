@@ -1,3 +1,4 @@
+import { subjectWhere } from '../utils/clinicalSubject.util.js'
 import { Op, type WhereOptions } from 'sequelize'
 import {
   CareTask,
@@ -9,6 +10,10 @@ import {
   ResidentCareTaskCompletion,
   ResidentConditionLog,
   ResidentFluidBalance,
+  ResidentHospitalization,
+  ResidentInOutLog,
+  ResidentLifeRecord,
+  ResidentServicePause,
   ResidentIncident,
   ResidentInsulin,
   ResidentLabReport,
@@ -227,6 +232,267 @@ async function loadIncidents(who: TimelineSubject, range: DateRange): Promise<Pe
     userId: row.createdBy || null,
     meta: { sourceId: row.id, incidentType: row.incidentType, severity: row.severity },
   }))
+}
+
+/** Services paused and resumed from the resident screen (the resident's own and their family members'). */
+async function loadServicePauses(who: TimelineSubject, range: DateRange): Promise<PendingEvent[]> {
+  const rows = await ResidentServicePause.findAll({
+    where: {
+      residentId: who.residentId,
+      familyMemberId: who.familyMemberId ?? null,
+      ...anyColumnInRange(['pausedAt', 'resumedAt'], range),
+    },
+    order: [['pausedAt', 'DESC']],
+    limit: SOURCE_ROW_LIMIT,
+  })
+  const events: PendingEvent[] = []
+  for (const row of rows) {
+    events.push({
+      id: `service_pause:${row.id}:paused`,
+      type: 'service_pause',
+      title: `${row.sourceLabel} paused`,
+      description: joinParts(
+        row.reason ? `Reason: ${row.reason}` : null,
+        row.expectedResumeDate ? `Expected to resume: ${row.expectedResumeDate}` : null,
+      ),
+      at: toIso(row.pausedAt),
+      createdAt: toIso(row.pausedAt),
+      userId: row.pausedBy || null,
+      meta: { sourceId: row.sourceId, serviceType: row.serviceType, stage: 'paused' },
+    })
+    if (row.resumedAt) {
+      events.push({
+        id: `service_pause:${row.id}:resumed`,
+        type: 'service_pause',
+        title: `${row.sourceLabel} resumed`,
+        description: 'Service resumed',
+        at: toIso(row.resumedAt),
+        createdAt: toIso(row.resumedAt),
+        userId: row.resumedBy || null,
+        meta: { sourceId: row.sourceId, serviceType: row.serviceType, stage: 'resumed' },
+      })
+    }
+  }
+  return events
+}
+
+/** "03 Dec 2026, 05:36 PM" in Indian time. */
+const formatMoment = (value: Date) =>
+  value
+    .toLocaleString('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    })
+    .replace(/\b(am|pm)\b/, (m) => m.toUpperCase())
+
+/** "2 days 3 hr", "1 hr 5 min" or "5 min" between two moments. */
+function formatAway(from: Date, to: Date): string {
+  const total = Math.max(0, Math.floor((to.getTime() - from.getTime()) / 60_000))
+  const days = Math.floor(total / 1440)
+  const hours = Math.floor((total % 1440) / 60)
+  const minutes = total % 60
+  if (days) return [`${days} ${days === 1 ? 'day' : 'days'}`, hours ? `${hours} hr` : ''].filter(Boolean).join(' ')
+  if (hours) return [`${hours} hr`, minutes ? `${minutes} min` : ''].filter(Boolean).join(' ')
+  return minutes ? `${minutes} min` : 'less than a minute'
+}
+
+/** The first line of both entries of an exit: when the resident left and when they came back. */
+const exitTimes = (outAt: Date, inAt: Date | null) =>
+  inAt
+    ? `OUT: ${formatMoment(outAt)}  |  IN: ${formatMoment(inAt)}  |  Away: ${formatAway(outAt, inAt)}`
+    : `OUT: ${formatMoment(outAt)}  |  IN: not yet returned`
+
+async function loadLifeRecords(who: TimelineSubject, range: DateRange): Promise<PendingEvent[]> {
+  const rows = await ResidentLifeRecord.findAll({
+    where: {
+      ...subjectWhere(who.residentId, who.familyMemberId),
+      ...anyColumnInRange(['createdAt', 'confirmedAt', 'rejectedAt', 'documentSavedAt'], range),
+    },
+    order: [['createdAt', 'DESC']],
+    limit: SOURCE_ROW_LIMIT,
+  })
+  const events: PendingEvent[] = []
+  for (const row of rows) {
+    const add = (stage: string, title: string, description: string, at: Date, userId: string | null) =>
+      events.push({
+        id: `life_record:${row.id}:${stage}`,
+        type: 'life_record',
+        title,
+        description,
+        at: toIso(at),
+        createdAt: toIso(at),
+        userId,
+        meta: { lifeRecordId: row.id, stage },
+      })
+    add('initiated', 'MCCD Initiated', `Incident: ${formatMoment(row.incidentAt)}`, row.createdAt!, row.initiatedBy)
+    if (row.confirmedAt && row.confirmedDeathAt) {
+      const stopped = (row.stoppedServices ?? []).map((s) => s.label).join(', ')
+      add(
+        'confirmed',
+        'Death Recorded',
+        joinParts(
+          `${row.confirmedBy ? 'MCCD confirmed' : 'Recorded from the hospital MCCD'}: ${formatMoment(row.confirmedDeathAt)}`,
+          stopped ? `Services stopped: ${stopped}` : 'No services were running',
+        ),
+        row.confirmedAt,
+        row.confirmedBy,
+      )
+    }
+    if (row.documentSavedAt) {
+      add(
+        'completed',
+        'MCCD Completed',
+        joinParts(
+          'Death certificate details saved',
+          row.certificateNumber ? `Certificate no: ${row.certificateNumber}` : null,
+        ),
+        row.documentSavedAt,
+        row.documentSavedBy,
+      )
+    }
+    if (row.rejectedAt)
+      add('rejected', 'MCCD Rejected', 'The MCCD request was rejected', row.rejectedAt, row.rejectedBy)
+  }
+  return events
+}
+
+async function loadInOut(who: TimelineSubject, range: DateRange): Promise<PendingEvent[]> {
+  const rows = await ResidentInOutLog.findAll({
+    where: { ...subjectWhere(who.residentId, who.familyMemberId), ...anyColumnInRange(['outAt', 'inAt'], range) },
+    order: [['outAt', 'DESC']],
+    limit: SOURCE_ROW_LIMIT,
+  })
+  if (!rows.length) return []
+  const pauses = await ResidentServicePause.findAll({ where: { inOutId: { [Op.in]: rows.map((r) => r.id) } } })
+  const labels = (list: ResidentServicePause[]) => list.map((p) => p.sourceLabel).join(', ')
+  const events: PendingEvent[] = []
+  for (const row of rows) {
+    const own = pauses.filter((p) => p.inOutId === row.id)
+    events.push({
+      id: `in_out:${row.id}:out`,
+      type: 'in_out',
+      title: 'Marked Out',
+      description: [
+        exitTimes(row.outAt, row.inAt),
+        joinParts(
+          row.outReason ? `Reason: ${row.outReason}` : null,
+          row.expectedReturnDate ? `Expected return: ${row.expectedReturnDate}` : null,
+          own.length ? `Services paused: ${labels(own)}` : 'No services paused',
+        ),
+      ].join('\n'),
+      at: toIso(row.outAt),
+      createdAt: toIso(row.outAt),
+      userId: row.outBy || null,
+      meta: { inOutId: row.id, stage: 'out' },
+    })
+    if (row.inAt) {
+      const inAt = row.inAt.getTime()
+      const resumed = own.filter((p) => p.resumedAt?.getTime() === inAt)
+      const stillPaused = own.filter((p) => !p.resumedAt || p.resumedAt.getTime() > inAt)
+      events.push({
+        id: `in_out:${row.id}:in`,
+        type: 'in_out',
+        title: 'Marked In',
+        description: [
+          exitTimes(row.outAt, row.inAt),
+          joinParts(
+            row.inNote ? `Note: ${row.inNote}` : null,
+            resumed.length ? `Services resumed: ${labels(resumed)}` : null,
+            stillPaused.length ? `Left paused: ${labels(stillPaused)}` : null,
+          ),
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        at: toIso(row.inAt),
+        createdAt: toIso(row.inAt),
+        userId: row.inBy || null,
+        meta: { inOutId: row.id, stage: 'in' },
+      })
+    }
+  }
+  return events
+}
+
+async function loadHospitalizations(who: TimelineSubject, range: DateRange): Promise<PendingEvent[]> {
+  const rows = await ResidentHospitalization.findAll({
+    where: {
+      ...subjectWhere(who.residentId, who.familyMemberId),
+      isDeleted: false,
+      ...anyColumnInRange(['createdAt', 'acknowledgedAt', 'submittedAt', 'returnedAt'], range),
+    },
+    order: [['createdAt', 'DESC']],
+    limit: SOURCE_ROW_LIMIT,
+  })
+  const events: PendingEvent[] = []
+  for (const row of rows) {
+    events.push({
+      id: `hospitalization:${row.id}:requested`,
+      type: 'hospitalization',
+      title: 'Hospitalization Requested',
+      description: joinParts(
+        row.reasonForHospitalization ? `Reason: ${row.reasonForHospitalization}` : null,
+        row.doctorSuggestedHospital ? `Suggested hospital: ${row.doctorSuggestedHospital}` : null,
+        row.isDoctorApprovalNeeded ? 'Doctor approval required' : null,
+      ),
+      at: toIso(row.createdAt),
+      createdAt: toIso(row.createdAt),
+      userId: row.createdBy || null,
+      meta: { sourceId: row.id, status: row.status, stage: 'requested' },
+    })
+    if (row.acknowledgedAt) {
+      events.push({
+        id: `hospitalization:${row.id}:acknowledged`,
+        type: 'hospitalization',
+        title: 'Hospitalization Approved by Doctor',
+        description: row.initiatingPhysicianName
+          ? `Approved by ${row.initiatingPhysicianName}`
+          : 'Approved by a doctor',
+        at: toIso(row.acknowledgedAt),
+        createdAt: toIso(row.acknowledgedAt),
+        userId: row.acknowledgedBy || null,
+        meta: { sourceId: row.id, status: row.status, stage: 'acknowledged' },
+      })
+    }
+    if (row.submittedAt) {
+      events.push({
+        id: `hospitalization:${row.id}:hospitalized`,
+        type: 'hospitalization',
+        title: who.familyMemberId ? 'Family Member Hospitalized' : 'Resident Hospitalized',
+        description: joinParts(
+          row.hospitalName ? `Hospital: ${row.hospitalName}` : null,
+          row.reasonForHospitalization ? `Reason: ${row.reasonForHospitalization}` : null,
+          row.initiatingPhysicianName ? `Doctor: ${row.initiatingPhysicianName}` : null,
+        ),
+        at: toIso(row.submittedAt),
+        createdAt: toIso(row.submittedAt),
+        userId: row.submittedBy || row.createdBy || null,
+        fileUrl: row.pdfUrl ?? null,
+        meta: { sourceId: row.id, status: row.status, stage: 'hospitalized' },
+      })
+    }
+    if (row.returnedAt) {
+      events.push({
+        id: `hospitalization:${row.id}:returned`,
+        type: 'hospitalization',
+        title: who.familyMemberId ? 'Family Member Returned from Hospital' : 'Resident Returned from Hospital',
+        description: joinParts(
+          row.dischargeDisposition ? `Disposition: ${row.dischargeDisposition}` : null,
+          row.dischargeCondition ? `Condition: ${row.dischargeCondition}` : null,
+          row.primaryDiagnosis ? `Diagnosis: ${row.primaryDiagnosis}` : null,
+        ),
+        at: toIso(row.returnedAt),
+        createdAt: toIso(row.returnedAt),
+        userId: row.updatedBy || null,
+        meta: { sourceId: row.id, status: row.status, stage: 'returned' },
+      })
+    }
+  }
+  return events
 }
 
 async function loadFluidBalances(who: TimelineSubject, range: DateRange): Promise<PendingEvent[]> {
@@ -715,6 +981,10 @@ export async function getResidentTimeline(
     conditions,
     incidents,
     fluidBalances,
+    hospitalizations,
+    servicePauses,
+    inOut,
+    lifeRecords,
   ] = await Promise.all([
     wants('allergy') ? loadAllergies(who, range) : [],
     wants('vital') ? loadVitals(who, range) : [],
@@ -728,6 +998,10 @@ export async function getResidentTimeline(
     wants('condition') ? loadConditionChanges(who, range) : [],
     wants('incident') ? loadIncidents(who, range) : [],
     wants('fluid_balance') ? loadFluidBalances(who, range) : [],
+    wants('hospitalization') ? loadHospitalizations(who, range) : [],
+    wants('service_pause') ? loadServicePauses(who, range) : [],
+    wants('in_out') ? loadInOut(who, range) : [],
+    wants('life_record') ? loadLifeRecords(who, range) : [],
   ])
 
   const pending = [
@@ -743,6 +1017,11 @@ export async function getResidentTimeline(
     ...conditions,
     ...incidents,
     ...fluidBalances,
+    ...hospitalizations,
+    ...lifeRecords,
+    // Ahead of the per-service entries, so the summary leads when they share a moment.
+    ...inOut,
+    ...servicePauses,
   ].filter((e) => e.at && isInRange(e.at, range))
 
   pending.sort((a, b) => {

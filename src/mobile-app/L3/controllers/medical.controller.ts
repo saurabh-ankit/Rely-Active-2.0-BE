@@ -1,3 +1,4 @@
+import { HttpError } from '../../../middlewares/error/http-error.js'
 import { familyMemberOf } from '../../../utils/clinicalSubject.util.js'
 import type { Request, Response } from 'express'
 import { Op, Sequelize, type WhereOptions } from 'sequelize'
@@ -28,6 +29,12 @@ import {
 } from '../../../models/index.js'
 import { AuthorizationService } from '../../../services/authorization.service.js'
 import { completeCareTask } from '../../../web-app/controllers/careTaskAssignment.controller.js'
+import {
+  assertNurseCanAct,
+  careTaskAvailability,
+  loadAvailability,
+  residentAvailability,
+} from '../../../services/residentAvailability.service.js'
 import { activePropertyOf } from '../../../utils/staffLocation.util.js'
 
 export interface EmployeeShiftScope {
@@ -481,9 +488,18 @@ export async function completeNurseCareTask(req: Request, res: Response): Promis
       req.body.nurseId = authReq.user.id
     }
 
+    const assignment = await CareTaskAssignment.findByPk(String(assignmentId), {
+      attributes: ['id', 'residentId', 'familyMemberId'],
+    })
+    if (assignment?.residentId) await assertNurseCanAct(assignment)
+
     // Delegate to completeCareTask handler from careTaskAssignment.controller
     await completeCareTask(req, res)
   } catch (error) {
+    if (error instanceof HttpError) {
+      res.status(error.status).json({ success: false, message: error.message })
+      return
+    }
     console.error('Error completing nurse care task:', error)
     res.status(500).json({
       success: false,
@@ -721,6 +737,8 @@ async function listCareTeamResidents(req: Request, res: Response, role: 'DOCTOR'
       }
     })
 
+    const availability = await loadAvailability(residents.map((r) => r.id))
+
     // One row per person: the resident, then each family member living in the flat. Care is per person,
     // so staff only see the people on their own care team. `id` stays the household's resident id;
     // `familyMemberId` says which family member a row is (null = the resident).
@@ -733,6 +751,9 @@ async function listCareTeamResidents(req: Request, res: Response, role: 'DOCTOR'
       if (visible(null)) {
         people.push({
           ...row,
+          availability: residentAvailability(availability, {
+            residentId: r.id,
+          }),
           familyMemberId: null,
           relation: null,
           activeTasksCount: tasks.filter((t) => !t.familyMemberId).length,
@@ -742,6 +763,10 @@ async function listCareTeamResidents(req: Request, res: Response, role: 'DOCTOR'
         if (fm.isResiding === false || !visible(fm.id)) continue
         people.push({
           ...row,
+          availability: residentAvailability(availability, {
+            residentId: r.id,
+            familyMemberId: fm.id,
+          }),
           familyMemberId: fm.id,
           relation: fm.relation || null,
           householdName: row.fullName,
@@ -1052,7 +1077,13 @@ export async function getDoctorResidentDetails(req: Request, res: Response): Pro
     res.status(200).json({
       success: true,
       message: 'Resident details fetched successfully',
-      data,
+      data: {
+        ...data,
+        availability: residentAvailability(await loadAvailability([resident.id]), {
+          residentId: resident.id,
+          familyMemberId,
+        }),
+      },
     })
   } catch (error) {
     console.error('Error fetching resident details:', error)
@@ -1179,6 +1210,8 @@ export async function getDoctorResidentCareTasks(req: Request, res: Response): P
       order: [['createdAt', 'DESC']],
     })
 
+    const availability = await loadAvailability([residentId])
+
     const mappedAssignments = assignments.map((a) => {
       const nurseProfile = a.nurse?.profile
       const nurseName = nurseProfile
@@ -1217,6 +1250,7 @@ export async function getDoctorResidentCareTasks(req: Request, res: Response): P
         status: a.status,
         taskStatus,
         isCompleted,
+        availability: careTaskAvailability(availability, a),
         completedByName,
         completedAt: latestCompletion?.completedAt || null,
         completionRemarks: latestCompletion?.remarks || latestCompletion?.description || null,

@@ -1,5 +1,6 @@
 import { Router } from 'express'
-import { getResidentDetails } from '../controllers/residentDetails.controller.js'
+import { authenticate } from '../../../middlewares/authenticate.js'
+import { getResidentDetails, getResidentServiceStatus } from '../controllers/residentDetails.controller.js'
 
 const router = Router()
 
@@ -16,5 +17,8 @@ const router = Router()
  * Requires: Authorization: Bearer <token>
  */
 router.get('/details', getResidentDetails)
+
+/** GET /api/v1/mobile/l1/resident/service-status: which services are paused, or whether all are stopped. */
+router.get('/service-status', authenticate, getResidentServiceStatus)
 
 export default router

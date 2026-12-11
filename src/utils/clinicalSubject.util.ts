@@ -18,6 +18,19 @@ export function captureFamilyMember(req: Request, res: Response, next: NextFunct
   next()
 }
 
+/** The rows of one person of a household: the resident (no `familyMemberId`) or one family member. */
+export const subjectWhere = (residentId: string, familyMemberId?: string | null) => ({
+  residentId,
+  familyMemberId: familyMemberId ?? null,
+})
+
+/** A map key for one person of a household. */
+export const subjectKey = (residentId: string, familyMemberId?: string | null) =>
+  familyMemberId ? `${residentId}:${familyMemberId}` : residentId
+
+/** What to call the person in a message staff read. */
+export const personNoun = (familyMemberId?: string | null) => (familyMemberId ? 'family member' : 'resident')
+
 /** The family member a clinical request is about; null = the resident themselves. */
 export function familyMemberOf(res: Response): string | null {
   return (res.locals.familyMemberId as string | null | undefined) ?? null

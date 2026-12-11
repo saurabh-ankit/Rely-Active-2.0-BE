@@ -17,6 +17,12 @@ import {
   User,
   UserDetail,
 } from '../../../models/index.js'
+import {
+  appointmentAvailability,
+  dueMoment,
+  loadAvailability,
+  residentAvailability,
+} from '../../../services/residentAvailability.service.js'
 import { todayYmdLocal } from '../../../utils/roster.util.js'
 import { getStaffCareTeamSubjects, resolveUserLocationId } from './medical.controller.js'
 import { doctorConsultationFee } from '../../../services/billing/consultationFee.js'
@@ -432,7 +438,6 @@ export async function getDoctorShiftBookings(req: AuthenticatedRequest, res: Res
       isDeleted: false,
     }
     if (status) whereClause.status = status
-
     const { count, rows } = await DoctorAppointment.findAndCountAll({
       where: whereClause,
       include: [
@@ -487,6 +492,7 @@ export async function getDoctorShiftBookings(req: AuthenticatedRequest, res: Res
     const timeRange = resolveShiftTimeRange(shiftDate.shiftAssignment)
     const location = formatAssignmentLocation(shiftDate.shiftAssignment)
 
+    const availability = await loadAvailability(filteredRows.map((row) => row.residentId))
     const bookings = filteredRows.map((row) => {
       const data = row.toJSON() as DoctorAppointment & {
         resident?: Resident
@@ -514,6 +520,11 @@ export async function getDoctorShiftBookings(req: AuthenticatedRequest, res: Res
         patient,
         doctor,
         shiftName,
+        availability: appointmentAvailability(
+          availability,
+          row,
+          dueMoment(String(row.appointmentDate), row.slotTimeRange),
+        ),
       }
     })
 
@@ -743,7 +754,33 @@ export async function getDoctorShiftResidents(req: AuthenticatedRequest, res: Re
     const total = matching.length
     const totalPages = Math.max(1, Math.ceil(total / limit) || 1)
     const safePage = Math.min(page, totalPages)
-    const formatted = matching.slice((safePage - 1) * limit, safePage * limit)
+    const shown = matching.slice((safePage - 1) * limit, safePage * limit)
+    const availability = await loadAvailability(shown.map((p) => p.id))
+    // Each person's own visit on this shift, which may be paused.
+    const visits = await DoctorAppointment.findAll({
+      where: {
+        shiftEmployeeDateId,
+        doctorId,
+        locationId,
+        isDeleted: false,
+        status: { [Op.ne]: AppointmentStatus.CANCELLED },
+      },
+    })
+    const formatted = shown.map((p) => {
+      const visit = visits.find((v) => v.residentId === p.id && (v.familyMemberId || null) === p.familyMemberId)
+      return {
+        ...p,
+        availability:
+          residentAvailability(availability, { residentId: p.id, familyMemberId: p.familyMemberId }) ??
+          (visit
+            ? appointmentAvailability(
+                availability,
+                visit,
+                dueMoment(String(visit.appointmentDate), visit.slotTimeRange),
+              )
+            : null),
+      }
+    })
 
     const shift = assignment.shift
     const location = formatAssignmentLocation(assignment)

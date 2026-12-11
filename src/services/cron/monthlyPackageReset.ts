@@ -1,5 +1,7 @@
 import cron from 'node-cron'
 import { Op } from 'sequelize'
+import { PausableServiceType } from '../../enums/residentServicePause.enum.js'
+import { getPausedSourceIds } from '../residentServicePause.service.js'
 import { Package } from '../../models/package.model.js'
 import { PackageSubscription, SubscriptionStatus } from '../../models/packageSubscription.model.js'
 import { PackageSubscriptionFeature } from '../../models/packageSubscriptionFeature.model.js'
@@ -53,7 +55,17 @@ export const startMonthlyPackageResetCron = () => {
       let skippedCount = 0
       let errorCount = 0
 
+      // Packages paused from the resident screen are not reset; the first run after resuming catches up.
+      const pausedSubscriptionIds = await getPausedSourceIds(
+        PausableServiceType.CARE_PACKAGE,
+        activeMonthlySubscriptions.map((subscription) => subscription.id),
+      )
+
       for (const subscription of activeMonthlySubscriptions) {
+        if (pausedSubscriptionIds.has(subscription.id)) {
+          skippedCount++
+          continue
+        }
         try {
           // Get subscription startDate (original admission date)
           const originalStartDate = new Date(subscription.startDate)

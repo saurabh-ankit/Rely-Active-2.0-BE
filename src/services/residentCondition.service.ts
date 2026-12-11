@@ -3,6 +3,7 @@ import sequelize from '../config/db/index.js'
 import { Consultant, DoctorAppointment, ResidentConditionLog, User, UserDetail } from '../models/index.js'
 import { CareLevel, ResidentStatus } from '../enums/resident.enum.js'
 import { DiagnosisCondition, DiagnosisStatus } from '../enums/diagnosis.enum.js'
+import { subjectKey } from '../utils/clinicalSubject.util.js'
 
 export type ResidentConditionSource = 'MANUAL' | 'DOCTOR'
 
@@ -93,6 +94,43 @@ export async function getResidentCurrentCondition(
   if (!manual) return doctor
   if (!doctor) return manual
   return new Date(manual.updatedAt).getTime() >= new Date(doctor.updatedAt).getTime() ? manual : doctor
+}
+
+/** `getResidentCurrentCondition` for everyone in these households at once, keyed by `subjectKey`. */
+export async function getCurrentConditions(residentIds: string[]): Promise<Map<string, DiagnosisCondition>> {
+  if (!residentIds.length) return new Map()
+  const [logs, consultants] = await Promise.all([
+    ResidentConditionLog.findAll({
+      where: { residentId: { [Op.in]: residentIds }, isDeleted: false },
+      attributes: ['residentId', 'familyMemberId', 'condition', 'createdAt'],
+    }),
+    Consultant.findAll({
+      where: {
+        residentId: { [Op.in]: residentIds },
+        isDeleted: false,
+        status: DiagnosisStatus.COMPLETED,
+        condition: { [Op.ne]: null },
+      },
+      include: [{ model: DoctorAppointment, as: 'appointment', attributes: ['familyMemberId'], required: true }],
+    }),
+  ])
+
+  const latest = new Map<string, { condition: DiagnosisCondition; at: number }>()
+  const keep = (key: string, condition: DiagnosisCondition, at: Date) => {
+    const time = new Date(at).getTime()
+    const current = latest.get(key)
+    if (!current || time > current.at) latest.set(key, { condition, at: time })
+  }
+  // Manual changes go first, so they win a tie as they do for a single person.
+  for (const log of logs) keep(subjectKey(log.residentId, log.familyMemberId), log.condition, log.createdAt!)
+  for (const consultant of consultants as Array<Consultant & { appointment: DoctorAppointment }>) {
+    keep(
+      subjectKey(consultant.residentId, consultant.appointment.familyMemberId),
+      consultant.condition!,
+      consultant.completedAt || consultant.updatedAt!,
+    )
+  }
+  return new Map([...latest].map(([key, value]) => [key, value.condition]))
 }
 
 /**

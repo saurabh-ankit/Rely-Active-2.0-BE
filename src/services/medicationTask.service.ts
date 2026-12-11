@@ -30,6 +30,14 @@ import {
 } from '../mobile-app/L3/controllers/medical.controller.js'
 import { assignItems, stockDisplay } from './center-inventory.service.js'
 import { userInclude, userName } from './residentCondition.service.js'
+import {
+  assertAvailable,
+  assertNurseCanAct,
+  dueMoment,
+  loadAvailability,
+  medicationAvailability,
+  nurseTaskAvailability,
+} from './residentAvailability.service.js'
 
 export const MAX_MEDICATION_TASK_PHOTOS = 5
 export const MAX_MEDICATION_TASK_VOICE_NOTES = 1
@@ -300,6 +308,8 @@ async function buildMedicationGroups(
 ) {
   const medicationIds = entries.map((e) => e.row.id)
 
+  const availabilityContext = await loadAvailability(entries.map((e) => e.row.residentId))
+
   const [todayAdministrations, consumedRows, stocks] = await Promise.all([
     medicationIds.length
       ? ResidentMedicationAdministration.findAll({
@@ -363,6 +373,13 @@ async function buildMedicationGroups(
           completedByName: done ? userName(done.completedByUser) : null,
           cancelledAt,
           cancelledByName: cancelledAt ? userName(administration?.cancelledByUser) : null,
+          availability: done
+            ? null
+            : nurseTaskAvailability(
+                availabilityContext,
+                row,
+                medicationAvailability(availabilityContext, kind, row, dueMoment(targetDate, t.time)),
+              ),
         }
       })
 
@@ -399,7 +416,13 @@ async function buildMedicationGroups(
             : String(stockQuantity),
       },
       totalSlots: slots.length,
-      pendingSlots: slots.filter((s) => s.status === 'PENDING').length,
+      /** Doses staff can act on; paused and hospitalized ones are listed but not counted. */
+      pendingSlots: slots.filter((s) => s.status === 'PENDING' && !s.availability).length,
+      availability: nurseTaskAvailability(
+        availabilityContext,
+        row,
+        medicationAvailability(availabilityContext, kind, row),
+      ),
       slots,
     }
   })
@@ -429,7 +452,9 @@ export async function listMedicationTasks(params: {
   })
   const allGroups = (await buildMedicationGroups(entries, targetDate, scope.shifts)).filter((g) => g.totalSlots > 0)
   const pendingCount = allGroups.reduce((sum, g) => sum + g.pendingSlots, 0)
-  const groups = tab === 'PENDING' ? allGroups.filter((g) => g.pendingSlots > 0) : allGroups
+  const waiting = allGroups.filter((g) => g.slots.some((s) => s.status === 'PENDING'))
+  const groups =
+    tab === 'PENDING' ? waiting.sort((a, b) => Number(b.pendingSlots > 0) - Number(a.pendingSlots > 0)) : allGroups
 
   const completedRowsWhere = completedWhere({ targetDate, locationId, scope, nurseId })
   const completedCount = await ResidentMedicationAdministration.count({ where: completedRowsWhere })
@@ -775,6 +800,12 @@ async function resolveTaskSlot(params: {
       isDeleted: false,
     },
   })
+  await assertNurseCanAct(row)
+  const availability = await loadAvailability([row.residentId])
+  assertAvailable(
+    medicationAvailability(availability, input.kind, row, dueMoment(input.scheduledDate, timing.time)),
+    'dose',
+  )
   return { row, timing, existing }
 }
 

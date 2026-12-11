@@ -54,6 +54,8 @@ export enum ServiceType {
   MISCELLANEOUS_AS_SERVICE = 'MISCELLANEOUS_AS_SERVICE',
   MISCELLANEOUS_AT_BILLING = 'MISCELLANEOUS_AT_BILLING',
   CARRY_FORWARD = 'CARRY_FORWARD',
+  /** Credit left over from an earlier bill whose refunds exceeded its charges. */
+  CREDIT_FORWARD = 'CREDIT_FORWARD',
 }
 
 /** Billed per period (in advance for MONTHLY, prorated for CUSTOM). */

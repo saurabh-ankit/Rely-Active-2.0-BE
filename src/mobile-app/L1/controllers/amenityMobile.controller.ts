@@ -1,4 +1,6 @@
 import type { Response } from 'express'
+import { PausableServiceType } from '../../../enums/residentServicePause.enum.js'
+import { getPausedSourceIds } from '../../../services/residentServicePause.service.js'
 import { Op } from 'sequelize'
 import sequelize from '../../../config/db/index.js'
 import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
@@ -555,6 +557,12 @@ export const cancelResidentAmenityBooking = async (req: AuthenticatedRequest, re
     if (!canCancel) {
       await transaction.rollback()
       return sendError(res, 'You can only cancel your own booking', 403)
+    }
+
+    const paused = await getPausedSourceIds(PausableServiceType.AMENITY_BOOKING, [booking.id])
+    if (paused.size) {
+      await transaction.rollback()
+      return sendError(res, 'This booking is paused, so it cannot be cancelled', 409)
     }
 
     const blockedReason = await bookingCancelBlockedReason(booking)

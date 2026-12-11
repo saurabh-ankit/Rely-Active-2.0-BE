@@ -551,6 +551,12 @@ export const listEmployeeShifts = async (req: AuthenticatedRequest, res: Respons
           association: 'amenity',
           attributes: ['id', 'name'],
         },
+        {
+          association: 'dates',
+          required: false,
+          where: { isDeleted: false },
+          attributes: ['id', 'date', 'status'],
+        },
         shiftRoleListInclude,
       ],
       order: [['startDate', 'ASC']],
@@ -1317,6 +1323,54 @@ export const deleteEmployeeShift = async (req: AuthenticatedRequest, res: Respon
   }
 }
 
+const WEEKDAY_NAMES = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
+
+/**
+ * After days are removed, shrink the assignment to the days that remain: start/end dates and working days.
+ * Soft-deletes the assignment when no active date is left.
+ */
+async function syncAssignmentToActiveDates(
+  assignmentId: string,
+  updatedBy: string | null,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  transaction: any,
+): Promise<void> {
+  const remaining = await ShiftDate.findAll({
+    where: { employeeShiftAssignmentId: assignmentId, isDeleted: false },
+    attributes: ['date'],
+    order: [['date', 'ASC']],
+    transaction,
+  })
+
+  if (remaining.length === 0) {
+    await ShiftAssignment.update(
+      { isDeleted: true, updatedBy },
+      { where: { id: assignmentId, isDeleted: false }, transaction },
+    )
+    return
+  }
+
+  const assignment = await ShiftAssignment.findOne({ where: { id: assignmentId, isDeleted: false }, transaction })
+  if (!assignment) return
+
+  const dates = remaining.map((r) => r.date)
+  const patch: { startDate: string; endDate: string; workingDays?: WeekDay[]; updatedBy: string | null } = {
+    startDate: dates[0]!,
+    endDate: dates[dates.length - 1]!,
+    updatedBy,
+  }
+  if (assignment.workingDays && assignment.workingDays.length > 0) {
+    const present = new Set(
+      dates.map((d) => {
+        const [y, m, day] = d.split('-').map(Number)
+        return WEEKDAY_NAMES[new Date(Date.UTC(y!, (m ?? 1) - 1, day ?? 1)).getUTCDay()]!
+      }),
+    )
+    patch.workingDays = assignment.workingDays.filter((w) => present.has(w))
+  }
+  await assignment.update(patch, { transaction })
+}
+
 export const bulkDeleteShiftEmployeeDates = async (req: AuthenticatedRequest, res: Response) => {
   const transaction = await ShiftDate.sequelize!.transaction()
   try {
@@ -1360,18 +1414,9 @@ export const bulkDeleteShiftEmployeeDates = async (req: AuthenticatedRequest, re
       { where: { id: { [Op.in]: foundIds }, locationId }, transaction },
     )
 
-    // Soft-delete assignments that no longer have any active dates
+    // Shrink each affected roster to its remaining days (soft-deletes it when none are left)
     for (const assignmentId of assignmentIds) {
-      const remaining = await ShiftDate.count({
-        where: { employeeShiftAssignmentId: assignmentId, isDeleted: false },
-        transaction,
-      })
-      if (remaining === 0) {
-        await ShiftAssignment.update(
-          { isDeleted: true, updatedBy },
-          { where: { id: assignmentId, isDeleted: false }, transaction },
-        )
-      }
+      await syncAssignmentToActiveDates(assignmentId, updatedBy, transaction)
     }
 
     await transaction.commit()
