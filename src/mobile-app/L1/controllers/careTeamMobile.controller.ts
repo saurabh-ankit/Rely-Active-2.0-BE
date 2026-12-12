@@ -12,7 +12,7 @@ import {
 } from '../../../models/index.js'
 import { resolveHousehold } from '../../../utils/household.util.js'
 
-type CareTeamGroup = 'doctors' | 'nurses' | 'caretakers'
+type CareTeamGroup = 'doctors' | 'nurses' | 'caregivers'
 
 export interface CareTeamMember {
   userId: string
@@ -70,7 +70,7 @@ const toMember = (user: StaffUser): CareTeamMember => {
 /**
  * GET /api/v1/mobile/l1/medical/care-team — the care team the property assigned to the resident,
  * exactly as on the admin web's "Assign Care Team" (same rows as GET /residents/:id/care-team).
- * `caretakers` stays empty until caretakers can be assigned there (the team has doctors and nurses).
+ * Grouped into doctors, nurses and caregivers by their care team role.
  */
 export async function getMyCareTeam(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
@@ -95,7 +95,7 @@ export async function getMyCareTeam(req: AuthenticatedRequest, res: Response): P
       order: [['createdAt', 'ASC']],
     })
 
-    const team: Record<CareTeamGroup, CareTeamMember[]> = { doctors: [], nurses: [], caretakers: [] }
+    const team: Record<CareTeamGroup, CareTeamMember[]> = { doctors: [], nurses: [], caregivers: [] }
     const seen = new Set<string>()
     const add = (user: StaffUser | null | undefined, group: CareTeamGroup) => {
       if (!user || seen.has(user.id)) return
@@ -105,7 +105,7 @@ export async function getMyCareTeam(req: AuthenticatedRequest, res: Response): P
 
     assigned.forEach((row) => {
       const user = (row as ResidentCareTeam & { user?: StaffUser }).user
-      add(user, row.role === 'DOCTOR' ? 'doctors' : 'nurses')
+      add(user, row.role === 'DOCTOR' ? 'doctors' : row.role === 'CAREGIVER' ? 'caregivers' : 'nurses')
     })
 
     res.status(200).json({ success: true, data: team })

@@ -17,9 +17,12 @@ import type {
   MedicationTaskParams,
 } from '../../../validations/medicationTask.validation.js'
 import {
+  careTaskStaffRole,
+  emptyCareTeamMessage,
   getEmployeeActiveShifts,
   NOT_ROSTERED_MESSAGE,
   getStaffCareTeamResidentIds,
+  type CareTaskStaffRole,
   getStaffCareTeamSubjects,
   getTodayDateStr,
   isAdminOrSuperAdmin,
@@ -44,22 +47,29 @@ export async function resolveScope(
   targetDate: string,
   locationId: string | null,
   withShifts: boolean,
-): Promise<{ scope: MedicationTaskScope; nurseId: string | null; emptyReason: string | null }> {
+): Promise<{
+  scope: MedicationTaskScope
+  nurseId: string | null
+  emptyReason: string | null
+  /** CAREGIVER when the staff member works on care tasks only. */
+  careRole: CareTaskStaffRole
+}> {
   if (await isAdminOrSuperAdmin(req)) {
-    return { scope: { residentIds: null, shifts: null }, nurseId: null, emptyReason: null }
+    return { scope: { residentIds: null, shifts: null }, nurseId: null, emptyReason: null, careRole: 'NURSE' }
   }
   const nurseId = req.user!.id
-  const residentIds = await getStaffCareTeamResidentIds(nurseId, 'NURSE', locationId)
+  const careRole = await careTaskStaffRole(nurseId, locationId)
+  const residentIds = await getStaffCareTeamResidentIds(nurseId, careRole, locationId)
   if (residentIds.length === 0) {
-    return { scope: { residentIds, shifts: [] }, nurseId, emptyReason: 'No residents assigned to nurse care team' }
+    return { scope: { residentIds, shifts: [] }, nurseId, emptyReason: emptyCareTeamMessage(careRole), careRole }
   }
-  // A household member's doses are only visible when that member is on the nurse's care team.
+  // A household member's tasks are only visible when that member is on the staff member's care team.
   const subjectKeys = new Set(
-    (await getStaffCareTeamSubjects(nurseId, 'NURSE', locationId)).map((s) =>
+    (await getStaffCareTeamSubjects(nurseId, careRole, locationId)).map((s) =>
       careSubjectKey(s.residentId, s.familyMemberId),
     ),
   )
-  if (!withShifts) return { scope: { residentIds, shifts: null, subjectKeys }, nurseId, emptyReason: null }
+  if (!withShifts) return { scope: { residentIds, shifts: null, subjectKeys }, nurseId, emptyReason: null, careRole }
 
   const shifts = await getEmployeeActiveShifts(nurseId, targetDate, locationId)
   if (shifts.length === 0) {
@@ -67,9 +77,10 @@ export async function resolveScope(
       scope: { residentIds, shifts, subjectKeys },
       nurseId,
       emptyReason: NOT_ROSTERED_MESSAGE,
+      careRole,
     }
   }
-  return { scope: { residentIds, shifts, subjectKeys }, nurseId, emptyReason: null }
+  return { scope: { residentIds, shifts, subjectKeys }, nurseId, emptyReason: null, careRole }
 }
 
 /**

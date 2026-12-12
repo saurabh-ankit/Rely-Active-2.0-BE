@@ -5,6 +5,8 @@ import { listMedicationTasks } from '../../../services/medicationTask.service.js
 import { listNurseCareTasks, type CareTaskScope, type CareTaskTab } from '../../../services/nurseCareTask.service.js'
 import type { ListNurseTasksQuery } from '../../../validations/nurseTask.validation.js'
 import {
+  careTaskStaffRole,
+  emptyCareTeamMessage,
   getEmployeeActiveShifts,
   NOT_ROSTERED_MESSAGE,
   getStaffCareTeamResidentIds,
@@ -36,7 +38,7 @@ export async function getNurseTasks(req: AuthenticatedRequest, res: Response): P
     const search = query.search ?? ''
     const locationId = await resolveUserLocationId(req)
 
-    const { scope, nurseId, emptyReason } = await resolveScope(req, targetDate, locationId, true)
+    const { scope, nurseId, emptyReason, careRole } = await resolveScope(req, targetDate, locationId, true)
     if (emptyReason) {
       const empty = { counts: { pending: 0, completed: 0, overdue: 0 }, data: [] }
       res.status(200).json({
@@ -63,7 +65,10 @@ export async function getNurseTasks(req: AuthenticatedRequest, res: Response): P
         scope,
         nurseId,
       }),
-      listMedicationTasks({ targetDate, tab, search, locationId, scope, nurseId }),
+      // Caregivers work on care tasks only: no medication / insulin doses.
+      careRole === 'CAREGIVER'
+        ? Promise.resolve({ counts: { pending: 0, completed: 0, overdue: 0 }, data: [] })
+        : listMedicationTasks({ targetDate, tab, search, locationId, scope, nurseId }),
     ])
 
     res.status(200).json({
@@ -116,9 +121,10 @@ export async function getNurseCareTasks(req: Request, res: Response): Promise<vo
           message,
         })
 
-      const residentIds = await getStaffCareTeamResidentIds(nurseId, 'NURSE', locationId)
+      const careRole = await careTaskStaffRole(nurseId, locationId)
+      const residentIds = await getStaffCareTeamResidentIds(nurseId, careRole, locationId)
       if (residentIds.length === 0) {
-        sendEmpty('No residents assigned to nurse care team')
+        sendEmpty(emptyCareTeamMessage(careRole))
         return
       }
       const shifts = await getEmployeeActiveShifts(nurseId, targetDate, locationId)
@@ -126,7 +132,7 @@ export async function getNurseCareTasks(req: Request, res: Response): Promise<vo
         sendEmpty(NOT_ROSTERED_MESSAGE)
         return
       }
-      scope = { residentIds, shifts, subjects: await getStaffCareTeamSubjects(nurseId, 'NURSE', locationId) }
+      scope = { residentIds, shifts, subjects: await getStaffCareTeamSubjects(nurseId, careRole, locationId) }
     }
 
     const result = await listNurseCareTasks({

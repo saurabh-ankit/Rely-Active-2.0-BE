@@ -2139,7 +2139,7 @@ const isDoctorRole = (r?: string) => {
   return lower.includes('doctor') || lower.includes('dr')
 }
 const isNurseRole = (r?: string) => (r || '').toLowerCase().includes('nurse')
-const isCaretakerRole = (r?: string) => /caretaker|caregiver/i.test(r || '') // code CARETAKER, shown as Caregiver
+const isCaregiverRole = (r?: string) => /caregiver/i.test(r || '')
 
 const isSameRoleGroup = (roleA?: string, roleB?: string) => {
   if (!roleA || !roleB) return true
@@ -2147,7 +2147,7 @@ const isSameRoleGroup = (roleA?: string, roleB?: string) => {
   if (isCombinableRoleCode(roleA) && isCombinableRoleCode(roleB)) return true
   if (isDoctorRole(roleA) && isDoctorRole(roleB)) return true
   if (isNurseRole(roleA) && isNurseRole(roleB)) return true
-  if (isCaretakerRole(roleA) && isCaretakerRole(roleB)) return true
+  if (isCaregiverRole(roleA) && isCaregiverRole(roleB)) return true
   return roleA.toLowerCase().trim() === roleB.toLowerCase().trim()
 }
 

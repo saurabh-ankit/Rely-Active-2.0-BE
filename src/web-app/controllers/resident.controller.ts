@@ -6,6 +6,7 @@ import bcrypt from 'bcryptjs'
 import { Op, type WhereOptions } from 'sequelize'
 import { checkUsernameAvailability } from '../../utils/usernameValidation.js'
 import {
+  type CareTeamRole,
   Property,
   PropertyBlock,
   PropertyEntity,
@@ -1925,8 +1926,8 @@ export async function getResidentCareTeam(req: Request, res: Response): Promise<
 
 /**
  * POST /residents/:residentId/care-team
- * Assign a Doctor or Nurse to a resident's care team.
- * Body: { userId, role: 'DOCTOR' | 'NURSE', locId, note? }
+ * Assign a Doctor, Nurse or Caregiver to a resident's care team.
+ * Body: { userId, role: 'DOCTOR' | 'NURSE' | 'CAREGIVER', locId, note? }
  */
 export async function assignCareTeamMember(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
@@ -1940,8 +1941,8 @@ export async function assignCareTeamMember(req: AuthenticatedRequest, res: Respo
     }
 
     const upperRole = (role as string).toUpperCase()
-    if (!['DOCTOR', 'NURSE'].includes(upperRole)) {
-      res.status(400).json({ success: false, message: 'role must be DOCTOR or NURSE' })
+    if (!['DOCTOR', 'NURSE', 'CAREGIVER'].includes(upperRole)) {
+      res.status(400).json({ success: false, message: 'role must be DOCTOR, NURSE or CAREGIVER' })
       return
     }
 
@@ -1997,7 +1998,7 @@ export async function assignCareTeamMember(req: AuthenticatedRequest, res: Respo
       residentId: residentId as string,
       familyMemberId,
       userId: userId as string,
-      role: upperRole as 'DOCTOR' | 'NURSE',
+      role: upperRole as CareTeamRole,
       locId: locId as string,
       note: (note as string | undefined)?.trim() || null,
       isActive: true,
