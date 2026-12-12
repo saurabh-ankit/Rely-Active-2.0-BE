@@ -22,7 +22,7 @@ export async function seedRbacData() {
     { name: 'Operational Staff', code: 'EMPLOYEE', description: 'Operational staff member', isSystem: true },
     { name: 'Doctor', code: 'DOCTOR', description: 'Medical practitioner', isSystem: true },
     { name: 'Nurse', code: 'NURSE', description: 'Nursing staff member', isSystem: true },
-    { name: 'Caregiver', code: 'CARETAKER', description: 'Assigned resident caregiver', isSystem: true },
+    { name: 'Caregiver', code: 'CAREGIVER', description: 'Assigned resident caregiver', isSystem: true },
     { name: 'Vendor', code: 'VENDOR', description: 'External contractor', isSystem: true },
   ]
 

@@ -72,7 +72,7 @@ export async function validateAndSanitizeRoleDeptJobCat(
     return { valid: true, cleanDeptId: null, cleanJobCatId: null }
   }
 
-  if (['DOCTOR', 'NURSE', 'CARETAKER'].includes(roleUpper)) {
+  if (['DOCTOR', 'NURSE', 'CAREGIVER'].includes(roleUpper)) {
     const medDept = await Department.findOne({ where: { code: 'MED' } })
     if (!medDept) {
       return {
@@ -116,7 +116,7 @@ export async function validateAndSanitizeRoleDeptJobCat(
         cleanJobCatId = inhouseCat.id
       }
     } else if (inhouseCat) {
-      // NURSE or CARETAKER
+      // NURSE or CAREGIVER
       if (cleanJobCatId && cleanJobCatId !== inhouseCat.id) {
         return {
           valid: false,

@@ -417,7 +417,7 @@ export function getDaysUnavailableForAllEmployees(
 
 /**
  * Medical roster location assignment mode derived from employee role + job category.
- * - unit_only: Nurse / In-house Doctor — Unit hierarchy required, Area forbidden. They see the
+ * - unit_only: Nurse / Caregiver / In-house Doctor — Unit hierarchy required, Area forbidden. They see the
  *   residents on their care team ("Manage residents") who live in that hierarchy.
  * - none: Visiting Doctor — no Area or Unit
  * - null: not a Medical special-case role (unrestricted)
@@ -438,6 +438,8 @@ export function resolveMedicalRosterLocationMode(params: {
     jcCode === 'MED_INHOUSE' || jcName.includes('inhouse') || jcName.includes('in-house') || jcName.includes('in house')
 
   if (role.includes('NURSE')) return 'unit_only'
+  // Caregiver works like a Nurse: their care team inside the rostered unit hierarchy.
+  if (role.includes('CAREGIVER')) return 'unit_only'
 
   const isDoctor = role.includes('DOCTOR') || /\bDR\b/.test(role)
   if (isDoctor) {
