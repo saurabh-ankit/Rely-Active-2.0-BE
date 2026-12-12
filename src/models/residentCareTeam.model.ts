@@ -8,7 +8,7 @@ import type { User } from './user.model.js'
 import type { Role } from './role.model.js'
 import type { UserDetail } from './userDetail.model.js'
 
-export type CareTeamRole = 'DOCTOR' | 'NURSE'
+export type CareTeamRole = 'DOCTOR' | 'NURSE' | 'CAREGIVER'
 
 export interface ResidentCareTeamAttributes extends BaseAttributes {
   residentId: string
@@ -65,9 +65,9 @@ ResidentCareTeam.init(
       comment: 'FK -> users.id',
     },
     role: {
-      type: DataTypes.ENUM('DOCTOR', 'NURSE'),
+      type: DataTypes.ENUM('DOCTOR', 'NURSE', 'CAREGIVER'),
       allowNull: false,
-      comment: 'Care team role: DOCTOR or NURSE',
+      comment: 'Care team role: DOCTOR, NURSE or CAREGIVER',
     },
     locId: {
       type: DataTypes.UUID,

@@ -5,7 +5,7 @@ import { Op, Sequelize, type WhereOptions } from 'sequelize'
 import sequelize from '../../../config/db/index.js'
 import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
 import { ShiftEmployeeDateStatus } from '../../../enums/roster.enum.js'
-import { resolveResidentCareRole } from '../../../utils/residentCareRole.util.js'
+import { resolveResidentCareRole, type ResidentCareRole } from '../../../utils/residentCareRole.util.js'
 import {
   CareTask,
   CareTaskAssignment,
@@ -101,7 +101,7 @@ export async function isAdminOrSuperAdmin(authReq: AuthenticatedRequest): Promis
  */
 export async function getStaffCareTeamSubjects(
   userId: string,
-  role?: 'DOCTOR' | 'NURSE',
+  role?: ResidentCareRole,
   /** Only people at this property (the staff app's active property). */
   locId?: string | null,
 ): Promise<Array<{ residentId: string; familyMemberId: string | null }>> {
@@ -139,7 +139,7 @@ export async function getStaffCareTeamSubjects(
  */
 export async function getStaffCareTeamResidentIds(
   userId: string,
-  role?: 'DOCTOR' | 'NURSE',
+  role?: ResidentCareRole,
   /** Only people at this property (the staff app's active property). */
   locId?: string | null,
 ): Promise<string[]> {
@@ -314,6 +314,26 @@ export async function getEmployeeActiveShifts(
 
 export const NOT_ROSTERED_MESSAGE = "You're not rostered today"
 
+/** Care team role whose care tasks a staff member works on in the L3 app: CAREGIVER or NURSE. */
+export type CareTaskStaffRole = 'NURSE' | 'CAREGIVER'
+
+export async function careTaskStaffRole(
+  staffId: string,
+  locationId: string | null | undefined,
+): Promise<CareTaskStaffRole> {
+  if (!locationId || locationId === 'all' || locationId === 'global') return 'NURSE'
+  return (await resolveResidentCareRole(staffId, locationId)) === 'CAREGIVER' ? 'CAREGIVER' : 'NURSE'
+}
+
+/** True when the staff member works as a Caregiver (not a Nurse or Doctor) at this property. */
+export async function isCaregiverAt(staffId: string, locationId: string | null | undefined): Promise<boolean> {
+  return (await careTaskStaffRole(staffId, locationId)) === 'CAREGIVER'
+}
+
+/** Message shown when a Nurse or Caregiver has no residents on their care team. */
+export const emptyCareTeamMessage = (role: CareTaskStaffRole) =>
+  role === 'CAREGIVER' ? 'No residents assigned to caregiver care team' : 'No residents assigned to nurse care team'
+
 /**
  * Nurses and in-house doctors see their care team only on days they are rostered (not on a day off
  * or absent); callers then narrow to the roster's tower / floor / flat with shiftScopeWhere /
@@ -465,8 +485,29 @@ function formatTime12h(timeStr?: string | null): string {
 // ══════════════════════════════════════════════════════════════════════════════
 
 /**
+ * A Caregiver may complete a care task only for someone on their care team, and only on a day they
+ * are rostered. Nurses keep their existing rules; admins are not limited.
+ */
+async function assertCaregiverCanComplete(
+  req: AuthenticatedRequest,
+  assignment: { residentId: string; familyMemberId?: string | null },
+): Promise<void> {
+  const staffId = req.user!.id
+  const locationId = await resolveUserLocationId(req)
+  if (!(await isCaregiverAt(staffId, locationId))) return
+  if (await isAdminOrSuperAdmin(req)) return
+  const subjects = await getStaffCareTeamSubjects(staffId, 'CAREGIVER', locationId)
+  const familyMemberId = assignment.familyMemberId ?? null
+  if (!subjects.some((s) => s.residentId === assignment.residentId && s.familyMemberId === familyMemberId)) {
+    throw new HttpError(403, 'This resident is not on your care team')
+  }
+  const shifts = await getEmployeeActiveShifts(staffId, getTodayDateStr(), locationId)
+  if (shifts.length === 0) throw new HttpError(403, NOT_ROSTERED_MESSAGE)
+}
+
+/**
  * POST /api/v1/mobile/l3/medical/care-tasks/:id/complete
- * Complete a care task assignment for the nurse.
+ * Complete a care task assignment for the nurse or caregiver.
  */
 export async function completeNurseCareTask(req: Request, res: Response): Promise<void> {
   try {
@@ -491,6 +532,7 @@ export async function completeNurseCareTask(req: Request, res: Response): Promis
     const assignment = await CareTaskAssignment.findByPk(String(assignmentId), {
       attributes: ['id', 'residentId', 'familyMemberId'],
     })
+    if (assignment?.residentId && authReq.user?.id) await assertCaregiverCanComplete(authReq, assignment)
     if (assignment?.residentId) await assertNurseCanAct(assignment)
 
     // Delegate to completeCareTask handler from careTaskAssignment.controller
@@ -518,7 +560,7 @@ export async function completeNurseCareTask(req: Request, res: Response): Promis
  * narrowed to the staff member's shift scope for the target date when a shift exists.
  * Admins see all residing residents of the location.
  */
-async function listCareTeamResidents(req: Request, res: Response, role: 'DOCTOR' | 'NURSE'): Promise<void> {
+async function listCareTeamResidents(req: Request, res: Response, role: ResidentCareRole): Promise<void> {
   try {
     const authReq = req as AuthenticatedRequest
     const locId = await resolveUserLocationId(authReq)
@@ -535,7 +577,8 @@ async function listCareTeamResidents(req: Request, res: Response, role: 'DOCTOR'
     let careTeamSubjectKeys: Set<string> | null = null
 
     if (!isAdmin) {
-      const staffIdParam = role === 'NURSE' ? req.query.nurseId : req.query.doctorId
+      // Caregivers always see their own care team.
+      const staffIdParam = role === 'NURSE' ? req.query.nurseId : role === 'DOCTOR' ? req.query.doctorId : undefined
       const targetStaffId = (staffIdParam as string) || authReq.user?.id || null
       if (targetStaffId) {
         careTeamSubjectKeys = new Set(
@@ -832,6 +875,15 @@ export async function getDoctorResidents(req: Request, res: Response): Promise<v
  */
 export async function getNurseResidents(req: Request, res: Response): Promise<void> {
   await listCareTeamResidents(req, res, 'NURSE')
+}
+
+/**
+ * GET /api/v1/mobile/l3/medical/caregiver/residents
+ * Residents on the logged-in Caregiver's care team, on rostered days and inside today's shift scope
+ * (same rules and response as /nurse/residents). Supports `search`, `page`, `limit` and `targetDate`.
+ */
+export async function getCaregiverResidents(req: Request, res: Response): Promise<void> {
+  await listCareTeamResidents(req, res, 'CAREGIVER')
 }
 
 /**

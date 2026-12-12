@@ -1,7 +1,7 @@
 import { captureFamilyMember } from '../../../utils/clinicalSubject.util.js'
 import { Router, type NextFunction, type Request, type Response } from 'express'
 import multer from 'multer'
-import { authenticate } from '../../../middlewares/authenticate.js'
+import { authenticate, type AuthenticatedRequest } from '../../../middlewares/authenticate.js'
 import { upload } from '../../../middlewares/upload.js'
 import { validateBody, validateParams, validateQuery } from '../../../middlewares/validate/index.js'
 import {
@@ -52,6 +52,9 @@ import { listNurseTasksQuerySchema } from '../../../validations/nurseTask.valida
 import { getNurseCareTasks, getNurseTasks } from '../controllers/nurseTask.controller.js'
 import {
   completeNurseCareTask,
+  getCaregiverResidents,
+  isCaregiverAt,
+  resolveUserLocationId,
   getNurseResidents,
   getDoctorResidents,
   getDoctorResidentDetails,
@@ -207,11 +210,38 @@ router.use(authenticate)
 // `?familyMemberId=` scopes resident clinical routes to one family member of the household.
 router.use(captureFamilyMember)
 
+// Caregivers (role CAREGIVER) work on care tasks only: every other medical route is closed to them.
+const CAREGIVER_ROUTES: Array<[method: string, path: RegExp]> = [
+  ['GET', /^\/nurse\/tasks\/?$/],
+  ['GET', /^\/care-tasks\/?$/],
+  ['POST', /^\/care-tasks\/[^/]+\/complete\/?$/],
+  ['GET', /^\/caregiver\/residents\/?$/],
+]
+async function limitCaregiverToCareTasks(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    if (CAREGIVER_ROUTES.some(([method, path]) => req.method === method && path.test(req.path))) {
+      next()
+      return
+    }
+    const authReq = req as AuthenticatedRequest
+    const userId = authReq.user?.id
+    if (userId && (await isCaregiverAt(userId, await resolveUserLocationId(authReq)))) {
+      res.status(403).json({ success: false, message: 'Caregivers can only view and complete care tasks.' })
+      return
+    }
+    next()
+  } catch (err) {
+    next(err)
+  }
+}
+router.use(limitCaregiverToCareTasks)
+
 // ── Nurse Endpoints ──────────────────────────────────────────────────────────
 router.get('/nurse/tasks', validateQuery(listNurseTasksQuerySchema), getNurseTasks)
 router.get('/care-tasks', getNurseCareTasks)
 router.post('/care-tasks/:id/complete', completeNurseCareTask)
 router.get('/nurse/residents', getNurseResidents)
+router.get('/caregiver/residents', getCaregiverResidents)
 router.post(
   '/nurse/residents/:residentId/vitals',
   validateParams(residentIdParamSchema),
