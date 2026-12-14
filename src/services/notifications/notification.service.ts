@@ -200,6 +200,11 @@ export async function createNotificationEvent(input: CreateNotificationEventInpu
   return event
 }
 
+/** Staff app viewer: events of the active property, or with no property (personal ones). */
+function propertyEventWhere(viewer: NotificationViewer): Record<string | symbol, unknown> {
+  return viewer.locationId ? { [Op.or]: [{ locationId: viewer.locationId }, { locationId: null }] } : {}
+}
+
 /**
  * Returns one person's inbox feed with event details in newest-first order.
  * The query powers both the bell dropdown and a larger notifications page.
@@ -218,7 +223,7 @@ export async function listNotificationsForViewer(viewer: NotificationViewer, que
     inboxWhere.status = { [Op.ne]: NotificationStatus.ARCHIVED }
   }
 
-  const eventWhere: Record<string, unknown> = {}
+  const eventWhere: Record<string | symbol, unknown> = { ...propertyEventWhere(viewer) }
   if (query.module && query.module.trim()) {
     eventWhere.module = query.module.trim().toUpperCase()
   }
@@ -282,6 +287,19 @@ export async function getUnreadCountForViewer(viewer: NotificationViewer): Promi
       ...viewerWhere(viewer),
       status: NotificationStatus.UNREAD,
     },
+    ...(viewer.locationId
+      ? {
+          include: [
+            {
+              model: NotificationEvent,
+              as: 'event',
+              required: true,
+              attributes: [],
+              where: propertyEventWhere(viewer),
+            },
+          ],
+        }
+      : {}),
   })
 }
 
@@ -316,7 +334,10 @@ export async function markAllNotificationsRead(viewer: NotificationViewer, modul
         model: NotificationEvent,
         as: 'event',
         required: true,
-        where: module && module.trim() ? { module: module.trim().toUpperCase() } : {},
+        where: {
+          ...propertyEventWhere(viewer),
+          ...(module && module.trim() ? { module: module.trim().toUpperCase() } : {}),
+        },
       },
     ],
     attributes: ['id'],

@@ -15,8 +15,12 @@ import billingMobileRouter from './billingMobile.routes.js'
 import notificationRouter from '../../../web-app/routes/notification.routes.js'
 import amenityMobileRouter from './amenityMobile.routes.js'
 import guardianMobileRouter from './guardianMobile.routes.js'
+import { blockStoppedResidentWrites } from '../../../middlewares/blockStoppedResidentWrites.js'
 
 export const l1MobileRouter = Router()
+
+// After a recorded death the whole app is view-only.
+l1MobileRouter.use(blockStoppedResidentWrites)
 
 // Health check
 l1MobileRouter.get('/health', (_req, res) => {

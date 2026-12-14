@@ -43,6 +43,24 @@ import {
   deleteResidentIncident as deleteIncident,
   updateResidentIncident as updateIncident,
 } from '../../services/residentIncident.service.js'
+import {
+  cancelHospitalizationRequest,
+  createHospitalizationRequest as createHospitalization,
+  getActiveHospitalizationRequest,
+  getHospitalizationRequest,
+  listHospitalizationHistory,
+  markResidentReturned,
+  saveDischargeDraft,
+  saveHospitalizationNote as saveHospitalizationNoteService,
+  submitHospitalizationNote as submitHospitalizationNoteService,
+} from '../../services/residentHospitalization.service.js'
+import { buildHospitalizationDetailsPdf } from '../../services/residentHospitalizationPdf.service.js'
+import type {
+  CreateHospitalizationRequestInput,
+  MarkHospitalizationReturnedInput,
+  SaveDischargeDraftInput,
+  SaveHospitalizationNoteInput,
+} from '../../validations/residentHospitalization.validation.js'
 import { getIncidentSop, updateIncidentSopStep } from '../../services/incidentSop.service.js'
 import { listMedicationAdministrations } from '../../services/medicationTask.service.js'
 import type {
@@ -558,5 +576,162 @@ export async function updateResidentIncidentSopStep(req: AuthenticatedRequest, r
     res.status(200).json({ success: true, message: 'SOP step updated successfully', data })
   } catch (err) {
     sendError(res, err, 'updateResidentIncidentSopStep')
+  }
+}
+
+// ── Hospitalization ──────────────────────────────────────────────────────────
+
+function hospitalizationParams(
+  req: AuthenticatedRequest,
+  res: Response,
+): {
+  residentId: string
+  familyMemberId: string | null
+  requestId: string
+  userId: string | null
+} {
+  return {
+    residentId: String(req.params.residentId),
+    familyMemberId: familyMemberOf(res),
+    requestId: String(req.params.requestId),
+    userId: req.user?.id ?? null,
+  }
+}
+
+/** POST /residents/:residentId/hospitalization/requests */
+export async function createResidentHospitalizationRequest(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const data = await createHospitalization({
+      residentId: String(req.params.residentId),
+      familyMemberId: familyMemberOf(res),
+      input: req.body as CreateHospitalizationRequestInput,
+      userId: req.user?.id ?? null,
+    })
+    res.status(201).json({ success: true, message: 'Hospitalization request created', data })
+  } catch (err) {
+    sendError(res, err, 'createResidentHospitalizationRequest')
+  }
+}
+
+/** GET /residents/:residentId/hospitalization/requests/active (data is null when none is open) */
+export async function getResidentActiveHospitalization(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const data = await getActiveHospitalizationRequest(String(req.params.residentId), familyMemberOf(res))
+    res.status(200).json({ success: true, message: 'Hospitalization request fetched', data })
+  } catch (err) {
+    sendError(res, err, 'getResidentActiveHospitalization')
+  }
+}
+
+/** GET /residents/:residentId/hospitalization/requests/:requestId */
+export async function getResidentHospitalizationRequest(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const { residentId, requestId, familyMemberId } = hospitalizationParams(req, res)
+    const data = await getHospitalizationRequest(residentId, requestId, familyMemberId)
+    res.status(200).json({ success: true, message: 'Hospitalization request fetched', data })
+  } catch (err) {
+    sendError(res, err, 'getResidentHospitalizationRequest')
+  }
+}
+
+/** PUT /residents/:residentId/hospitalization/requests/:requestId/note (multipart, files: documents) */
+export async function saveResidentHospitalizationNote(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const uploaded = req.files as { [fieldname: string]: Express.Multer.File[] } | undefined
+    const files = uploaded?.documents ?? []
+    const data = await saveHospitalizationNoteService({
+      ...hospitalizationParams(req, res),
+      input: req.body as SaveHospitalizationNoteInput,
+      files,
+    })
+    res.status(200).json({ success: true, message: 'Hospitalization note saved', data })
+  } catch (err) {
+    sendError(res, err, 'saveResidentHospitalizationNote')
+  }
+}
+
+/** GET /residents/:residentId/hospitalization/requests/:requestId/details-pdf */
+export async function downloadResidentHospitalizationDetailsPdf(
+  req: AuthenticatedRequest,
+  res: Response,
+): Promise<void> {
+  try {
+    const { residentId, requestId, familyMemberId } = hospitalizationParams(req, res)
+    const { pdf, fileName } = await buildHospitalizationDetailsPdf(residentId, requestId, familyMemberId)
+    res.setHeader('Content-Type', 'application/pdf')
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`)
+    res.status(200).send(pdf)
+  } catch (err) {
+    sendError(res, err, 'downloadResidentHospitalizationDetailsPdf')
+  }
+}
+
+/** POST /residents/:residentId/hospitalization/requests/:requestId/submit */
+export async function submitResidentHospitalizationNote(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const data = await submitHospitalizationNoteService(hospitalizationParams(req, res))
+    res.status(200).json({
+      success: true,
+      message: `${familyMemberOf(res) ? 'Family member' : 'Resident'} marked as hospitalized`,
+      data,
+    })
+  } catch (err) {
+    sendError(res, err, 'submitResidentHospitalizationNote')
+  }
+}
+
+/** DELETE /residents/:residentId/hospitalization/requests/:requestId (open requests only) */
+export async function cancelResidentHospitalizationRequest(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    await cancelHospitalizationRequest(hospitalizationParams(req, res))
+    res.status(200).json({ success: true, message: 'Hospitalization request cancelled' })
+  } catch (err) {
+    sendError(res, err, 'cancelResidentHospitalizationRequest')
+  }
+}
+
+/** POST /residents/:residentId/hospitalization/return (multipart, files: dischargeDocuments) */
+export async function markResidentHospitalizationReturned(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const files = (req.files as { [fieldname: string]: Express.Multer.File[] } | undefined)?.dischargeDocuments ?? []
+    await markResidentReturned({
+      residentId: String(req.params.residentId),
+      familyMemberId: familyMemberOf(res),
+      input: req.body as MarkHospitalizationReturnedInput,
+      files,
+      userId: req.user?.id ?? null,
+    })
+    res
+      .status(200)
+      .json({ success: true, message: `${familyMemberOf(res) ? 'Family member' : 'Resident'} marked as returned` })
+  } catch (err) {
+    sendError(res, err, 'markResidentHospitalizationReturned')
+  }
+}
+
+/** PUT /residents/:residentId/hospitalization/return-draft (multipart): saves the discharge form without returning */
+export async function saveResidentDischargeDraft(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const files = (req.files as { [fieldname: string]: Express.Multer.File[] } | undefined)?.dischargeDocuments ?? []
+    await saveDischargeDraft({
+      residentId: String(req.params.residentId),
+      familyMemberId: familyMemberOf(res),
+      input: req.body as SaveDischargeDraftInput,
+      files,
+      userId: req.user?.id ?? null,
+    })
+    res.status(200).json({ success: true, message: 'Discharge draft saved' })
+  } catch (err) {
+    sendError(res, err, 'saveResidentDischargeDraft')
+  }
+}
+
+/** GET /residents/:residentId/hospitalization/history */
+export async function getResidentHospitalizationHistory(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const data = await listHospitalizationHistory(String(req.params.residentId), familyMemberOf(res))
+    res.status(200).json({ success: true, message: 'Hospitalization history fetched', data })
+  } catch (err) {
+    sendError(res, err, 'getResidentHospitalizationHistory')
   }
 }

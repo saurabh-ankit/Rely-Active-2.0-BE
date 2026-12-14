@@ -15,6 +15,7 @@ import {
 } from '../../models/index.js'
 import type { UnitAreaUnit, UnitFacing, UnitStatus, UnitType } from '../../enums/propertyUnit.enum.js'
 import { HttpError } from '../../middlewares/error/http-error.js'
+import { ensureDefaultInventoryCategories } from '../../services/defaultInventoryCategories.service.js'
 import type { PropertyType } from '../../models/property.model.js'
 import {
   buildEntitiesView,
@@ -308,6 +309,13 @@ export const createProperty = async (req: AuthenticatedRequest, res: Response, _
       // Don't leave a half-created property behind.
       await property.update({ isDeleted: true, isActive: false })
       throw structureErr
+    }
+
+    // ── Default inventory categories (Pharmacy) for the new location ───────
+    try {
+      await ensureDefaultInventoryCategories([property.id], operatingUserId)
+    } catch (invErr) {
+      console.warn('Default inventory category assignment warning:', invErr)
     }
 
     // ── Return full nested response ─────────────────────────────────────────

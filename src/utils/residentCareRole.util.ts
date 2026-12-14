@@ -1,7 +1,7 @@
 import { JobCategory, Role, UserLocation } from '../models/index.js'
 
 /** Care role of staff who look after a fixed set of residents (their care team). */
-export type ResidentCareRole = 'NURSE' | 'DOCTOR'
+export type ResidentCareRole = 'NURSE' | 'DOCTOR' | 'CAREGIVER'
 
 const isInhouseCategory = (jc?: { code?: string | null; name?: string | null } | null) => {
   const code = (jc?.code || '').toUpperCase()
@@ -10,7 +10,8 @@ const isInhouseCategory = (jc?: { code?: string | null; name?: string | null } |
 }
 
 /**
- * The care role the employee has at this property: NURSE, or DOCTOR when they are an in-house doctor.
+ * The care role the employee has at this property: NURSE, CAREGIVER, or DOCTOR when they
+ * are an in-house doctor.
  * Visiting doctors and other staff get null (they have no fixed residents).
  */
 export async function resolveResidentCareRole(userId: string, locationId: string): Promise<ResidentCareRole | null> {
@@ -22,6 +23,7 @@ export async function resolveResidentCareRole(userId: string, locationId: string
     ],
   })) as Array<UserLocation & { role?: Role; jobCategory?: JobCategory }>
   if (rows.some((ul) => ul.role?.code === 'NURSE')) return 'NURSE'
+  if (rows.some((ul) => ul.role?.code === 'CAREGIVER')) return 'CAREGIVER'
   if (rows.some((ul) => ul.role?.code === 'DOCTOR' && isInhouseCategory(ul.jobCategory))) return 'DOCTOR'
   return null
 }

@@ -1,6 +1,5 @@
-import type { NextFunction, Response } from 'express'
+import type { Response } from 'express'
 import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
-import { AuthorizationService } from '../../services/authorization.service.js'
 import { getPermissionSet } from '../../services/permission.service.js'
 import {
   CALENDAR_CATEGORIES,
@@ -11,26 +10,6 @@ import {
   type CalendarCategory,
 } from '../../services/activityCalendar.service.js'
 import { errorResponse, successResponse } from '../../utils/response/index.js'
-
-/** Department Managers never see the Task Calendar, even when it is granted to them. */
-export const denyManagers = async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-  try {
-    const userId = req.user?.id
-    if (!userId) return res.status(401).json(errorResponse('User not authenticated'))
-    const ctx = await AuthorizationService.getUserAuthorizationContext(userId)
-    if (ctx.isSuperAdmin) return next()
-    const locationId = req.params.locationId
-    const isManagerHere = ctx.scopes.some(
-      (s) => s.roleCode === 'MANAGER' && (!s.locationId || s.locationId === locationId),
-    )
-    if (isManagerHere) {
-      return res.status(403).json(errorResponse('The Task Calendar is not available to Department Managers.'))
-    }
-    return next()
-  } catch (err) {
-    return next(err)
-  }
-}
 
 const CATEGORY_KEYS = new Set<string>(CALENDAR_CATEGORIES.map((c) => c.key))
 

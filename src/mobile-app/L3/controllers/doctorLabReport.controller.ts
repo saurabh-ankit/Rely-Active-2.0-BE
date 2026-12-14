@@ -1,3 +1,5 @@
+import { isDoctor } from '../../../services/doctorSpecialization.service.js'
+import { assertNurseCanAct } from '../../../services/residentAvailability.service.js'
 import { familyMemberOf } from '../../../utils/clinicalSubject.util.js'
 import { appointmentFamilyMemberId } from '../../../services/residentClinical.service.js'
 import type { Response } from 'express'
@@ -118,6 +120,10 @@ export async function createResidentLabReport(req: AuthenticatedRequest, res: Re
       res.status(access.status).json({ success: false, message: access.message })
       return
     }
+    // Doctors may still file reports; a nurse can do nothing while the person is unavailable.
+    if (!(await isDoctor(req.user?.id ?? ''))) {
+      await assertNurseCanAct({ residentId, familyMemberId: familyMemberOf(res) })
+    }
 
     const resident = await Resident.findOne({
       where: { id: residentId, isDeleted: false },
@@ -146,7 +152,8 @@ export async function createResidentLabReport(req: AuthenticatedRequest, res: Re
       throw new HttpError(400, 'Lab test setting not found or inactive')
     }
 
-    const locationId = input.locationId?.trim() || resident.locId
+    // The resident's own property (the staff app no longer sends one).
+    const locationId = resident.locId
     if (!locationId) {
       throw new HttpError(400, 'Location ID is required')
     }

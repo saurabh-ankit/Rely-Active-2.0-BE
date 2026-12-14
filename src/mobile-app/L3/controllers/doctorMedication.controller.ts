@@ -3,6 +3,7 @@ import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
 import { DoctorAppointment, Property, UserLocation } from '../../../models/index.js'
 import { listLocationMedicinesData } from '../../../services/residentMedication.service.js'
 import { isAdminOrSuperAdmin } from './medical.controller.js'
+import { activePropertyOf } from '../../../utils/staffLocation.util.js'
 
 async function assertLocationMedicineAccess(
   req: AuthenticatedRequest,
@@ -49,7 +50,8 @@ async function assertLocationMedicineAccess(
  */
 export async function listLocationMedicines(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
-    const locationId = String(req.params.locationId || '').trim()
+    // The app's active property (x-location-id header); the path's location is not used.
+    const locationId = String(activePropertyOf(req) || '').trim()
     if (!locationId) {
       res.status(400).json({ success: false, message: 'Location ID is required' })
       return

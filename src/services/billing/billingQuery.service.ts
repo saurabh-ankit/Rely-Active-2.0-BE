@@ -139,6 +139,7 @@ export const serializeInvoice = (inv: InvoiceWithParts) => {
             sgst: inv.sgstAmount,
           },
     carriedForwardAmount: inv.carriedForwardAmount,
+    creditAmount: inv.creditAmount,
     total: inv.total,
     discountedAmount: inv.discountedAmount,
     remainingBalance: inv.remainingBalance,

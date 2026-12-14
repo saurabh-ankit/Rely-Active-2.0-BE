@@ -1,16 +1,10 @@
 import type { Request, Response } from 'express'
 import { Op } from 'sequelize'
+import sequelize from '../../config/db/index.js'
 import { Department, Property, Role, User, UserDetail, UserLocation } from '../../models/index.js'
-import {
-  ensureCrmDepartmentAndJobCategories,
-  getInternalSyncApiKey,
-  mapCrmRoleToJobCategoryCode,
-} from '../../services/crmIntegration.service.js'
+import { CRM_USER_ROLE_CODE, getCrmLinkState } from '../../services/crmIntegration.service.js'
 
-function isValidSyncKey(req: Request): boolean {
-  const key = req.headers['x-sync-key']
-  return typeof key === 'string' && key === getInternalSyncApiKey()
-}
+// Every handler here is behind requireSyncKey (see web-app/routes/auth.routes.ts).
 
 function splitFullName(fullName?: string | null): { firstName: string; lastName: string | null } {
   const cleaned = (fullName || '').trim()
@@ -43,14 +37,11 @@ async function generateCrmEmpCode(): Promise<string> {
 
 /**
  * POST /api/v1/auth/internal/sync-from-crm
- * Upserts a CRM user into Active `users`, `user_details`, and `user_locations` (CRM_USER role).
+ * Upserts a CRM user into Active `users` (isCrmUser) and `user_details`. CRM users get no `user_locations`.
+ * Active stores the CRM job category *code* and the reporting manager's *email*; the CRM keeps the IDs.
+ * All writes run in one transaction.
  */
 export async function syncFromCrm(req: Request, res: Response): Promise<void> {
-  if (!isValidSyncKey(req)) {
-    res.status(403).json({ success: false, message: 'Forbidden: invalid sync key' })
-    return
-  }
-
   try {
     const {
       activeUserId,
@@ -58,8 +49,8 @@ export async function syncFromCrm(req: Request, res: Response): Promise<void> {
       fullName,
       phoneNumber,
       passwordHash,
-      role,
-      reportingToId,
+      jobCategoryCode,
+      reportingToEmail,
       isActive = true,
       isDeleted = false,
       gender,
@@ -73,9 +64,8 @@ export async function syncFromCrm(req: Request, res: Response): Promise<void> {
       fullName?: string
       phoneNumber?: string | null
       passwordHash?: string | null
-      role?: string
-      reportingToId?: string | null
-      reportingToActiveUserId?: string | null
+      jobCategoryCode?: string | null
+      reportingToEmail?: string | null
       isActive?: boolean
       isDeleted?: boolean
       gender?: string | null
@@ -89,57 +79,102 @@ export async function syncFromCrm(req: Request, res: Response): Promise<void> {
       res.status(400).json({ success: false, message: 'email or activeUserId is required' })
       return
     }
-
-    let user: User | null = null
-    if (activeUserId) {
-      user = await User.findByPk(activeUserId)
-    }
-    if (!user && trimmedEmail) {
-      user = await User.findOne({
-        where: {
-          [Op.or]: [{ email: trimmedEmail }, { username: trimmedEmail }],
-        },
-      })
+    const crmFields = {
+      crmJobCategoryCode: (jobCategoryCode || '').trim().toUpperCase() || null,
+      crmReportingToEmail: (reportingToEmail || '').trim().toLowerCase() || null,
     }
 
-    const { firstName, lastName } = splitFullName(fullName)
-    const normalizedStatus = isActive && !isDeleted ? 'ACTIVE' : 'INACTIVE'
-
-    if (user) {
-      if (user.sourceSystem === 'ACTIVE') {
-        // Never overwrite Active-native profile fields or password when linking a CRM account
-        await user.update({
-          isCrmUser: true,
-          crmRole: role || user.crmRole || null,
-          ...(reportingToId !== undefined ? { crmReportingToId: reportingToId || null } : {}),
+    const result = await sequelize.transaction(async (transaction) => {
+      let user: User | null = null
+      if (activeUserId) {
+        user = await User.findByPk(activeUserId, { transaction })
+      }
+      if (!user && trimmedEmail) {
+        user = await User.findOne({
+          where: { [Op.or]: [{ email: trimmedEmail }, { username: trimmedEmail }] },
+          transaction,
         })
-      } else {
-        await user.update({
-          email: trimmedEmail || user.email,
-          username: user.username || trimmedEmail,
-          phone: phoneNumber ?? user.phone,
-          ...(passwordHash ? { passwordHash } : {}),
-          status: normalizedStatus,
-          isActive: Boolean(isActive),
-          isDeleted: Boolean(isDeleted),
-          isCrmUser: true,
-          crmRole: role || user.crmRole || null,
-          ...(reportingToId !== undefined ? { crmReportingToId: reportingToId || null } : {}),
-        })
+      }
 
-        const existingDetail = await UserDetail.findOne({ where: { userId: user.id } })
-        if (existingDetail) {
-          await existingDetail.update({
-            firstName,
-            lastName,
-            phone: phoneNumber ?? existingDetail.phone,
-            ...(gender ? { gender: normalizeGender(gender) } : {}),
-            ...(address !== undefined ? { address: address || null } : {}),
-            ...(dateOfBirth ? { dateOfBirth } : {}),
-            ...(profilePicture ? { photoUrl: profilePicture } : {}),
-          })
+      // A super admin's CRM account mirrors Active (pushUserToCrm), never the other way round.
+      if (user && (await getCrmLinkState(user.id, transaction)).isSuperAdmin) {
+        return user
+      }
+
+      const { firstName, lastName } = splitFullName(fullName)
+      const normalizedStatus = isActive && !isDeleted ? 'ACTIVE' : 'INACTIVE'
+
+      if (user) {
+        if (user.sourceSystem === 'ACTIVE') {
+          // Never overwrite Active-native profile fields or password when linking a CRM account
+          await user.update({ isCrmUser: true, ...crmFields }, { transaction })
         } else {
-          await UserDetail.create({
+          await user.update(
+            {
+              email: trimmedEmail || user.email,
+              username: user.username || trimmedEmail,
+              phone: phoneNumber ?? user.phone,
+              ...(passwordHash ? { passwordHash } : {}),
+              status: normalizedStatus,
+              isActive: Boolean(isActive),
+              isDeleted: Boolean(isDeleted),
+              isCrmUser: true,
+              ...crmFields,
+            },
+            { transaction },
+          )
+
+          const existingDetail = await UserDetail.findOne({ where: { userId: user.id }, transaction })
+          if (existingDetail) {
+            await existingDetail.update(
+              {
+                firstName,
+                lastName,
+                phone: phoneNumber ?? existingDetail.phone,
+                ...(gender ? { gender: normalizeGender(gender) } : {}),
+                ...(address !== undefined ? { address: address || null } : {}),
+                ...(dateOfBirth ? { dateOfBirth } : {}),
+                ...(profilePicture ? { photoUrl: profilePicture } : {}),
+              },
+              { transaction },
+            )
+          } else {
+            await UserDetail.create(
+              {
+                userId: user.id,
+                firstName,
+                lastName,
+                phone: phoneNumber || null,
+                employeeCode: await generateCrmEmpCode(),
+                dateOfJoining: new Date().toISOString().split('T')[0] ?? null,
+                gender: normalizeGender(gender),
+                address: address || null,
+                dateOfBirth: dateOfBirth || null,
+                photoUrl: profilePicture || null,
+              },
+              { transaction },
+            )
+          }
+        }
+      } else {
+        user = await User.create(
+          {
+            username: trimmedEmail,
+            email: trimmedEmail,
+            phone: phoneNumber || null,
+            passwordHash: passwordHash || null,
+            status: normalizedStatus,
+            isActive: Boolean(isActive),
+            isDeleted: Boolean(isDeleted),
+            isCrmUser: true,
+            ...crmFields,
+            sourceSystem: 'CRM',
+          },
+          { transaction },
+        )
+
+        await UserDetail.create(
+          {
             userId: user.id,
             firstName,
             lastName,
@@ -150,103 +185,27 @@ export async function syncFromCrm(req: Request, res: Response): Promise<void> {
             address: address || null,
             dateOfBirth: dateOfBirth || null,
             photoUrl: profilePicture || null,
-          })
-        }
+          },
+          { transaction },
+        )
       }
-    } else {
-      const firstProperty = await Property.findOne({
-        where: { isDeleted: false },
-        order: [['createdAt', 'ASC']],
-      })
 
-      user = await User.create({
-        username: trimmedEmail,
-        email: trimmedEmail,
-        phone: phoneNumber || null,
-        passwordHash: passwordHash || null,
-        defaultLocationId: firstProperty?.id || null,
-        companyId: firstProperty?.companyId || null,
-        status: normalizedStatus,
-        isActive: Boolean(isActive),
-        isDeleted: Boolean(isDeleted),
-        isCrmUser: true,
-        crmRole: role || null,
-        crmReportingToId: reportingToId || null,
-        sourceSystem: 'CRM',
-      })
-
-      await UserDetail.create({
-        userId: user.id,
-        firstName,
-        lastName,
-        phone: phoneNumber || null,
-        employeeCode: await generateCrmEmpCode(),
-        dateOfJoining: new Date().toISOString().split('T')[0] ?? null,
-        gender: normalizeGender(gender),
-        address: address || null,
-        dateOfBirth: dateOfBirth || null,
-        photoUrl: profilePicture || null,
-      })
-    }
-
-    // Ensure CRM_USER role assignment + CRM department + matching job category exist
-    const [crmUserRole] = await Role.findOrCreate({
-      where: { code: 'CRM_USER' },
-      defaults: {
-        name: 'CRM User',
-        code: 'CRM_USER',
-        description: 'CRM user synced from Rely CRM',
-        isSystem: true,
-        isActive: true,
-      },
+      // A CRM user holds no property: users.isCrmUser marks them. Drop any CRM_USER rows left from before.
+      const crmUserRole = await Role.findOne({ where: { code: CRM_USER_ROLE_CODE }, transaction })
+      if (crmUserRole) {
+        await UserLocation.destroy({ where: { userId: user.id, roleId: crmUserRole.id }, force: true, transaction })
+      }
+      return user
     })
-
-    const { department: crmDept, jobCategories: crmJobCats } = await ensureCrmDepartmentAndJobCategories()
-    const targetJcCode = mapCrmRoleToJobCategoryCode(role)
-    const matchedCrmJobCat = crmJobCats.find((jc) => jc.code === targetJcCode) || crmJobCats[0] || null
-
-    const existingLocations = await UserLocation.findAll({
-      where: { userId: user.id, isDeleted: false },
-    })
-
-    if (existingLocations.length === 0) {
-      const firstProperty = await Property.findOne({
-        where: { isDeleted: false },
-        order: [['createdAt', 'ASC']],
-      })
-      if (firstProperty) {
-        await UserLocation.create({
-          userId: user.id,
-          locId: firstProperty.id,
-          companyId: firstProperty.companyId || null,
-          roleId: crmUserRole.id,
-          departmentId: crmDept.id,
-          jobCategoryId: matchedCrmJobCat?.id || null,
-          isActive: Boolean(isActive),
-          isDeleted: Boolean(isDeleted),
-        })
-      }
-    } else {
-      for (const loc of existingLocations) {
-        if (loc.roleId === crmUserRole.id) {
-          await loc.update({
-            departmentId: crmDept.id,
-            jobCategoryId: matchedCrmJobCat?.id || loc.jobCategoryId,
-            isActive: Boolean(isActive),
-            isDeleted: Boolean(isDeleted),
-          })
-        }
-      }
-    }
 
     res.status(200).json({
       success: true,
       data: {
-        activeUserId: user.id,
-        email: user.email,
-        username: user.username,
-        isCrmUser: user.isCrmUser,
-        crmRole: user.crmRole,
+        activeUserId: result.id,
+        email: result.email,
+        username: result.username,
+        isCrmUser: result.isCrmUser,
+        crmJobCategoryCode: result.crmJobCategoryCode,
       },
     })
   } catch (err: unknown) {
@@ -260,11 +219,6 @@ export async function syncFromCrm(req: Request, res: Response): Promise<void> {
  * Returns Active employees so CRM Onboard can display and onboard them.
  */
 export async function listEmployeesForCrm(req: Request, res: Response): Promise<void> {
-  if (!isValidSyncKey(req)) {
-    res.status(403).json({ success: false, message: 'Forbidden: invalid sync key' })
-    return
-  }
-
   try {
     const users = (await User.findAll({
       where: { isDeleted: false },
@@ -296,6 +250,7 @@ export async function listEmployeesForCrm(req: Request, res: Response): Promise<
       const rawRoles = (u.userLocations || []).map((ul) => ul.role?.code).filter((c): c is string => Boolean(c))
       const isSeededSuperAdmin =
         u.username === 'superadmin' || (u.email || '').trim().toLowerCase() === 'superadmin@rely.com'
+      if (u.isCrmUser) rawRoles.push(CRM_USER_ROLE_CODE) // CRM users hold no locations
       const roles = Array.from(
         new Set(isSeededSuperAdmin && !rawRoles.includes('SUPER_ADMIN') ? ['SUPER_ADMIN', ...rawRoles] : rawRoles),
       )
@@ -319,7 +274,8 @@ export async function listEmployeesForCrm(req: Request, res: Response): Promise<
         status: u.status,
         isActive: Boolean(u.isActive && u.status === 'ACTIVE'),
         isCrmUser: Boolean(u.isCrmUser),
-        crmRole: u.crmRole || null,
+        crmJobCategoryCode: u.crmJobCategoryCode || null,
+        crmReportingToEmail: u.crmReportingToEmail || null,
         sourceSystem: u.sourceSystem || 'ACTIVE',
         roles,
         roleNames,
@@ -339,10 +295,6 @@ export async function listEmployeesForCrm(req: Request, res: Response): Promise<
  * Internal sync helper so CRM onboarding can preserve an Active employee's existing password hash.
  */
 export async function getEmployeeCredentialForCrm(req: Request, res: Response): Promise<void> {
-  if (!isValidSyncKey(req)) {
-    res.status(403).json({ success: false, message: 'Forbidden: invalid sync key' })
-    return
-  }
   try {
     const activeUserId = req.params.activeUserId as string
     const user = await User.findOne({ where: { id: activeUserId, isDeleted: false } })

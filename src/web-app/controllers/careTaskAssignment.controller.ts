@@ -1,3 +1,4 @@
+import { todayYmdLocal } from '../../utils/roster.util.js'
 import type { Request, Response } from 'express'
 import { Op, Sequelize, type WhereOptions } from 'sequelize'
 import sequelize from '../../config/db/index.js'
@@ -29,7 +30,17 @@ import {
   careTaskTimeToMinutes,
   formatCareTaskExtraTimeLabel,
   partitionGroupedCareTasksByOverdue,
+  actionableFirst,
+  isActionableGroup,
+  prefersSlot,
 } from '../../utils/careTaskOverdue.util.js'
+import {
+  careTaskAvailability,
+  dueMoment,
+  loadAvailability,
+  unavailableMessage,
+  type Availability,
+} from '../../services/residentAvailability.service.js'
 
 /**
  * Helper to parse price numbers safely
@@ -431,6 +442,8 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
     }
 
     const isPending = pendingOnly === 'true' || pendingOnly === '1'
+    // Stopped tasks are asked for as a record, so those of an ended care package count too.
+    const wantsStopped = !isPending && status === 'STOPPED'
 
     if (isPending) {
       andConditions.push({ status: 'ACTIVE' })
@@ -476,23 +489,25 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
     }
 
     // For PACKAGE tasks, exclude any task whose package subscription is NOT currently ACTIVE (e.g. package stopped)
-    andConditions.push(
-      Sequelize.literal(`
-        (
-          CareTaskAssignment.source != 'PACKAGE'
-          OR (
-            CareTaskAssignment.packageSubscriptionId IS NOT NULL
-            AND EXISTS (
-              SELECT 1 FROM package_subscriptions ps
-              WHERE ps.id = CareTaskAssignment.packageSubscriptionId
-                AND ps.status = 'ACTIVE'
-                AND ps.isDeleted = false
-                AND (ps.endDate IS NULL OR DATE(ps.endDate) >= CURRENT_DATE)
+    if (!wantsStopped) {
+      andConditions.push(
+        Sequelize.literal(`
+          (
+            CareTaskAssignment.source != 'PACKAGE'
+            OR (
+              CareTaskAssignment.packageSubscriptionId IS NOT NULL
+              AND EXISTS (
+                SELECT 1 FROM package_subscriptions ps
+                WHERE ps.id = CareTaskAssignment.packageSubscriptionId
+                  AND ps.status = 'ACTIVE'
+                  AND ps.isDeleted = false
+                  AND (ps.endDate IS NULL OR DATE(ps.endDate) >= CURRENT_DATE)
+              )
             )
           )
-        )
-      `),
-    )
+        `),
+      )
+    }
 
     const where = { [Op.and]: andConditions }
 
@@ -532,6 +547,7 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
         'status',
         'customInstructions',
         'isStopped',
+        'stoppedAt',
         'completionCount',
         'completedAt',
         'nurseId',
@@ -699,7 +715,7 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
     const enrichedAssignments = assignments
       .filter((a) => {
         // If it's a package task, double-check that its package subscription is currently active
-        if (a.source === 'PACKAGE') {
+        if (a.source === 'PACKAGE' && !wantsStopped) {
           if (!a.packageSubscription || a.packageSubscription.status !== SubscriptionStatus.ACTIVE) {
             return false
           }
@@ -747,9 +763,11 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
       endDate: string | Date | null
       durationMinutes: number
       status: string
+      stoppedAt: string | Date | null
       isStopped: boolean
       source: string
       rawAssignment: Record<string, unknown>
+      availability: Availability | null
     }
 
     interface GroupedCareAssignment {
@@ -798,6 +816,10 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
       slots: AssignmentSlotData[]
       totalSlots?: number | undefined
     }
+
+    const availabilityContext = await loadAvailability(
+      (enrichedAssignments as Array<Record<string, unknown>>).map((a) => String(a.residentId || '')),
+    )
 
     // Build grouped tasks structure with ONLY usable keys for FE
     const groupMap = new Map<string, GroupedCareAssignment>()
@@ -911,7 +933,19 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
       const slotTime = String(item.time || '12:00 PM')
       const existingSlotIndex = group.slots.findIndex((s: AssignmentSlotData) => s.time === slotTime)
 
+      const availability = careTaskAvailability(
+        availabilityContext,
+        {
+          id: String(item.id || ''),
+          residentId: resId,
+          familyMemberId: (item.familyMemberId as string | null) || null,
+          packageSubscriptionId: (item.packageSubscriptionId as string | null) || null,
+        },
+        dueMoment(todayYmdLocal(), slotTime),
+      )
+
       const slotData: AssignmentSlotData = {
+        availability,
         id: String(item.id || ''),
         time: slotTime,
         frequency: Number(item.frequency || 1),
@@ -920,6 +954,7 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
         durationMinutes: Number(item.durationMinutes || 15),
         status: String(item.status || 'ACTIVE'),
         isStopped: Boolean(item.isStopped),
+        stoppedAt: (item.stoppedAt as string | Date | null | undefined) ?? null,
         source: String(item.source || 'ADDON'),
         rawAssignment: {
           id: item.id,
@@ -962,7 +997,7 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
 
       if (existingSlotIndex >= 0) {
         const existingSlot = group.slots[existingSlotIndex]
-        if (existingSlot && item.source === 'PACKAGE' && existingSlot.source !== 'PACKAGE') {
+        if (existingSlot && prefersSlot(slotData, existingSlot)) {
           group.slots[existingSlotIndex] = slotData
         }
       } else {
@@ -979,7 +1014,7 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
     })
 
     const pendingGrouped = isPending
-      ? partitionGroupedCareTasksByOverdue(groupedAssignments, false)
+      ? actionableFirst(partitionGroupedCareTasksByOverdue(groupedAssignments, false))
       : groupedAssignments
     const overdueGrouped = isPending ? partitionGroupedCareTasksByOverdue(groupedAssignments, true) : []
 
@@ -991,7 +1026,7 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
         ? {
             overdueGrouped,
             counts: {
-              pending: pendingGrouped.length,
+              pending: pendingGrouped.filter(isActionableGroup).length,
               overdue: overdueGrouped.length,
             },
           }
@@ -1406,6 +1441,16 @@ export async function completeCareTask(req: Request, res: Response): Promise<voi
 
     if (assignment.isStopped || assignment.status === 'STOPPED' || assignment.status === 'CANCELLED') {
       res.status(400).json({ success: false, message: 'Cannot complete a stopped or cancelled care task assignment' })
+      return
+    }
+
+    const unavailable = careTaskAvailability(
+      await loadAvailability([assignment.residentId]),
+      assignment,
+      dueMoment(todayYmdLocal(), assignment.time),
+    )
+    if (unavailable) {
+      res.status(409).json({ success: false, message: unavailableMessage(unavailable, 'task') })
       return
     }
 

@@ -26,6 +26,8 @@ import {
   unitOf,
 } from '../../services/amenityBooking.service.js'
 import { HttpError } from '../../middlewares/error/http-error.js'
+import { getAmenityBookingHistory as loadBookingHistory } from '../../services/amenityBookingHistory.service.js'
+import { amenityBookingHistoryQuerySchema } from '../../validations/amenitySlot.validation.js'
 import { AmenityBookingUnit } from '../../models/amenitySlotConfig.model.js'
 import { resolveNotificationActor } from '../../services/notifications/notificationAudience.service.js'
 import { publishAmenitySlotBookedNotificationSafe } from '../../services/notifications/amenitySlotNotification.service.js'
@@ -946,5 +948,43 @@ export const unblockAmenitySlot = async (req: AuthenticatedRequest, res: Respons
     await transaction.rollback()
     console.error('Unblock Amenity Slot Error:', error)
     return sendError(res, 'Failed to unblock slot', 500)
+  }
+}
+
+/**
+ * GET /location/:locationId/amenities/bookings (all amenities)
+ * GET /location/:locationId/amenities/:amenityId/bookings (one amenity)
+ * ?from&to (YYYY-MM-DD) [&status=UPCOMING|COMPLETED|CANCELLED] [&search] [&page] [&pageSize]
+ */
+export const getAmenityBookingHistory = async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const locationId = req.params.locationId as string
+    const amenityId = (req.params.amenityId as string | undefined) ?? null
+    const parsed = amenityBookingHistoryQuerySchema.safeParse(req.query)
+    if (!parsed.success) return sendError(res, parsed.error.issues[0]?.message || 'Invalid filters', 400)
+
+    if (amenityId) {
+      const context = await PropertyAmenity.findOne({
+        where: { propertyId: locationId, amenityId, isDeleted: false },
+        include: [{ model: Amenity, as: 'amenity', attributes: ['id', 'name'], required: true }],
+      })
+      if (!context) return sendError(res, 'Amenity not found for this property', 404)
+    }
+
+    const q = parsed.data
+    const data = await loadBookingHistory({
+      locationId,
+      amenityId,
+      from: q.from,
+      to: q.to,
+      status: q.status ?? null,
+      search: q.search || null,
+      page: q.page,
+      pageSize: q.pageSize,
+    })
+    return res.status(200).json({ success: true, data })
+  } catch (error) {
+    console.error('Get Amenity Booking History Error:', error)
+    return sendError(res, 'Failed to load booking history', 500)
   }
 }

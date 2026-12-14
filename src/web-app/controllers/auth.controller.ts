@@ -146,13 +146,10 @@ export async function login(req: Request, res: Response): Promise<void> {
     })
 
     const platformAccess = computePlatformAccess({
-      userId: user.id,
       email: user.email,
-      username: user.username,
       activeRoles: authCtx.roles,
       isSuperAdmin: authCtx.isSuperAdmin,
       isCrmUserFlag: user.isCrmUser,
-      crmRoleFallback: user.crmRole,
       crmAccess,
       requestOrigin: req.headers.origin,
     })
@@ -207,7 +204,8 @@ export async function login(req: Request, res: Response): Promise<void> {
           permissions: authCtx.permissions,
           scopes: authCtx.scopes,
           isCrmUser: user.isCrmUser,
-          crmRole: user.crmRole,
+          crmRole: platformAccess.crmRole,
+          crmJobCategoryCode: user.crmJobCategoryCode,
           platformAccess,
           department: primaryDept
             ? {
@@ -271,13 +269,10 @@ export async function getMe(req: AuthenticatedRequest, res: Response): Promise<v
       username: user.username,
     })
     const platformAccess = computePlatformAccess({
-      userId: user.id,
       email: user.email,
-      username: user.username,
       activeRoles: authCtx.roles,
       isSuperAdmin: authCtx.isSuperAdmin,
       isCrmUserFlag: user.isCrmUser,
-      crmRoleFallback: user.crmRole,
       crmAccess,
     })
 
@@ -303,7 +298,8 @@ export async function getMe(req: AuthenticatedRequest, res: Response): Promise<v
         permissions: authCtx.permissions,
         scopes: authCtx.scopes,
         isCrmUser: user.isCrmUser,
-        crmRole: user.crmRole,
+        crmRole: platformAccess.crmRole,
+        crmJobCategoryCode: user.crmJobCategoryCode,
         platformAccess,
         department: primaryDept
           ? {

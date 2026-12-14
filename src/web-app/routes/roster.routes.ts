@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { authenticate } from '../../middlewares/authenticate.js'
 import { authorizeResource } from '../../middlewares/authorizeResource.js'
 import { getEmployeeCareTeam, updateEmployeeCareTeam } from '../controllers/employeeCareTeam.controller.js'
+import { getEmployeeBusyElsewhere } from '../controllers/employeeAvailability.controller.js'
 import { validateBody } from '../../middlewares/validate/index.js'
 import {
   bulkCreateEmployeeShiftSchema,
@@ -112,6 +113,12 @@ shiftRosterRouter.use(authenticate)
 
 // Manage residents (nurses & in-house doctors): the employee's care team.
 shiftRosterRouter.get('/employees/:employeeId/care-team', authorizeResource('ROSTER', 'view'), getEmployeeCareTeam)
+// Times this employee is on duty at other properties (no details).
+shiftRosterRouter.get(
+  '/employees/:employeeId/busy-elsewhere',
+  authorizeResource('ROSTER', 'view'),
+  getEmployeeBusyElsewhere,
+)
 shiftRosterRouter.put('/employees/:employeeId/care-team', authorizeResource('ROSTER', 'update'), updateEmployeeCareTeam)
 
 shiftRosterRouter.post('/area', validateBody(createRosterAreaSchema), createArea)

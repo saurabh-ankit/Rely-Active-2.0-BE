@@ -258,7 +258,8 @@ export async function getAssignableEmployees(req: Request, res: Response): Promi
       for (const u of allUsers) addUser(u)
     }
 
-    const shiftByEmployee = await getShiftInfoForEmployees(Array.from(userMap.keys()), locId)
+    // On duty for this ticket's department (shifts limited to another role don't count).
+    const shiftByEmployee = await getShiftInfoForEmployees(Array.from(userMap.keys()), locId, departmentId || null)
 
     const employeesWithMetrics = await Promise.all(
       Array.from(userMap.values()).map(async (u) => {

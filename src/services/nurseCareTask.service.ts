@@ -30,8 +30,18 @@ import {
   formatCareTaskExtraTimeLabel,
   isCareTaskSlotOverdue,
   partitionGroupedCareTasksByOverdue,
+  actionableFirst,
+  isActionableGroup,
+  prefersSlot,
 } from '../utils/careTaskOverdue.util.js'
 import { syncPackageTasksForResidents } from '../web-app/controllers/careTaskAssignment.controller.js'
+import {
+  careTaskAvailability,
+  dueMoment,
+  loadAvailability,
+  nurseTaskAvailability,
+  type Availability,
+} from './residentAvailability.service.js'
 
 /** The family member a task is for (null = the resident), for the nurse's patient label. */
 const familyMemberInclude = {
@@ -84,6 +94,7 @@ interface AssignmentSlotData {
   completedAt?: Date | string | null
   customInstructions?: string | null
   rawAssignment: Record<string, unknown>
+  availability: Availability | null
 }
 
 interface GroupedCareAssignment {
@@ -427,6 +438,7 @@ export async function listNurseCareTasks(params: {
     // Group assignments by resident & task
     const groupMap = new Map<string, GroupedCareAssignment>()
 
+    const availabilityContext = await loadAvailability(effectiveAssignments.map((a) => a.residentId))
     for (const a of effectiveAssignments) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const json = typeof a.toJSON === 'function' ? a.toJSON() : (a as any)
@@ -549,6 +561,11 @@ export async function listNurseCareTasks(params: {
       }
 
       const slotTime = String(json.time || '12:00 PM')
+      const availability = nurseTaskAvailability(
+        availabilityContext,
+        json,
+        careTaskAvailability(availabilityContext, json, dueMoment(targetDateStr, slotTime)),
+      )
       const existingSlotIdx = group.slots.findIndex((s) => s.time === slotTime)
 
       const slotData: AssignmentSlotData = {
@@ -565,10 +582,11 @@ export async function listNurseCareTasks(params: {
         completedAt: json.completedAt || null,
         customInstructions: json.customInstructions || null,
         rawAssignment: json,
+        availability,
       }
 
       if (existingSlotIdx >= 0) {
-        if (json.source === 'PACKAGE' && group.slots[existingSlotIdx]?.source !== 'PACKAGE') {
+        if (prefersSlot(slotData, group.slots[existingSlotIdx]!)) {
           group.slots[existingSlotIdx] = slotData
         }
       } else {
@@ -584,13 +602,13 @@ export async function listNurseCareTasks(params: {
         return group
       })
 
-    const pendingGrouped = partitionGroupedCareTasksByOverdue(groupedAssignments, false)
+    const pendingGrouped = actionableFirst(partitionGroupedCareTasksByOverdue(groupedAssignments, false))
     const overdueGrouped = partitionGroupedCareTasksByOverdue(groupedAssignments, true)
     const data = activeTab === 'OVERDUE' ? overdueGrouped : pendingGrouped
 
     return {
       counts: {
-        pending: pendingGrouped.length,
+        pending: pendingGrouped.filter(isActionableGroup).length,
         completed: completedCount,
         overdue: overdueGrouped.length,
       },
@@ -786,7 +804,7 @@ export async function listNurseCareTasks(params: {
   // Build pending groups (shift-filtered) so badge counts split pending vs overdue.
   const pendingForCount = await CareTaskAssignment.findAll({
     where: { [Op.and]: pendingAndConditions },
-    attributes: ['id', 'residentId', 'familyMemberId', 'taskId', 'time', 'durationMinutes'],
+    attributes: ['id', 'residentId', 'familyMemberId', 'taskId', 'time', 'durationMinutes', 'packageSubscriptionId'],
     include: [
       {
         model: Resident,
@@ -812,6 +830,7 @@ export async function listNurseCareTasks(params: {
     ],
   })
 
+  const countAvailability = await loadAvailability(pendingForCount.map((a) => a.residentId))
   const pendingGroupKeys = new Set<string>()
   const overdueGroupKeys = new Set<string>()
   for (const a of pendingForCount) {
@@ -827,6 +846,9 @@ export async function listNurseCareTasks(params: {
           doesResidentMatchShiftScope(json.resident, s) && isTimeInShiftWindow(taskTime, s.startMinutes, s.endMinutes),
       )
     if (!inShift) continue
+    // Paused or hospitalized work is listed, but it isn't counted as something to do.
+    const own = careTaskAvailability(countAvailability, json, dueMoment(targetDateStr, taskTime || '12:00 PM'))
+    if (nurseTaskAvailability(countAvailability, json, own)) continue
 
     const slotTime = taskTime || '12:00 PM'
     const groupKey = `${json.residentId}_${json.familyMemberId || ''}_${json.taskId}`

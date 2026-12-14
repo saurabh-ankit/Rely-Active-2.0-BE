@@ -1,3 +1,4 @@
+import { assertNurseCanAct } from '../../../services/residentAvailability.service.js'
 import { familyMemberOf } from '../../../utils/clinicalSubject.util.js'
 import type { Response } from 'express'
 import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
@@ -50,6 +51,7 @@ export async function addNurseResidentVital(req: AuthenticatedRequest, res: Resp
       res.status(access.status).json({ success: false, message: access.message })
       return
     }
+    await assertNurseCanAct({ residentId, familyMemberId: familyMemberOf(res) })
 
     const data = await createResidentVital({
       residentId,
@@ -79,6 +81,7 @@ export async function addNurseResidentFluidBalance(req: AuthenticatedRequest, re
       res.status(access.status).json({ success: false, message: access.message })
       return
     }
+    await assertNurseCanAct({ residentId, familyMemberId: familyMemberOf(res) })
 
     const data = await createResidentFluidBalance({
       residentId,
@@ -181,6 +184,7 @@ export async function addNurseResidentIncident(req: AuthenticatedRequest, res: R
       res.status(access.status).json({ success: false, message: access.message })
       return
     }
+    await assertNurseCanAct({ residentId, familyMemberId: familyMemberOf(res) })
 
     const files = req.files as { [fieldname: string]: Express.Multer.File[] } | undefined
     const photos = files?.photos ?? []
@@ -248,6 +252,7 @@ export async function updateNurseIncidentSopStep(req: AuthenticatedRequest, res:
       res.status(access.status).json({ success: false, message: access.message })
       return
     }
+    await assertNurseCanAct({ residentId, familyMemberId: familyMemberOf(res) })
 
     const data = await updateIncidentSopStep({
       residentId,

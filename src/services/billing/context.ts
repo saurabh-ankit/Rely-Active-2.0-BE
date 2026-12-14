@@ -14,6 +14,7 @@ import {
 import type { InvoiceBillTo } from '../../models/invoice.model.js'
 import { addDays, localDay, toDay } from '../../utils/billing/dates.js'
 import type { ServiceLine, UnitBillingContext } from './types.js'
+import { loadPauses } from './pauses.js'
 
 export class BillingError extends Error {
   constructor(
@@ -172,7 +173,10 @@ export async function loadUnitContext(unitId: string): Promise<UnitBillingContex
   const starts = await residentStartDays(residents)
   const earliest = (days: (string | null | undefined)[]) => days.filter((d): d is string => !!d).sort()[0] ?? null
 
+  const pauses = await loadPauses(residentIds)
+
   return {
+    pauses,
     unitId,
     unitNumber: unit.unit_number,
     propertyId,

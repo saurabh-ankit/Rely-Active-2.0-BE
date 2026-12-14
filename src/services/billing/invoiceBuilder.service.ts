@@ -31,6 +31,8 @@ import {
   resolveBillTo,
   residentName,
 } from './context.js'
+import { PAUSABLE_RECURRING, PAUSE_REFUND, chargesOfLines, pauseRefundLines, refundKey } from './pauseRefunds.js'
+import type { PackageCharge, RefundedAmounts } from './pauseRefunds.js'
 import { RECURRING_SOURCES } from './sources/recurring.sources.js'
 import { getTaxConfig } from './tax.service.js'
 import { USAGE_SOURCES } from './sources/usage.sources.js'
@@ -256,6 +258,22 @@ async function recurringLines(ctx: UnitBillingContext, mode: BillingMode, start:
 }
 
 /**
+ * Paused days of the packages on a CUSTOM bill, taken off on that same bill. (A MONTHLY bill is made
+ * in advance, so its paused days come back on a later one — see packagePauseRefunds.)
+ */
+function ownPauseRefunds(
+  ctx: UnitBillingContext,
+  lines: ServiceLine[],
+  itemsBySource: Map<RecurringSource, RecurringItem[]>,
+): ServiceLine[] {
+  const items = new Map<string, RecurringItem>()
+  for (const [source, list] of itemsBySource) {
+    for (const item of list) items.set(`${source.serviceType}:${item.sourceId}`, item)
+  }
+  return pauseRefundLines({ charges: chargesOfLines(lines), refunded: new Map(), pauses: ctx.pauses, items })
+}
+
+/**
  * Package adjustment (Assist MONTHLY reconciliation): for the previous invoice's period,
  * compare what each care / food package actually cost (days active × daily rate) with
  * what was billed for that period, and add the difference as a charge or refund.
@@ -281,6 +299,8 @@ async function adjustmentLines(
       sourceId: { [Op.ne]: null },
       serviceStartDate: { [Op.gte]: pFrom },
       serviceEndDate: { [Op.lte]: pTo },
+      // Pause refunds are reconciled on their own: counting them here would charge them back.
+      [Op.or]: [{ adjustmentReason: null }, { adjustmentReason: { [Op.ne]: PAUSE_REFUND } }],
     },
     attributes: ['serviceType', 'sourceId', 'total', 'name', 'residentId'],
     transaction: transaction ?? null,
@@ -342,6 +362,144 @@ async function adjustmentLines(
     }
   }
   return lines
+}
+
+/**
+ * Pause refunds for care / food packages: every month already billed (and any previous month first
+ * charged on this bill) is checked, so a late pause or a refund line left off a bill is not lost.
+ */
+async function packagePauseRefunds(
+  ctx: UnitBillingContext,
+  invoices: Invoice[],
+  start: string,
+  itemsBySource: Map<RecurringSource, RecurringItem[]>,
+  adjustments: ServiceLine[],
+  transaction?: Transaction,
+): Promise<ServiceLine[]> {
+  if (!ctx.pauses.size) return []
+  const types = Object.keys(PAUSABLE_RECURRING) as ServiceType[]
+  const rows = invoices.length
+    ? await ServicesInvoice.findAll({
+        where: {
+          invoiceId: invoices.map((inv) => inv.id),
+          isDeleted: false,
+          sourceId: { [Op.ne]: null },
+          [Op.or]: [{ serviceType: types }, { serviceType: ServiceType.CREDIT_FORWARD }],
+        },
+        transaction: transaction ?? null,
+      })
+    : []
+
+  // Each bill's discount applies to its charges only, not to the refunds and credit on it.
+  const reductions = new Map<string, number>()
+  for (const row of rows) {
+    if (row.adjustmentReason !== PAUSE_REFUND && row.serviceType !== ServiceType.CREDIT_FORWARD) continue
+    reductions.set(row.invoiceId, (reductions.get(row.invoiceId) ?? 0) + Number(row.total))
+  }
+  const discountRatios = new Map(
+    invoices.map((inv) => {
+      const base = Number(inv.subtotal) - (reductions.get(inv.id) ?? 0)
+      return [inv.id, base > 0 ? Math.min(1, Number(inv.discount) / base) : 0]
+    }),
+  )
+
+  const charges: PackageCharge[] = []
+  const refunded: RefundedAmounts = new Map()
+  for (const row of rows) {
+    if (row.serviceType === ServiceType.CREDIT_FORWARD) continue
+    const from = String(row.serviceStartDate ?? '')
+    const to = String(row.serviceEndDate ?? '')
+    if (!from || !to) continue
+    if (row.adjustmentReason === PAUSE_REFUND) {
+      const key = refundKey(row.serviceType, row.sourceId as string, from)
+      refunded.set(key, (refunded.get(key) ?? 0) - Number(row.total))
+      continue
+    }
+    // Package adjustments cover a whole period; only a first (late) charge stands for billed days.
+    if (row.isAdjustment && / – adjustment \(/.test(row.name)) continue
+    if (from.slice(0, 7) >= start.slice(0, 7)) continue
+    charges.push({
+      serviceType: row.serviceType,
+      sourceId: row.sourceId as string,
+      name: row.name,
+      residentId: row.residentId,
+      familyMemberId: row.familyMemberId,
+      from,
+      to,
+      total: Number(row.total),
+      discountRatio: discountRatios.get(row.invoiceId) ?? 0,
+    })
+  }
+  // A previous month charged for the first time on this bill is netted on the same bill.
+  for (const line of adjustments) {
+    if (line.total <= 0 || / – adjustment \(/.test(line.name)) continue
+    const items = [...itemsBySource].find(([s]) => s.serviceType === line.serviceType)?.[1] ?? []
+    const item = items.find((i) => i.sourceId === line.sourceId)
+    const billed = item ? activeCost(item, line.serviceStartDate, line.serviceEndDate) : null
+    if (!billed) continue
+    charges.push({
+      serviceType: line.serviceType,
+      sourceId: line.sourceId,
+      name: line.name,
+      residentId: line.residentId,
+      familyMemberId: line.familyMemberId,
+      from: billed.from,
+      to: billed.to,
+      total: line.total,
+      discountRatio: 0,
+    })
+  }
+
+  const items = new Map<string, RecurringItem>()
+  for (const [source, list] of itemsBySource) {
+    for (const item of list) items.set(`${source.serviceType}:${item.sourceId}`, item)
+  }
+  return pauseRefundLines({ charges, refunded, pauses: ctx.pauses, items })
+}
+
+/**
+ * Credit of earlier bills (refunds larger than their charges) that no bill has applied yet. It goes
+ * in before GST; whatever this bill cannot absorb becomes its own credit.
+ */
+async function creditLines(invoices: Invoice[], start: string, transaction?: Transaction): Promise<ServiceLine[]> {
+  const sources = invoices.filter((inv) => Number(inv.creditAmount) > 0 && String(inv.endDate) < start)
+  if (!sources.length) return []
+  const used = await ServicesInvoice.findAll({
+    where: {
+      invoiceId: invoices.map((inv) => inv.id),
+      isDeleted: false,
+      serviceType: ServiceType.CREDIT_FORWARD,
+    },
+    attributes: ['sourceId'],
+    transaction: transaction ?? null,
+  })
+  const usedIds = new Set(used.map((r) => r.sourceId))
+  return sources
+    .filter((inv) => !usedIds.has(inv.id))
+    .map((inv) => {
+      const amount = roundMoney(Number(inv.creditAmount))
+      return {
+        id: `${ServiceType.CREDIT_FORWARD}:${inv.id}`,
+        serviceType: ServiceType.CREDIT_FORWARD,
+        type: ServiceType.CREDIT_FORWARD,
+        name: `Credit from ${inv.invoiceNumber}`,
+        description: `Unused refund of ${inv.invoiceNumber} (${inv.startDate} to ${inv.endDate})`,
+        quantity: 1,
+        price: -amount,
+        total: -amount,
+        residentId: null,
+        familyMemberId: null,
+        consumerType: null,
+        consumerName: null,
+        sourceId: inv.id,
+        serviceStartDate: String(inv.startDate),
+        serviceEndDate: String(inv.endDate),
+        date: String(inv.startDate),
+        isAdjustment: false,
+        fromUnitId: null,
+        fromUnitNumber: null,
+      }
+    })
 }
 
 /**
@@ -505,12 +663,17 @@ export async function buildInvoicePreview(opts: BuildOptions): Promise<InvoicePr
     opts.billingMode === BillingMode.MONTHLY
       ? await adjustmentLines(ctx, invoices, start, itemsBySource, opts.transaction)
       : []
+  const monthly = opts.billingMode === BillingMode.MONTHLY
+  const pauseRefunds = monthly
+    ? await packagePauseRefunds(ctx, invoices, start, itemsBySource, adjustments, opts.transaction)
+    : ownPauseRefunds(ctx, recurring, itemsBySource)
+  const credits = monthly ? await creditLines(invoices, start, opts.transaction) : []
   const servicesPeriod = usageWindow(ctx, invoices, opts.billingMode, start, end)
   const usage = servicesPeriod
     ? await usageLines(ctx, servicesPeriod.from, servicesPeriod.to, opts.excludeInvoiceId, opts.transaction)
     : []
 
-  const services = (await labelOldFlats(ctx, [...recurring, ...adjustments, ...usage]))
+  const services = (await labelOldFlats(ctx, [...recurring, ...adjustments, ...pauseRefunds, ...usage, ...credits]))
     .map((s) => ({ ...s, ...describeConsumer(ctx, s.residentId, s.familyMemberId) }))
     .sort(
       (a, b) =>
@@ -608,7 +771,11 @@ export async function getUnbilledForResident(unitId: string, residentId: string,
   const ctx = await loadUnitContext(unitId)
   const invoices = await unitInvoices(unitId, undefined)
   const next = nextBillableStart(invoices, ctx)
-  const recurring = next <= upTo ? (await recurringLines(ctx, BillingMode.CUSTOM, next, upTo)).lines : []
+  let recurring: ServiceLine[] = []
+  if (next <= upTo) {
+    const { lines, itemsBySource } = await recurringLines(ctx, BillingMode.CUSTOM, next, upTo)
+    recurring = [...lines, ...ownPauseRefunds(ctx, lines, itemsBySource)]
+  }
   const usage = ctx.usageFromDate && ctx.usageFromDate <= upTo ? await usageLines(ctx, ctx.usageFromDate, upTo) : []
   const lines = (await labelOldFlats(ctx, [...recurring, ...usage]))
     .filter((l) => l.residentId === residentId)

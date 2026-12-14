@@ -2,6 +2,8 @@ import { Router } from 'express'
 import { authenticate } from '../../middlewares/authenticate.js'
 import { validateBody, validateParams, validateQuery } from '../../middlewares/validate/index.js'
 import {
+  amenityBookingHistoryParamsSchema,
+  amenityBookingHistoryQuerySchema,
   amenitySlotBlockParamsSchema,
   amenitySlotBookingParamsSchema,
   amenitySlotParamsSchema,
@@ -15,6 +17,7 @@ import {
   cancelAmenitySlotBooking,
   createAmenitySlotBooking,
   getAmenityBookablePeople,
+  getAmenityBookingHistory,
   getAmenitySlotConfig,
   getAmenitySlotsForDate,
   unblockAmenitySlot,
@@ -24,6 +27,20 @@ import {
 const router = Router({ mergeParams: true })
 
 router.use(authenticate)
+
+// Booking history: all amenities at the property, or one.
+router.get(
+  '/bookings',
+  validateParams(amenityBookingHistoryParamsSchema),
+  validateQuery(amenityBookingHistoryQuerySchema),
+  getAmenityBookingHistory,
+)
+router.get(
+  '/:amenityId/bookings',
+  validateParams(amenitySlotParamsSchema),
+  validateQuery(amenityBookingHistoryQuerySchema),
+  getAmenityBookingHistory,
+)
 
 router.get('/:amenityId/slot-config', validateParams(amenitySlotParamsSchema), getAmenitySlotConfig)
 router.put(

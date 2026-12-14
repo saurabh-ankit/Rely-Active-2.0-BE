@@ -1,3 +1,4 @@
+import { subjectWhere } from '../utils/clinicalSubject.util.js'
 import { Op, type Includeable, type Transaction, type WhereOptions } from 'sequelize'
 import {
   Consultant,
@@ -53,10 +54,7 @@ export interface ClinicalSubject {
   familyMemberId: string | null
 }
 
-/** Where clause for one person's clinical rows (`familyMemberId: null` matches the resident only). */
-export function subjectWhere(residentId: string, familyMemberId?: string | null) {
-  return { residentId, familyMemberId: familyMemberId ?? null }
-}
+export { subjectWhere }
 
 /**
  * Resident a web clinical write applies to; rows inherit the resident's location.

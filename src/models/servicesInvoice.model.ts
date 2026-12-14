@@ -30,6 +30,8 @@ export interface ServicesInvoiceAttributes extends BaseAttributes {
   serviceEndDate?: string | null
   /** Reconciliation line for a previous period (package adjustment). */
   isAdjustment?: boolean
+  /** Why it is an adjustment, when it matters: PAUSE_REFUND. */
+  adjustmentReason?: string | null
   /** Old flat this line was used in, when carried over after the resident moved. */
   fromUnitId?: string | null
   isDeleted?: boolean
@@ -47,6 +49,7 @@ export type ServicesInvoiceCreationAttributes = Optional<
   | 'serviceStartDate'
   | 'serviceEndDate'
   | 'isAdjustment'
+  | 'adjustmentReason'
   | 'fromUnitId'
   | 'isDeleted'
   | 'createdBy'
@@ -74,6 +77,7 @@ export class ServicesInvoice
   declare serviceStartDate: string | null
   declare serviceEndDate: string | null
   declare isAdjustment: boolean
+  declare adjustmentReason: string | null
   declare fromUnitId: string | null
   declare isDeleted: boolean
 
@@ -109,6 +113,7 @@ ServicesInvoice.init(
     serviceStartDate: { type: DataTypes.DATEONLY, allowNull: true },
     serviceEndDate: { type: DataTypes.DATEONLY, allowNull: true },
     isAdjustment: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+    adjustmentReason: { type: DataTypes.STRING(20), allowNull: true },
     fromUnitId: { type: DataTypes.UUID, allowNull: true, comment: 'FK -> property_units.id (old flat)' },
     isDeleted: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
   },

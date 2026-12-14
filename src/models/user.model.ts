@@ -14,8 +14,8 @@ export interface UserAttributes extends BaseAttributes {
   status: UserStatus
   lastLogin?: Date | null
   isCrmUser?: boolean
-  crmRole?: string | null
-  crmReportingToId?: string | null
+  crmJobCategoryCode?: string | null
+  crmReportingToEmail?: string | null
   sourceSystem?: string
   isActive?: boolean
   isDeleted?: boolean
@@ -33,8 +33,8 @@ export type UserCreationAttributes = Optional<
   | 'status'
   | 'lastLogin'
   | 'isCrmUser'
-  | 'crmRole'
-  | 'crmReportingToId'
+  | 'crmJobCategoryCode'
+  | 'crmReportingToEmail'
   | 'sourceSystem'
   | 'isActive'
   | 'isDeleted'
@@ -57,8 +57,10 @@ export class User extends BaseModel<UserAttributes, UserCreationAttributes> impl
   declare status: UserStatus
   declare lastLogin: Date | null
   declare isCrmUser: boolean
-  declare crmRole: string | null
-  declare crmReportingToId: string | null
+  /** CRM job category code (from the CRM API); Rely CRM stores the matching role id. */
+  declare crmJobCategoryCode: string | null
+  /** Email of the CRM reporting manager; Rely CRM stores the manager's user id. */
+  declare crmReportingToEmail: string | null
   declare sourceSystem: string
   declare isActive: boolean
   declare isDeleted: boolean
@@ -109,12 +111,12 @@ User.init(
       allowNull: false,
       defaultValue: false,
     },
-    crmRole: {
-      type: DataTypes.STRING(100),
+    crmJobCategoryCode: {
+      type: DataTypes.STRING(50),
       allowNull: true,
     },
-    crmReportingToId: {
-      type: DataTypes.STRING(36),
+    crmReportingToEmail: {
+      type: DataTypes.STRING(255),
       allowNull: true,
     },
     sourceSystem: {

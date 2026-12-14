@@ -1,3 +1,4 @@
+import { toggleFoodPackagePause } from '../../services/residentServicePause.service.js'
 import { Request, Response } from 'express'
 import sequelize from '../../config/db/index.js'
 import {
@@ -32,6 +33,7 @@ import { AuthenticatedRequest } from '../../middlewares/authenticate.js'
 import { uploadFileToS3, uploadBase64ToS3 } from '../../middlewares/s3/index.js'
 import { FnbMenuStatus, FnbSubscriptionStatus, FnbDietaryType } from '../../enums/fnb.enum.js'
 import { Op } from 'sequelize'
+import { todayYmdLocal } from '../../utils/roster.util.js'
 import { deliveryUnitInclude, showDeliveryUnit } from '../../utils/fnbDeliveryUnit.util.js'
 
 // ─── From dish.controller.ts ───────────────────────────────────────────
@@ -1760,6 +1762,12 @@ export async function getResidentOrdersForProperty(req: Request, res: Response):
           attributes: ['id', 'name'],
         },
         {
+          model: FnbPropertyMealSlot,
+          as: 'propertyMealSlot',
+          attributes: ['id', 'startTime', 'endTime'],
+          include: [{ model: FnbGlobalMealSlot, as: 'globalMealSlot', attributes: ['id', 'name'] }],
+        },
+        {
           model: FnbResidentOrderDetail,
           as: 'details',
           include: [
@@ -1800,6 +1808,11 @@ export async function getResidentOrdersForProperty(req: Request, res: Response):
       order: [['createdAt', 'DESC']],
     })
     orders.forEach(showDeliveryUnit)
+    // mealSlotId holds the property slot id: name the slot through it when the global lookup misses
+    for (const o of orders) {
+      const viaProperty = (o.get('propertyMealSlot') as FnbPropertyMealSlot | null)?.get('globalMealSlot')
+      if (!o.get('globalMealSlot') && viaProperty) o.setDataValue('globalMealSlot' as never, viaProperty as never)
+    }
 
     // Filter by search query if provided (searching resident name, unit number, block, floor, or order ID)
     let filteredOrders = orders
@@ -2113,7 +2126,16 @@ export async function getResidentPackage(req: Request, res: Response): Promise<v
           { familyMemberId: residentId },
           ...(fmIds.length > 0 ? [{ familyMemberId: fmIds }] : []),
         ],
-        status: [FnbSubscriptionStatus.ACTIVE, FnbSubscriptionStatus.PAUSED, 'active', 'ACTIVE', 'paused', 'PAUSED'],
+        status: [
+          FnbSubscriptionStatus.ACTIVE,
+          FnbSubscriptionStatus.PAUSED,
+          'active',
+          'ACTIVE',
+          'paused',
+          'PAUSED',
+          // The resident screen also shows the plans a recorded death ended.
+          ...(req.query.includeCancelled === 'true' ? [FnbSubscriptionStatus.CANCELLED] : []),
+        ],
       },
       include: [
         {
@@ -2208,7 +2230,7 @@ export async function assignResidentPackage(req: AuthenticatedRequest, res: Resp
     }
 
     const createdSubscriptions: FnbResidentPackage[] = []
-    const todayStr: string = new Date().toISOString().split('T')[0] as string
+    const todayStr = todayYmdLocal()
 
     for (const sub of subList) {
       const famId = sub.familyMemberId || (sub as unknown as Record<string, string>).family_member_id || null
@@ -2343,13 +2365,7 @@ export async function togglePauseResidentPackage(req: AuthenticatedRequest, res:
       return
     }
 
-    const newStatus =
-      subscription.status === FnbSubscriptionStatus.ACTIVE ? FnbSubscriptionStatus.PAUSED : FnbSubscriptionStatus.ACTIVE
-
-    await subscription.update({
-      status: newStatus,
-      updatedBy: req.user?.id || null,
-    })
+    const newStatus = await toggleFoodPackagePause(subscription, req.user?.id || null)
 
     res.status(200).json({
       success: true,
@@ -2376,7 +2392,7 @@ export async function changeResidentPackage(req: AuthenticatedRequest, res: Resp
       return
     }
 
-    const todayStr: string = new Date().toISOString().split('T')[0] as string
+    const todayStr = todayYmdLocal()
 
     // 1. Mark existing package subscription as inactive/cancelled and set end date
     await existingSub.update({
@@ -2448,7 +2464,7 @@ export async function changeResidentPackage(req: AuthenticatedRequest, res: Resp
 export async function cancelResidentPackage(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const residentId = req.params.residentId as string
-    const endDateVal: string = new Date().toISOString().split('T')[0] as string
+    const endDateVal = todayYmdLocal()
 
     await FnbResidentPackage.update(
       { status: FnbSubscriptionStatus.CANCELLED, endDate: endDateVal, updatedBy: req.user?.id || null },

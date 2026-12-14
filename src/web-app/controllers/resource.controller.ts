@@ -1,6 +1,6 @@
 import type { Request, Response } from 'express'
 import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
-import { Resource, UserLocationPermission } from '../../models/index.js'
+import { Resource, Role, UserLocation, UserLocationPermission } from '../../models/index.js'
 import sequelize from '../../config/db/index.js'
 import { parentKeyOf } from '../../config/permissions/resourceCatalog.js'
 import { AuthorizationService } from '../../services/authorization.service.js'
@@ -98,6 +98,19 @@ export async function saveUserLocationPermissions(req: Request, res: Response): 
 
     if (!(await isSuperAdmin(req))) {
       res.status(403).json({ success: false, message: 'Only super admins can change permissions' })
+      return
+    }
+
+    // Permissions belong to the Property Admin role: the person must be an admin at this property.
+    const targetRows = (await UserLocation.findAll({
+      where: { userId, isDeleted: false },
+      attributes: ['locId'],
+      include: [{ model: Role, as: 'role', attributes: ['code'] }],
+    })) as Array<UserLocation & { role?: Role | null }>
+    const codeOf = (r: { role?: Role | null }) => (r.role?.code || '').toUpperCase()
+    const targetIsSuperAdmin = targetRows.some((r) => codeOf(r) === 'SUPER_ADMIN')
+    if (!targetIsSuperAdmin && !targetRows.some((r) => r.locId === locationId && codeOf(r) === 'ADMIN')) {
+      res.status(400).json({ success: false, message: 'This person is not a Property Admin at this property.' })
       return
     }
 

@@ -11,6 +11,7 @@ import {
   ServicesInvoice,
   UserDetail,
 } from '../../models/index.js'
+import { PAUSE_REFUND } from './pauseRefunds.js'
 import { allocationInclude, receiptAppliedTo, type AllocationWithInvoice } from './billingQuery.service.js'
 import { roundMoney } from '../../utils/billing/dates.js'
 import { amountInWords, escapeHtml as esc, renderPdf } from '../../utils/billing/pdf.js'
@@ -35,6 +36,7 @@ const SECTION_LABEL: Record<ServiceType, string> = {
   [ServiceType.MISCELLANEOUS_AS_SERVICE]: 'Miscellaneous',
   [ServiceType.MISCELLANEOUS_AT_BILLING]: 'Miscellaneous',
   [ServiceType.CARRY_FORWARD]: 'Previous Pending Invoices',
+  [ServiceType.CREDIT_FORWARD]: 'Credit from Earlier Bills',
 }
 
 const STYLES = `
@@ -170,7 +172,9 @@ function invoiceHtml(
     ...[...grouped].map(([label, amount]) => ({ label: esc(label), amount })),
   ]
 
+  // Refunds and credit point at earlier bills, not at the month whose services are listed.
   const usageDates = others
+    .filter((s) => s.adjustmentReason !== PAUSE_REFUND && s.serviceType !== ServiceType.CREDIT_FORWARD)
     .map((s) => s.serviceStartDate)
     .filter((d): d is string => !!d)
     .sort()
@@ -232,6 +236,11 @@ function invoiceHtml(
           invoice.gstRate !== null
             ? `<tr><td>CGST @ ${Number(invoice.cgstRate)}%</td><td class="r">${money(Number(invoice.cgstAmount))}</td></tr>
                <tr><td>SGST @ ${Number(invoice.sgstRate)}%</td><td class="r">${money(Number(invoice.sgstAmount))}</td></tr>`
+            : ''
+        }
+        ${
+          Number(invoice.creditAmount)
+            ? `<tr><td>Add: Credit carried to next bill</td><td class="r">${money(Number(invoice.creditAmount))}</td></tr>`
             : ''
         }
         ${

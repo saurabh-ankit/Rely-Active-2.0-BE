@@ -8,7 +8,8 @@ export async function getAllRoles(_req: Request, res: Response): Promise<void> {
     const roles = await Role.findAll({
       where: {
         isActive: true,
-        code: { [Op.ne]: 'RESIDENT' },
+        // RESIDENT is not a staff role; MANAGER is retired (employees report to admins).
+        code: { [Op.notIn]: ['RESIDENT', 'MANAGER'] },
       },
       order: [['name', 'ASC']],
     })

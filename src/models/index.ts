@@ -240,6 +240,28 @@ import {
   type ResidentIncidentCreationAttributes,
 } from './residentIncident.model.js'
 import {
+  ResidentHospitalizationCaregiver,
+  type ResidentHospitalizationCaregiverAttributes,
+  type ResidentHospitalizationCaregiverCreationAttributes,
+} from './residentHospitalizationCaregiver.model.js'
+import { ResidentLifeRecord } from './residentLifeRecord.model.js'
+import { assertSubjectAlive } from './deceasedGuard.js'
+import {
+  ResidentInOutLog,
+  type ResidentInOutLogAttributes,
+  type ResidentInOutLogCreationAttributes,
+} from './residentInOutLog.model.js'
+import {
+  ResidentServicePause,
+  type ResidentServicePauseAttributes,
+  type ResidentServicePauseCreationAttributes,
+} from './residentServicePause.model.js'
+import {
+  ResidentHospitalization,
+  type ResidentHospitalizationAttributes,
+  type ResidentHospitalizationCreationAttributes,
+} from './residentHospitalization.model.js'
+import {
   IncidentSopStep,
   type IncidentSopStepAttributes,
   type IncidentSopStepCreationAttributes,
@@ -411,6 +433,27 @@ ResidentFluidBalance.belongsTo(Property, { foreignKey: 'locationId', as: 'locati
 ResidentFluidBalance.belongsTo(User, { foreignKey: 'createdBy', as: 'creator' })
 
 // ── Resident Incident associations ──────────────────────────────────────────
+Resident.hasMany(ResidentServicePause, { foreignKey: 'residentId', as: 'servicePauses' })
+Resident.hasMany(ResidentHospitalization, { foreignKey: 'residentId', as: 'hospitalizations' })
+ResidentServicePause.belongsTo(Resident, { foreignKey: 'residentId', as: 'resident' })
+ResidentServicePause.belongsTo(User, { foreignKey: 'pausedBy', as: 'pausedByUser', constraints: false })
+ResidentServicePause.belongsTo(User, { foreignKey: 'resumedBy', as: 'resumedByUser', constraints: false })
+ResidentInOutLog.belongsTo(User, { foreignKey: 'outBy', as: 'outByUser', constraints: false })
+ResidentInOutLog.belongsTo(User, { foreignKey: 'inBy', as: 'inByUser', constraints: false })
+ResidentHospitalization.belongsTo(Resident, { foreignKey: 'residentId', as: 'resident' })
+ResidentHospitalization.belongsTo(ResidentFamilyMember, {
+  foreignKey: 'familyMemberId',
+  as: 'familyMember',
+  constraints: false,
+})
+ResidentHospitalization.belongsTo(User, { foreignKey: 'createdBy', as: 'creator' })
+ResidentHospitalization.belongsTo(User, { foreignKey: 'acknowledgedBy', as: 'acknowledger' })
+ResidentHospitalization.hasMany(ResidentHospitalizationCaregiver, { foreignKey: 'hospitalizationId', as: 'caregivers' })
+ResidentHospitalizationCaregiver.belongsTo(ResidentHospitalization, {
+  foreignKey: 'hospitalizationId',
+  as: 'hospitalization',
+})
+ResidentHospitalizationCaregiver.belongsTo(User, { foreignKey: 'userId', as: 'user' })
 Resident.hasMany(ResidentIncident, { foreignKey: 'residentId', as: 'incidents' })
 ResidentIncident.belongsTo(Resident, { foreignKey: 'residentId', as: 'resident' })
 Property.hasMany(ResidentIncident, { foreignKey: 'locationId', as: 'residentIncidents' })
@@ -659,6 +702,12 @@ FnbResidentOrder.belongsTo(ResidentFamilyMember, { foreignKey: 'familyMemberId',
 FnbResidentOrder.belongsTo(FnbResidentPackage, { foreignKey: 'residentPackageId', as: 'residentPackage' })
 FnbResidentOrder.belongsTo(FnbPropertySpecialSlot, { foreignKey: 'specialMealSlotId', as: 'specialMealSlot' })
 FnbResidentOrder.belongsTo(FnbGlobalMealSlot, { foreignKey: 'mealSlotId', as: 'globalMealSlot' })
+// Orders store the property meal slot id in mealSlotId (the global link above matches only legacy rows)
+FnbResidentOrder.belongsTo(FnbPropertyMealSlot, {
+  foreignKey: 'mealSlotId',
+  as: 'propertyMealSlot',
+  constraints: false,
+})
 FnbResidentOrder.hasMany(FnbResidentOrderDetail, { foreignKey: 'orderId', as: 'details' })
 
 FnbResidentOrderDetail.belongsTo(FnbResidentOrder, { foreignKey: 'orderId', as: 'order' })
@@ -892,6 +941,9 @@ ShiftAssignment.belongsTo(PropertyUnit, { foreignKey: 'unitId', as: 'unit' })
 ShiftAssignment.belongsTo(PropertyBlock, { foreignKey: 'blockId', as: 'block' })
 ShiftAssignment.belongsTo(PropertyFloor, { foreignKey: 'floorId', as: 'floor' })
 ShiftAssignment.belongsTo(Amenity, { foreignKey: 'amenityId', as: 'amenity' })
+// The role a shift is for; null = all of the person's roles at that property.
+ShiftAssignment.belongsTo(UserLocation, { foreignKey: 'userLocationId', as: 'userLocation' })
+UserLocation.hasMany(ShiftAssignment, { foreignKey: 'userLocationId', as: 'shiftAssignments' })
 PropertyUnit.hasMany(ShiftAssignment, { foreignKey: 'unitId', as: 'employeeShiftAssignments' })
 PropertyBlock.hasMany(ShiftAssignment, { foreignKey: 'blockId', as: 'employeeShiftAssignments' })
 PropertyFloor.hasMany(ShiftAssignment, { foreignKey: 'floorId', as: 'employeeShiftAssignments' })
@@ -1363,6 +1415,18 @@ export {
   ResidentFluidBalance,
   type ResidentFluidBalanceAttributes,
   type ResidentFluidBalanceCreationAttributes,
+  ResidentInOutLog,
+  type ResidentInOutLogAttributes,
+  type ResidentInOutLogCreationAttributes,
+  ResidentServicePause,
+  type ResidentServicePauseAttributes,
+  type ResidentServicePauseCreationAttributes,
+  ResidentHospitalization,
+  type ResidentHospitalizationAttributes,
+  type ResidentHospitalizationCreationAttributes,
+  ResidentHospitalizationCaregiver,
+  type ResidentHospitalizationCaregiverAttributes,
+  type ResidentHospitalizationCaregiverCreationAttributes,
   ResidentIncident,
   type ResidentIncidentAttributes,
   type ResidentIncidentCreationAttributes,
@@ -1426,3 +1490,53 @@ FeedbackAnswer.belongsTo(FeedbackFormRecipient, { foreignKey: 'recipientId', as:
 FeedbackAnswer.belongsTo(FeedbackQuestion, { foreignKey: 'questionId', as: 'question' })
 
 export { Advertisement, FeedbackForm, FeedbackQuestion, FeedbackFormRecipient, FeedbackAnswer }
+
+// ── Resident life record (MCCD) ────────────────────────────────────────────
+ResidentLifeRecord.belongsTo(Resident, { foreignKey: 'residentId', as: 'resident' })
+ResidentLifeRecord.belongsTo(ResidentFamilyMember, {
+  foreignKey: 'familyMemberId',
+  as: 'familyMember',
+  constraints: false,
+})
+ResidentLifeRecord.belongsTo(User, { foreignKey: 'initiatedBy', as: 'initiator', constraints: false })
+ResidentLifeRecord.belongsTo(User, { foreignKey: 'confirmedBy', as: 'confirmer', constraints: false })
+ResidentLifeRecord.belongsTo(User, { foreignKey: 'rejectedBy', as: 'rejecter', constraints: false })
+// Nothing new can be started for someone whose death is recorded.
+for (const model of [
+  PackageSubscription,
+  FnbResidentPackage,
+  CareTaskAssignment,
+  ResidentMedication,
+  ResidentInsulin,
+  DoctorAppointment,
+  AmenitySlotBooking,
+  EventRegistration,
+  FnbResidentOrder,
+  ResidentServicePause,
+  ResidentHospitalization,
+  ResidentInOutLog,
+]) {
+  ;(model as unknown as typeof ResidentLifeRecord).addHook('beforeCreate', assertSubjectAlive)
+}
+
+export { ResidentLifeRecord }
+
+// Their clinical records are read-only too, whichever app or route tries to add or change one.
+for (const model of [
+  ResidentVital,
+  ResidentAllergy,
+  ResidentFluidBalance,
+  ResidentIncident,
+  ResidentLabReport,
+  ResidentDocument,
+  ResidentConditionLog,
+  ResidentMedicationAdministration,
+  ResidentCareTaskCompletion,
+  ResidentCareTeam,
+]) {
+  ;(model as unknown as typeof ResidentLifeRecord).addHook('beforeCreate', assertSubjectAlive)
+  ;(model as unknown as typeof ResidentLifeRecord).addHook('beforeUpdate', assertSubjectAlive)
+}
+for (const model of [ResidentMedication, ResidentInsulin, CareTaskAssignment]) {
+  ;(model as unknown as typeof ResidentLifeRecord).addHook('beforeUpdate', assertSubjectAlive)
+}

@@ -1,3 +1,4 @@
+import { subjectKey } from '../../utils/clinicalSubject.util.js'
 import { familyMemberOf } from '../../utils/clinicalSubject.util.js'
 import type { Request, Response } from 'express'
 import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
@@ -5,6 +6,7 @@ import bcrypt from 'bcryptjs'
 import { Op, type WhereOptions } from 'sequelize'
 import { checkUsernameAvailability } from '../../utils/usernameValidation.js'
 import {
+  type CareTeamRole,
   Property,
   PropertyBlock,
   PropertyEntity,
@@ -40,6 +42,8 @@ import { setFamilyCarePackage } from '../../services/familyCarePackage.service.j
 import { getResidentClinicalChart, listResidentLabReportsForResident } from '../../services/residentClinical.service.js'
 import { formatResidentDocument, listResidentDocumentsForResident } from '../../services/residentDocument.service.js'
 import { getResidentTimeline } from '../../services/residentTimeline.service.js'
+import { getOutSubjectKeys } from '../../services/residentInOut.service.js'
+import { getLifeRecordStatuses } from '../../services/residentLifeRecord.service.js'
 import { getResidentCurrentCondition } from '../../services/residentCondition.service.js'
 import type { ResidentTimelineQuery } from '../../validations/residentTimeline.validation.js'
 import type { CreateResidentDocumentInput } from '../../validations/residentDocument.validation.js'
@@ -55,6 +59,7 @@ import {
   type UnitChangeChoices,
 } from '../../services/residentUnitMove.service.js'
 import { ADULT_DOB_MESSAGE, isAtLeastAge } from '../../utils/age.util.js'
+import { todayYmdLocal } from '../../utils/roster.util.js'
 
 export async function createResident(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
@@ -277,6 +282,10 @@ export async function createResident(req: AuthenticatedRequest, res: Response): 
       updatedBy: operatorId,
     })
 
+    // Package care tasks are synced once, after every subscription exists: syncing earlier would
+    // auto-create a second subscription for the resident's own package.
+    let needsPackageTaskSync = false
+
     // 5. Create Family Members if provided
     if (Array.isArray(familyMembers) && familyMembers.length > 0) {
       const familyMemberRecords = await Promise.all(
@@ -315,11 +324,10 @@ export async function createResident(req: AuthenticatedRequest, res: Response): 
 
       // A family member can have their own care package (with its own start date).
       if (residingFlag) {
-        let familyPackages = false
         for (const [idx, fm] of familyMembers.entries()) {
           const member = createdMembers[idx]
           if (!member || !fm.carePackageId) continue
-          familyPackages =
+          needsPackageTaskSync =
             (await setFamilyCarePackage({
               residentId: resident.id,
               familyMemberId: member.id,
@@ -327,9 +335,8 @@ export async function createResident(req: AuthenticatedRequest, res: Response): 
               carePackageId: fm.carePackageId,
               startDate: fm.carePackageStartDate || moveInDate || null,
               operatorId,
-            })) || familyPackages
+            })) || needsPackageTaskSync
         }
-        if (familyPackages) await syncPackageTasksForResidents(resident.id, locId, taskSchedules)
       }
     }
 
@@ -369,9 +376,11 @@ export async function createResident(req: AuthenticatedRequest, res: Response): 
           updatedBy: operatorId,
         }))
         await PackageSubscriptionFeature.bulkCreate(subFeatures)
-        await syncPackageTasksForResidents(resident.id, resident.locId, taskSchedules)
+        needsPackageTaskSync = true
       }
     }
+
+    if (needsPackageTaskSync) await syncPackageTasksForResidents(resident.id, resident.locId, taskSchedules)
 
     // 7. Update PropertyUnit Occupancy Status
     if (residingFlag) {
@@ -503,9 +512,23 @@ export async function getAllResidents(req: Request, res: Response): Promise<void
       order: [['createdAt', 'DESC']],
     })
 
+    const out = await getOutSubjectKeys(residents.map((r) => r.id))
+    const mccd = await getLifeRecordStatuses(residents.map((r) => r.id))
     res.status(200).json({
       success: true,
-      data: residents,
+      data: residents.map((r) => {
+        const json = r.toJSON() as ReturnType<typeof r.toJSON> & { familyMembers?: Array<{ id?: string }> }
+        return {
+          ...json,
+          isOut: out.has(r.id),
+          lifeRecordStatus: mccd.get(r.id) ?? null,
+          familyMembers: json.familyMembers?.map((m) => ({
+            ...m,
+            isOut: out.has(subjectKey(r.id, m.id)),
+            lifeRecordStatus: mccd.get(subjectKey(r.id, m.id)) ?? null,
+          })),
+        }
+      }),
     })
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Error fetching residents'
@@ -1029,7 +1052,7 @@ export async function updateResident(req: Request, res: Response): Promise<void>
         await FnbResidentPackage.update(
           {
             status: FnbSubscriptionStatus.CANCELLED,
-            endDate: new Date().toISOString().slice(0, 10),
+            endDate: todayYmdLocal(),
             updatedBy: operatorId,
           },
           { where: { familyMemberId: gone.id, status: [FnbSubscriptionStatus.ACTIVE, FnbSubscriptionStatus.PAUSED] } },
@@ -1903,8 +1926,8 @@ export async function getResidentCareTeam(req: Request, res: Response): Promise<
 
 /**
  * POST /residents/:residentId/care-team
- * Assign a Doctor or Nurse to a resident's care team.
- * Body: { userId, role: 'DOCTOR' | 'NURSE', locId, note? }
+ * Assign a Doctor, Nurse or Caregiver to a resident's care team.
+ * Body: { userId, role: 'DOCTOR' | 'NURSE' | 'CAREGIVER', locId, note? }
  */
 export async function assignCareTeamMember(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
@@ -1918,8 +1941,8 @@ export async function assignCareTeamMember(req: AuthenticatedRequest, res: Respo
     }
 
     const upperRole = (role as string).toUpperCase()
-    if (!['DOCTOR', 'NURSE'].includes(upperRole)) {
-      res.status(400).json({ success: false, message: 'role must be DOCTOR or NURSE' })
+    if (!['DOCTOR', 'NURSE', 'CAREGIVER'].includes(upperRole)) {
+      res.status(400).json({ success: false, message: 'role must be DOCTOR, NURSE or CAREGIVER' })
       return
     }
 
@@ -1975,7 +1998,7 @@ export async function assignCareTeamMember(req: AuthenticatedRequest, res: Respo
       residentId: residentId as string,
       familyMemberId,
       userId: userId as string,
-      role: upperRole as 'DOCTOR' | 'NURSE',
+      role: upperRole as CareTeamRole,
       locId: locId as string,
       note: (note as string | undefined)?.trim() || null,
       isActive: true,

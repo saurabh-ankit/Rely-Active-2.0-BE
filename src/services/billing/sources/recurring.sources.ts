@@ -14,15 +14,23 @@ import { addDays, localDay, toDay } from '../../../utils/billing/dates.js'
 import { chargeResidentId, flatFamilyMemberId, residentName } from '../context.js'
 import type { RecurringItem, RecurringSource } from '../types.js'
 
+type TimelineItem = RecurringItem & {
+  ownerKey: string
+  /** Ended by stopping or cancelling it (not by running its course). */
+  stopped: boolean
+}
+
 /**
  * When one subscription replaces another the old one is closed on the new one's start
  * date. End each one the day before the next starts so no day is charged twice
  * (Assist's "bridge" rule), per subscriber — but a package always keeps its own start
  * day: one used for a single day and replaced the same day is still billed for that day
  * (as the Medical page costs it).
+ *
+ * A package stopped with nothing taking its place is not charged for the day it was stopped.
  */
-const bridge = (items: (RecurringItem & { ownerKey: string })[]): RecurringItem[] => {
-  const byOwner = new Map<string, (RecurringItem & { ownerKey: string })[]>()
+export const bridge = (items: TimelineItem[]): RecurringItem[] => {
+  const byOwner = new Map<string, TimelineItem[]>()
   for (const item of items) byOwner.set(item.ownerKey, [...(byOwner.get(item.ownerKey) ?? []), item])
   for (const list of byOwner.values()) {
     // By start date; on the same day the one that ended (the replaced package) comes first.
@@ -31,16 +39,21 @@ const bridge = (items: (RecurringItem & { ownerKey: string })[]): RecurringItem[
         (a.activeFrom ?? '').localeCompare(b.activeFrom ?? '') ||
         (a.activeTo ?? '9999-12-31').localeCompare(b.activeTo ?? '9999-12-31'),
     )
-    for (let i = 0; i < list.length - 1; i++) {
+    for (let i = 0; i < list.length; i++) {
       const cur = list[i]!
-      const next = list[i + 1]!
-      if (next.activeFrom && (cur.activeTo === null || cur.activeTo >= next.activeFrom)) {
-        const dayBefore = addDays(next.activeFrom, -1)
-        cur.activeTo = cur.activeFrom && dayBefore < cur.activeFrom ? cur.activeFrom : dayBefore
+      const next = list[i + 1]
+      const end = cur.activeTo
+      if (next?.activeFrom && (end === null || next.activeFrom <= addDays(end, 1))) {
+        if (end === null || end >= next.activeFrom) {
+          const dayBefore = addDays(next.activeFrom, -1)
+          cur.activeTo = cur.activeFrom && dayBefore < cur.activeFrom ? cur.activeFrom : dayBefore
+        }
+      } else if (cur.stopped && end) {
+        cur.activeTo = addDays(end, -1)
       }
     }
   }
-  return items.map(({ ownerKey: _ownerKey, ...item }) => item)
+  return items.map(({ ownerKey: _ownerKey, stopped: _stopped, ...item }) => item)
 }
 
 /** Rent: only tenants who pay rent to the company, for the days they live in the flat. */
@@ -75,6 +88,7 @@ export const carePackageSource: RecurringSource = {
         const pkg = sub.carePackage
         const ended = sub.status !== SubscriptionStatus.ACTIVE
         return {
+          stopped: sub.status === SubscriptionStatus.INACTIVE || sub.status === SubscriptionStatus.CANCELLED,
           // The resident's package and each family member's package are separate timelines.
           ownerKey: sub.familyMemberId ? `fm:${sub.familyMemberId}` : sub.residentId,
           sourceId: sub.id,
@@ -117,6 +131,7 @@ export const foodPackageSource: RecurringSource = {
         const propPkg = sub.propertyPackage
         const ended = sub.status === FnbSubscriptionStatus.CANCELLED || sub.status === FnbSubscriptionStatus.COMPLETED
         return {
+          stopped: sub.status === FnbSubscriptionStatus.CANCELLED,
           ownerKey: sub.familyMemberId ? `fm:${sub.familyMemberId}` : `r:${sub.residentId}`,
           sourceId: sub.id,
           residentId: chargeResidentId(ctx, sub.residentId, sub.familyMemberId),

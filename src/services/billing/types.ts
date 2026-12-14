@@ -1,5 +1,6 @@
 import type { ServiceType } from '../../enums/billing.enum.js'
 import type { Resident, ResidentFamilyMember } from '../../models/index.js'
+import type { PauseMap } from './pauses.js'
 
 /** Everything a source collector needs to know about the flat being billed. */
 export interface UnitBillingContext {
@@ -29,6 +30,8 @@ export interface UnitBillingContext {
   billedElsewhere: Map<string, string>
   /** Flat numbers by id, for "From old flat …" labels. */
   unitNumbers: Map<string, string>
+  /** Services paused for the flat's residents: paused days are refunded or not billed. */
+  pauses: PauseMap
 }
 
 /** A billable line, as shown on the invoice screen and saved to services_invoice. */
@@ -55,6 +58,7 @@ export interface ServiceLine {
   /** Display date (service date / period start). */
   date: string
   isAdjustment: boolean
+  adjustmentReason?: string | null
   /** Old flat the charge was used in, when the resident has since moved here. */
   fromUnitId: string | null
   fromUnitNumber: string | null

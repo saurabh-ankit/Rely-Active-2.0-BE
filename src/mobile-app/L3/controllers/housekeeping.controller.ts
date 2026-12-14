@@ -31,13 +31,14 @@ import {
   toAbsoluteDutyWindow,
   todayYmdLocal,
 } from '../../../utils/roster.util.js'
-import { isDepartmentManagerRole, isOperationalStaffRole } from './staffAuth.controller.js'
+import { isOperationalStaffRole } from './staffAuth.controller.js'
 import type {
   CompleteHousekeepingTaskInput,
   HousekeepingRosterQuery,
   HousekeepingSummaryQuery,
   HousekeepingTasksQuery,
 } from '../../../validations/housekeeping.validation.js'
+import { activePropertyOf } from '../../../utils/staffLocation.util.js'
 
 export const HK_DEPARTMENT_CODES = ['HK', 'HOUSEKEEPING'] as const
 
@@ -157,15 +158,13 @@ export async function requireHousekeepingStaff(req: Request, res: Response, next
 
     const isOpsStaff = hkLocs.some((ul) => {
       const role = (ul as UserLocation & { role?: Role | null }).role
-      if (isDepartmentManagerRole(role?.code, role?.name)) return false
       return isOperationalStaffRole(role?.code, role?.name)
     })
 
     if (!isOpsStaff) {
       res.status(403).json({
         success: false,
-        message:
-          'Access restricted: Housekeeping Department Managers use the admin web app. Only Operational Staff can use Housekeeping mobile APIs.',
+        message: 'Access restricted: only Housekeeping Operational Staff can use Housekeeping mobile APIs.',
       })
       return
     }
@@ -177,30 +176,8 @@ export async function requireHousekeepingStaff(req: Request, res: Response, next
 }
 
 async function resolveLocationId(req: AuthenticatedRequest): Promise<string | null> {
-  const queryLoc = (req.query.propertyId ||
-    req.query.locationId ||
-    req.headers['x-property-id'] ||
-    req.headers['x-location-id']) as string | undefined
-
-  if (queryLoc && queryLoc !== 'all' && queryLoc !== 'global' && queryLoc !== '00000000-0000-0000-0000-000000000000') {
-    return queryLoc.trim()
-  }
-
-  if (req.user?.defaultLocationId && req.user.defaultLocationId !== '00000000-0000-0000-0000-000000000000') {
-    return req.user.defaultLocationId
-  }
-
-  if (req.user?.id) {
-    const userLoc = await UserLocation.findOne({
-      where: { userId: req.user.id, isActive: true, isDeleted: false },
-      attributes: ['locId'],
-    })
-    if (userLoc?.locId && userLoc.locId !== '00000000-0000-0000-0000-000000000000') {
-      return userLoc.locId
-    }
-  }
-
-  return null
+  // The app's active property: the x-location-id header (see utils/staffLocation).
+  return activePropertyOf(req)
 }
 
 function requireStaffContext(req: AuthenticatedRequest): { employeeId: string } {
@@ -224,6 +201,14 @@ function assignmentInclude() {
       model: Shift,
       as: 'shift',
       attributes: ['id', 'name', 'shiftCode', 'startTime', 'endTime'],
+    },
+    // The role the shift is for: shifts limited to another role (e.g. Driver) are not HK tasks.
+    {
+      model: UserLocation,
+      as: 'userLocation',
+      attributes: ['id', 'departmentId'],
+      required: false,
+      include: [{ model: Department, as: 'department', attributes: ['code', 'name'] }],
     },
     {
       model: ShiftArea,
@@ -531,6 +516,20 @@ async function ensureEmployeeShiftDates(
   }
 }
 
+/** A shift for all of the person's roles, or one limited to a Housekeeping role. */
+function isHousekeepingShift(assignment: unknown): boolean {
+  const a = assignment as
+    | { userLocationId?: string | null; userLocation?: { department?: { code?: string; name?: string } | null } | null }
+    | null
+    | undefined
+  if (!a?.userLocationId) return true
+  const dept = a.userLocation?.department
+  return (
+    HK_DEPARTMENT_CODES.includes((dept?.code || '').toUpperCase() as (typeof HK_DEPARTMENT_CODES)[number]) ||
+    /housekeeping|cleaning/i.test(dept?.name || '')
+  )
+}
+
 async function loadTasksForRange(
   employeeId: string,
   locationId: string,
@@ -589,6 +588,7 @@ async function loadTasksForRange(
 
   const byId = new Map<string, ShiftDateWithRelations>()
   for (const row of [...owned, ...covered]) {
+    if (!isHousekeepingShift(row.shiftAssignment)) continue
     byId.set(row.id, row)
   }
 

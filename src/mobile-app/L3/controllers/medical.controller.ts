@@ -1,10 +1,11 @@
+import { HttpError } from '../../../middlewares/error/http-error.js'
 import { familyMemberOf } from '../../../utils/clinicalSubject.util.js'
 import type { Request, Response } from 'express'
 import { Op, Sequelize, type WhereOptions } from 'sequelize'
 import sequelize from '../../../config/db/index.js'
 import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
 import { ShiftEmployeeDateStatus } from '../../../enums/roster.enum.js'
-import { resolveResidentCareRole } from '../../../utils/residentCareRole.util.js'
+import { resolveResidentCareRole, type ResidentCareRole } from '../../../utils/residentCareRole.util.js'
 import {
   CareTask,
   CareTaskAssignment,
@@ -25,10 +26,16 @@ import {
   SubscriptionStatus,
   User,
   UserDetail,
-  UserLocation,
 } from '../../../models/index.js'
 import { AuthorizationService } from '../../../services/authorization.service.js'
 import { completeCareTask } from '../../../web-app/controllers/careTaskAssignment.controller.js'
+import {
+  assertNurseCanAct,
+  careTaskAvailability,
+  loadAvailability,
+  residentAvailability,
+} from '../../../services/residentAvailability.service.js'
+import { activePropertyOf } from '../../../utils/staffLocation.util.js'
 
 export interface EmployeeShiftScope {
   shiftAssignmentId: string
@@ -68,7 +75,7 @@ export async function isAdminOrSuperAdmin(authReq: AuthenticatedRequest): Promis
 
   // 2. Check roles array from JWT token
   const tokenRoles = (authReq.user.roles || []).map((r) => String(r).toUpperCase().trim())
-  const adminRoleNames = ['SUPER_ADMIN', 'SUPERADMIN', 'ADMIN', 'PROPERTY_ADMIN', 'COMPANY_ADMIN', 'MANAGER']
+  const adminRoleNames = ['SUPER_ADMIN', 'SUPERADMIN', 'ADMIN', 'PROPERTY_ADMIN', 'COMPANY_ADMIN']
   if (tokenRoles.some((r) => adminRoleNames.includes(r))) {
     return true
   }
@@ -94,7 +101,9 @@ export async function isAdminOrSuperAdmin(authReq: AuthenticatedRequest): Promis
  */
 export async function getStaffCareTeamSubjects(
   userId: string,
-  role?: 'DOCTOR' | 'NURSE',
+  role?: ResidentCareRole,
+  /** Only people at this property (the staff app's active property). */
+  locId?: string | null,
 ): Promise<Array<{ residentId: string; familyMemberId: string | null }>> {
   const rows = await ResidentCareTeam.findAll({
     where: { userId, isActive: true, isDeleted: false, ...(role ? { role } : {}) },
@@ -104,7 +113,7 @@ export async function getStaffCareTeamSubjects(
         model: Resident,
         as: 'resident',
         attributes: ['id', 'isResiding'],
-        where: { isDeleted: false },
+        where: { isDeleted: false, ...(locId ? { locId } : {}) },
         required: true,
       },
       {
@@ -128,7 +137,12 @@ export async function getStaffCareTeamSubjects(
  * Resolves active resident IDs assigned to a Doctor or Nurse via ResidentCareTeam.
  * These are households; use getStaffCareTeamSubjects for the exact people.
  */
-export async function getStaffCareTeamResidentIds(userId: string, role?: 'DOCTOR' | 'NURSE'): Promise<string[]> {
+export async function getStaffCareTeamResidentIds(
+  userId: string,
+  role?: ResidentCareRole,
+  /** Only people at this property (the staff app's active property). */
+  locId?: string | null,
+): Promise<string[]> {
   const where: WhereOptions = {
     userId,
     isActive: true,
@@ -144,7 +158,7 @@ export async function getStaffCareTeamResidentIds(userId: string, role?: 'DOCTOR
         model: Resident,
         as: 'resident',
         attributes: ['id'],
-        where: { isResiding: true, isDeleted: false },
+        where: { isResiding: true, isDeleted: false, ...(locId ? { locId } : {}) },
         required: true,
       },
     ],
@@ -300,6 +314,26 @@ export async function getEmployeeActiveShifts(
 
 export const NOT_ROSTERED_MESSAGE = "You're not rostered today"
 
+/** Care team role whose care tasks a staff member works on in the L3 app: CAREGIVER or NURSE. */
+export type CareTaskStaffRole = 'NURSE' | 'CAREGIVER'
+
+export async function careTaskStaffRole(
+  staffId: string,
+  locationId: string | null | undefined,
+): Promise<CareTaskStaffRole> {
+  if (!locationId || locationId === 'all' || locationId === 'global') return 'NURSE'
+  return (await resolveResidentCareRole(staffId, locationId)) === 'CAREGIVER' ? 'CAREGIVER' : 'NURSE'
+}
+
+/** True when the staff member works as a Caregiver (not a Nurse or Doctor) at this property. */
+export async function isCaregiverAt(staffId: string, locationId: string | null | undefined): Promise<boolean> {
+  return (await careTaskStaffRole(staffId, locationId)) === 'CAREGIVER'
+}
+
+/** Message shown when a Nurse or Caregiver has no residents on their care team. */
+export const emptyCareTeamMessage = (role: CareTaskStaffRole) =>
+  role === 'CAREGIVER' ? 'No residents assigned to caregiver care team' : 'No residents assigned to nurse care team'
+
 /**
  * Nurses and in-house doctors see their care team only on days they are rostered (not on a day off
  * or absent); callers then narrow to the roster's tower / floor / flat with shiftScopeWhere /
@@ -406,45 +440,11 @@ export function doesResidentMatchShiftScope(
 }
 
 /**
- * Resolves the location/property ID for the current request.
- * Priority:
- * 1. Query / Header propertyId or locationId
- * 2. req.user.defaultLocationId (from JWT token)
- * 3. UserLocation table for the authenticated user
- * 4. User table defaultLocationId
+ * The property this staff-app request works on: the app's active property, sent as the
+ * x-location-id header and checked in `authenticate` (see utils/staffLocation).
  */
 export async function resolveUserLocationId(req: AuthenticatedRequest): Promise<string | null> {
-  const queryLoc = (req.query.propertyId ||
-    req.query.locationId ||
-    req.headers['x-property-id'] ||
-    req.headers['x-location-id']) as string | undefined
-
-  if (queryLoc && queryLoc !== 'all' && queryLoc !== 'global' && queryLoc !== '00000000-0000-0000-0000-000000000000') {
-    return queryLoc.trim()
-  }
-
-  if (req.user?.defaultLocationId && req.user.defaultLocationId !== '00000000-0000-0000-0000-000000000000') {
-    return req.user.defaultLocationId
-  }
-
-  if (req.user?.id) {
-    const userLoc = await UserLocation.findOne({
-      where: { userId: req.user.id, isActive: true, isDeleted: false },
-      attributes: ['locId'],
-    })
-    if (userLoc?.locId && userLoc.locId !== '00000000-0000-0000-0000-000000000000') {
-      return userLoc.locId
-    }
-
-    const dbUser = await User.findByPk(req.user.id, {
-      attributes: ['id', 'defaultLocationId'],
-    })
-    if (dbUser?.defaultLocationId && dbUser.defaultLocationId !== '00000000-0000-0000-0000-000000000000') {
-      return dbUser.defaultLocationId
-    }
-  }
-
-  return null
+  return activePropertyOf(req)
 }
 
 /**
@@ -485,8 +485,29 @@ function formatTime12h(timeStr?: string | null): string {
 // ══════════════════════════════════════════════════════════════════════════════
 
 /**
+ * A Caregiver may complete a care task only for someone on their care team, and only on a day they
+ * are rostered. Nurses keep their existing rules; admins are not limited.
+ */
+async function assertCaregiverCanComplete(
+  req: AuthenticatedRequest,
+  assignment: { residentId: string; familyMemberId?: string | null },
+): Promise<void> {
+  const staffId = req.user!.id
+  const locationId = await resolveUserLocationId(req)
+  if (!(await isCaregiverAt(staffId, locationId))) return
+  if (await isAdminOrSuperAdmin(req)) return
+  const subjects = await getStaffCareTeamSubjects(staffId, 'CAREGIVER', locationId)
+  const familyMemberId = assignment.familyMemberId ?? null
+  if (!subjects.some((s) => s.residentId === assignment.residentId && s.familyMemberId === familyMemberId)) {
+    throw new HttpError(403, 'This resident is not on your care team')
+  }
+  const shifts = await getEmployeeActiveShifts(staffId, getTodayDateStr(), locationId)
+  if (shifts.length === 0) throw new HttpError(403, NOT_ROSTERED_MESSAGE)
+}
+
+/**
  * POST /api/v1/mobile/l3/medical/care-tasks/:id/complete
- * Complete a care task assignment for the nurse.
+ * Complete a care task assignment for the nurse or caregiver.
  */
 export async function completeNurseCareTask(req: Request, res: Response): Promise<void> {
   try {
@@ -508,9 +529,19 @@ export async function completeNurseCareTask(req: Request, res: Response): Promis
       req.body.nurseId = authReq.user.id
     }
 
+    const assignment = await CareTaskAssignment.findByPk(String(assignmentId), {
+      attributes: ['id', 'residentId', 'familyMemberId'],
+    })
+    if (assignment?.residentId && authReq.user?.id) await assertCaregiverCanComplete(authReq, assignment)
+    if (assignment?.residentId) await assertNurseCanAct(assignment)
+
     // Delegate to completeCareTask handler from careTaskAssignment.controller
     await completeCareTask(req, res)
   } catch (error) {
+    if (error instanceof HttpError) {
+      res.status(error.status).json({ success: false, message: error.message })
+      return
+    }
     console.error('Error completing nurse care task:', error)
     res.status(500).json({
       success: false,
@@ -529,7 +560,7 @@ export async function completeNurseCareTask(req: Request, res: Response): Promis
  * narrowed to the staff member's shift scope for the target date when a shift exists.
  * Admins see all residing residents of the location.
  */
-async function listCareTeamResidents(req: Request, res: Response, role: 'DOCTOR' | 'NURSE'): Promise<void> {
+async function listCareTeamResidents(req: Request, res: Response, role: ResidentCareRole): Promise<void> {
   try {
     const authReq = req as AuthenticatedRequest
     const locId = await resolveUserLocationId(authReq)
@@ -546,14 +577,17 @@ async function listCareTeamResidents(req: Request, res: Response, role: 'DOCTOR'
     let careTeamSubjectKeys: Set<string> | null = null
 
     if (!isAdmin) {
-      const staffIdParam = role === 'NURSE' ? req.query.nurseId : req.query.doctorId
+      // Caregivers always see their own care team.
+      const staffIdParam = role === 'NURSE' ? req.query.nurseId : role === 'DOCTOR' ? req.query.doctorId : undefined
       const targetStaffId = (staffIdParam as string) || authReq.user?.id || null
       if (targetStaffId) {
         careTeamSubjectKeys = new Set(
-          (await getStaffCareTeamSubjects(targetStaffId, role)).map((s) => `${s.residentId}:${s.familyMemberId ?? ''}`),
+          (await getStaffCareTeamSubjects(targetStaffId, role, locId)).map(
+            (s) => `${s.residentId}:${s.familyMemberId ?? ''}`,
+          ),
         )
         // 1. Resident Care Team Filter
-        const careTeamResidentIds = await getStaffCareTeamResidentIds(targetStaffId, role)
+        const careTeamResidentIds = await getStaffCareTeamResidentIds(targetStaffId, role, locId)
         if (careTeamResidentIds.length === 0) {
           res.status(200).json({
             success: true,
@@ -746,6 +780,8 @@ async function listCareTeamResidents(req: Request, res: Response, role: 'DOCTOR'
       }
     })
 
+    const availability = await loadAvailability(residents.map((r) => r.id))
+
     // One row per person: the resident, then each family member living in the flat. Care is per person,
     // so staff only see the people on their own care team. `id` stays the household's resident id;
     // `familyMemberId` says which family member a row is (null = the resident).
@@ -758,6 +794,9 @@ async function listCareTeamResidents(req: Request, res: Response, role: 'DOCTOR'
       if (visible(null)) {
         people.push({
           ...row,
+          availability: residentAvailability(availability, {
+            residentId: r.id,
+          }),
           familyMemberId: null,
           relation: null,
           activeTasksCount: tasks.filter((t) => !t.familyMemberId).length,
@@ -767,6 +806,10 @@ async function listCareTeamResidents(req: Request, res: Response, role: 'DOCTOR'
         if (fm.isResiding === false || !visible(fm.id)) continue
         people.push({
           ...row,
+          availability: residentAvailability(availability, {
+            residentId: r.id,
+            familyMemberId: fm.id,
+          }),
           familyMemberId: fm.id,
           relation: fm.relation || null,
           householdName: row.fullName,
@@ -832,6 +875,15 @@ export async function getDoctorResidents(req: Request, res: Response): Promise<v
  */
 export async function getNurseResidents(req: Request, res: Response): Promise<void> {
   await listCareTeamResidents(req, res, 'NURSE')
+}
+
+/**
+ * GET /api/v1/mobile/l3/medical/caregiver/residents
+ * Residents on the logged-in Caregiver's care team, on rostered days and inside today's shift scope
+ * (same rules and response as /nurse/residents). Supports `search`, `page`, `limit` and `targetDate`.
+ */
+export async function getCaregiverResidents(req: Request, res: Response): Promise<void> {
+  await listCareTeamResidents(req, res, 'CAREGIVER')
 }
 
 /**
@@ -937,7 +989,7 @@ export async function getDoctorResidentDetails(req: Request, res: Response): Pro
     if (!isAdmin) {
       const targetStaffId = (req.query.doctorId as string) || (req.query.nurseId as string) || authReq.user?.id || null
       if (targetStaffId) {
-        const subjects = await getStaffCareTeamSubjects(targetStaffId)
+        const subjects = await getStaffCareTeamSubjects(targetStaffId, undefined, activePropertyOf(authReq))
         const residentIdStr = String(id)
         if (!subjects.some((s) => s.residentId === residentIdStr && s.familyMemberId === familyMemberId)) {
           res.status(403).json({
@@ -1077,7 +1129,13 @@ export async function getDoctorResidentDetails(req: Request, res: Response): Pro
     res.status(200).json({
       success: true,
       message: 'Resident details fetched successfully',
-      data,
+      data: {
+        ...data,
+        availability: residentAvailability(await loadAvailability([resident.id]), {
+          residentId: resident.id,
+          familyMemberId,
+        }),
+      },
     })
   } catch (error) {
     console.error('Error fetching resident details:', error)
@@ -1114,7 +1172,7 @@ export async function getDoctorResidentCareTasks(req: Request, res: Response): P
       const targetStaffId = (req.query.doctorId as string) || (req.query.nurseId as string) || authReq.user?.id || null
       if (targetStaffId) {
         const familyMemberId = familyMemberOf(res)
-        const subjects = await getStaffCareTeamSubjects(targetStaffId)
+        const subjects = await getStaffCareTeamSubjects(targetStaffId, undefined, activePropertyOf(authReq))
         if (!subjects.some((s) => s.residentId === residentId && s.familyMemberId === familyMemberId)) {
           res.status(403).json({
             success: false,
@@ -1204,6 +1262,8 @@ export async function getDoctorResidentCareTasks(req: Request, res: Response): P
       order: [['createdAt', 'DESC']],
     })
 
+    const availability = await loadAvailability([residentId])
+
     const mappedAssignments = assignments.map((a) => {
       const nurseProfile = a.nurse?.profile
       const nurseName = nurseProfile
@@ -1242,6 +1302,7 @@ export async function getDoctorResidentCareTasks(req: Request, res: Response): P
         status: a.status,
         taskStatus,
         isCompleted,
+        availability: careTaskAvailability(availability, a),
         completedByName,
         completedAt: latestCompletion?.completedAt || null,
         completionRemarks: latestCompletion?.remarks || latestCompletion?.description || null,
@@ -1317,15 +1378,8 @@ export async function getDoctorResidentCareTasks(req: Request, res: Response): P
 export async function getAvailableCareTasks(req: Request, res: Response): Promise<void> {
   try {
     const authReq = req as AuthenticatedRequest
-    const queryPropertyId = req.query.propertyId as string | undefined
-    let locId: string | null = null
-    if (queryPropertyId === 'all' || queryPropertyId === 'global') {
-      locId = 'all'
-    } else if (queryPropertyId && queryPropertyId.trim()) {
-      locId = queryPropertyId.trim()
-    } else {
-      locId = await resolveUserLocationId(authReq)
-    }
+    // The active property's care tasks plus the global ones.
+    const locId = await resolveUserLocationId(authReq)
 
     const search = typeof req.query.search === 'string' ? req.query.search.trim() : ''
 
