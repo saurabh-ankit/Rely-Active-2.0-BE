@@ -101,7 +101,7 @@ export async function saveUserLocationPermissions(req: Request, res: Response): 
       return
     }
 
-    // Permissions belong to the Property Admin role: the person must be an admin at this property.
+    // Permissions belong to the Admin role: the person must be an admin at this property.
     const targetRows = (await UserLocation.findAll({
       where: { userId, isDeleted: false },
       attributes: ['locId'],
@@ -110,7 +110,7 @@ export async function saveUserLocationPermissions(req: Request, res: Response): 
     const codeOf = (r: { role?: Role | null }) => (r.role?.code || '').toUpperCase()
     const targetIsSuperAdmin = targetRows.some((r) => codeOf(r) === 'SUPER_ADMIN')
     if (!targetIsSuperAdmin && !targetRows.some((r) => r.locId === locationId && codeOf(r) === 'ADMIN')) {
-      res.status(400).json({ success: false, message: 'This person is not a Property Admin at this property.' })
+      res.status(400).json({ success: false, message: 'This person is not an Admin at this property.' })
       return
     }
 

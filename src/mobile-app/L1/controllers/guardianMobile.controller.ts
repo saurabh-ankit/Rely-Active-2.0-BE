@@ -77,8 +77,8 @@ export async function getContactManager(req: AuthenticatedRequest, res: Response
         const profile = user.profile
         return {
           id: user.id,
-          name: `${profile?.firstName ?? ''} ${profile?.lastName ?? ''}`.trim() || user.username || 'Property Admin',
-          role: 'Property Admin',
+          name: `${profile?.firstName ?? ''} ${profile?.lastName ?? ''}`.trim() || user.username || 'Admin',
+          role: 'Admin',
           phone: profile?.phone || user.phone || null,
           email: user.email || null,
           photoUrl: profile?.photoUrl || null,

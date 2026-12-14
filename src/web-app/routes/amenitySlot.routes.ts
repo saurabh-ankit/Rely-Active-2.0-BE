@@ -23,10 +23,25 @@ import {
   unblockAmenitySlot,
   updateAmenitySlotConfig,
 } from '../controllers/amenitySlot.controller.js'
+import { resourceGuard } from '../../middlewares/authorizeResource.js'
 
 const router = Router({ mergeParams: true })
 
 router.use(authenticate)
+// Permissions: bookings, or slot settings and blocks. Slot lists are read by both tabs.
+router.use(
+  resourceGuard(
+    [
+      { match: '/bookings', keys: 'AMENITIES.BOOKINGS' },
+      { match: /^\/[^/]+\/bookings(\/|$)/, keys: 'AMENITIES.BOOKINGS' },
+      { match: /^\/[^/]+\/bookable-people$/, keys: 'AMENITIES.BOOKINGS' },
+      { match: /^\/[^/]+\/slots$/, keys: ['AMENITIES.BOOKINGS', 'AMENITIES.SLOTS'] },
+      { match: /^\/[^/]+\/slot-config$/, keys: 'AMENITIES.SLOTS', readKeys: 'AMENITIES' },
+      { match: /^\/[^/]+\/blocks(\/|$)/, keys: 'AMENITIES.SLOTS' },
+    ],
+    'AMENITIES',
+  ),
+)
 
 // Booking history: all amenities at the property, or one.
 router.get(

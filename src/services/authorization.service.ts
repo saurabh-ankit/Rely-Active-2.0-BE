@@ -1,4 +1,5 @@
 import { Department, Role, User, UserLocation } from '../models/index.js'
+import { flowOf } from '../utils/departmentFlow.util.js'
 
 export interface UserAuthorizationContext {
   userId: string
@@ -13,6 +14,12 @@ export interface UserAuthorizationContext {
     departmentId?: string | null
     departmentCode?: string | null
     departmentName?: string | null
+    /** The department's flow (HK, RNM, ...), also for departments created in a flow. */
+    departmentFlow?: string | null
+    /** Own name of the role (e.g. "Driver"), when it has one. */
+    roleLabel?: string | null
+    /** Department name typed for the role (Admin, or Operational Staff's workflow department). */
+    departmentLabel?: string | null
   }>
 }
 
@@ -56,6 +63,9 @@ export class AuthorizationService {
       departmentId: ul.departmentId,
       departmentCode: ul.department?.code || '',
       departmentName: ul.department?.name || '',
+      departmentFlow: flowOf(ul.department),
+      roleLabel: ul.roleName || null,
+      departmentLabel: ul.departmentLabel || null,
     }))
 
     const rolesList = isSuperAdmin && !roleCodes.includes('SUPER_ADMIN') ? ['SUPER_ADMIN', ...roleCodes] : roleCodes

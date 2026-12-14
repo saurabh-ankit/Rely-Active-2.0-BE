@@ -6,7 +6,7 @@ import { exportReportQuerySchema, previewReportQuerySchema } from '../../validat
 
 const router = Router({ mergeParams: true })
 
-// Every report route needs a signed-in Super Admin or Admin (checked in the controller).
+// Every report route needs a Super Admin, or View on Reports at the property (checked in the controller).
 router.use(authenticate)
 
 router.get('/', listReports)

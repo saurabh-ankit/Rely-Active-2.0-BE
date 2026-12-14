@@ -10,7 +10,8 @@ import {
   UserLocationPermission,
 } from '../models/index.js'
 import { HttpError } from '../middlewares/error/http-error.js'
-import { RETIRED_ROLE_CODES } from '../utils/reportingAdmin.util.js'
+import { RETIRED_ROLE_CODES, retiredRoleMessage } from '../utils/reportingAdmin.util.js'
+import { flowOf } from '../utils/departmentFlow.util.js'
 import { businessClock } from '../utils/roster.util.js'
 
 /**
@@ -19,25 +20,29 @@ import { businessClock } from '../utils/roster.util.js'
  * department (its L3 flow), and a department belongs to at most one of a person's roles.
  * Those rows always share roleId, roleName and jobCategoryId; only this service writes them.
  *
- * Operational Staff (EMPLOYEE) and named "Other" roles (OTHER + roleName, e.g. "Driver") can be
- * combined. A Doctor or Nurse can also be a Property Admin (ADMIN rows have no department).
- * Every other role (admins, medical, vendor) is held on its own.
+ * Operational Staff (EMPLOYEE) can be held several times, once per department (workflow), each
+ * with an optional name of its own (roleName, e.g. "Driver") and an optional department name
+ * (departmentLabel, e.g. "Night Crew") shown instead of the workflow department's name. An Admin
+ * (ADMIN rows have no department) can have a name and a free-text department (departmentLabel);
+ * a person can hold several Admin roles, each at its own properties. A Doctor or Nurse can also
+ * be an Admin, and an Admin can also hold one Doctor or Nurse role. Every other role (super admin, medical) is held on its own.
  */
 
-export const OTHER_ROLE_CODE = 'OTHER'
 export const EMPLOYEE_ROLE_CODE = 'EMPLOYEE'
 /** Roles a person can hold together. */
-export const COMBINABLE_ROLE_CODES = [EMPLOYEE_ROLE_CODE, OTHER_ROLE_CODE]
+export const COMBINABLE_ROLE_CODES = [EMPLOYEE_ROLE_CODE]
+/** Roles that can be given a name of their own. */
+const NAMEABLE_ROLE_CODES = [EMPLOYEE_ROLE_CODE, 'ADMIN']
 const ROLE_NAME_MAX = 100
+const DEPARTMENT_LABEL_MAX = 150
 
 export const ADMIN_ROLE_CODE = 'ADMIN'
-/** Roles that can also hold Property Admin (at their own properties, which may overlap). */
+/** Roles that can also hold Admin (at their own properties, which may overlap). */
 export const MEDICAL_ADMIN_ROLE_CODES = ['DOCTOR', 'NURSE']
 
-export const isOtherRoleCode = (code?: string | null) => (code || '').toUpperCase() === OTHER_ROLE_CODE
 export const isCombinableRoleCode = (code?: string | null) => COMBINABLE_ROLE_CODES.includes((code || '').toUpperCase())
 
-/** What a role is called on screen: the Other role's own name, else the system role's name. */
+/** What a role is called on screen: its own name, else the system role's name. */
 export function roleLabelOf(ul: { roleName?: string | null; role?: { name?: string | null } | null }): string {
   return (ul.roleName && ul.roleName.trim()) || ul.role?.name || ''
 }
@@ -128,7 +133,7 @@ export async function validateAndSanitizeRoleDeptJobCat(
       cleanJobCatId = inhouseCat.id
     }
   } else if (cleanDeptId) {
-    // Non-medical roles (EMPLOYEE, OTHER, VENDOR, …) cannot be in the Medical department.
+    // Non-medical roles cannot be in the Medical department.
     const medDept = await Department.findOne({ where: { code: 'MED' } })
     if (medDept && cleanDeptId === medDept.id) {
       return {
@@ -148,8 +153,10 @@ export async function validateAndSanitizeRoleDeptJobCat(
 /** One role as the client sends it. */
 export interface RoleInput {
   roleCode: string
-  /** Name of an OTHER role. */
+  /** Own name of an Operational Staff or Admin role; empty = the role's name. */
   roleName?: string | null
+  /** Department name of an Admin or Operational Staff role (free text). */
+  departmentLabel?: string | null
   departmentId?: string | null
   /**
    * The department this role had before the edit, when editing an existing role. Lets a role
@@ -165,6 +172,7 @@ export interface ResolvedRole {
   roleId: string
   roleCode: string
   roleName: string | null
+  departmentLabel: string | null
   departmentId: string | null
   /** Rows of this department (null = no department) are this role's existing rows. */
   sourceDepartmentId: string | null
@@ -187,6 +195,10 @@ export function readRolesInput(body: Record<string, unknown>): RoleInput[] | und
     return {
       roleCode: String(o.roleCode ?? o.role_code ?? '').trim(),
       roleName: typeof (o.roleName ?? o.role_name) === 'string' ? String(o.roleName ?? o.role_name) : null,
+      departmentLabel:
+        typeof (o.departmentLabel ?? o.department_label) === 'string'
+          ? String(o.departmentLabel ?? o.department_label)
+          : null,
       departmentId: sanitizeUuid(o.departmentId ?? o.department_id),
       ...(has('originalDepartmentId') || has('original_department_id')
         ? { originalDepartmentId: sanitizeUuid(o.originalDepartmentId ?? o.original_department_id) }
@@ -216,20 +228,15 @@ export async function resolveRoles(inputs: RoleInput[]): Promise<ResolvedRole[]>
     const upper = inputs.map((r) => r.roleCode.toUpperCase())
     const admins = upper.filter((c) => c === ADMIN_ROLE_CODE).length
     const medical = upper.filter((c) => MEDICAL_ADMIN_ROLE_CODES.includes(c)).length
-    if (admins > 0 && medical === 1 && admins === 1 && upper.length === 2) {
-      // Doctor or Nurse + Property Admin: allowed.
-    } else if (admins > 0 && medical === 1) {
-      throw bad('A Doctor or Nurse can have only one Property Admin role besides their own.')
+    if (admins > 0 && admins + medical === upper.length && medical <= 1) {
+      // Several Admin roles (each with its own department and name), plus at most one Doctor or Nurse.
+    } else if (admins > 0 && medical > 1) {
+      throw bad('An Admin can also hold only one Doctor or Nurse role.')
     } else if (admins > 0) {
-      throw bad('Only a Doctor or Nurse can also be a Property Admin.')
+      throw bad('Admin roles can be combined only with each other and one Doctor or Nurse role.')
     } else {
-      throw bad(
-        'Only Operational Staff and Other roles can be combined, and a Doctor or Nurse can also be a Property Admin.',
-      )
+      throw bad('Only Operational Staff roles can be combined, and a Doctor or Nurse can also be an Admin.')
     }
-  }
-  if (inputs.filter((r) => r.roleCode.toUpperCase() === EMPLOYEE_ROLE_CODE).length > 1) {
-    throw bad('An employee can have only one Operational Staff role.')
   }
 
   const resolved: ResolvedRole[] = []
@@ -237,28 +244,36 @@ export async function resolveRoles(inputs: RoleInput[]): Promise<ResolvedRole[]>
   for (const input of inputs) {
     const code = input.roleCode.toUpperCase()
     if (!code) throw bad('Choose a role.')
-    if (RETIRED_ROLE_CODES.includes(code)) throw bad('The Manager role is retired. Use Admin or an employee role.')
+    if (RETIRED_ROLE_CODES.includes(code)) throw bad(retiredRoleMessage(code))
     const role = roleByCode.get(code)
     if (!role) throw bad(`Unknown role: ${input.roleCode}`)
 
     let roleName: string | null = null
-    if (isOtherRoleCode(code)) {
-      roleName = (input.roleName || '').trim().replace(/\s+/g, ' ')
-      if (!roleName) throw bad('Enter a name for each Other role.')
-      if (roleName.length > ROLE_NAME_MAX) throw bad(`Role names can be at most ${ROLE_NAME_MAX} characters.`)
-      const key = roleName.toLowerCase()
-      if (seenNames.has(key)) throw bad(`The role name "${roleName}" is used twice.`)
-      seenNames.add(key)
+    if (NAMEABLE_ROLE_CODES.includes(code)) {
+      roleName = (input.roleName || '').trim().replace(/\s+/g, ' ') || null
+      if (roleName && roleName.length > ROLE_NAME_MAX) {
+        throw bad(`Role names can be at most ${ROLE_NAME_MAX} characters.`)
+      }
+      if (roleName) {
+        const key = roleName.toLowerCase()
+        if (seenNames.has(key)) throw bad(`The role name "${roleName}" is used twice.`)
+        seenNames.add(key)
+      }
+    }
+    // The department's own name for this role: free text for an Admin, or the name an
+    // Operational Staff role's department goes by (its workflow is the department chosen).
+    let departmentLabel: string | null = null
+    if (NAMEABLE_ROLE_CODES.includes(code)) {
+      departmentLabel = (input.departmentLabel || '').trim().replace(/\s+/g, ' ') || null
+      if (departmentLabel && departmentLabel.length > DEPARTMENT_LABEL_MAX) {
+        throw bad(`Department names can be at most ${DEPARTMENT_LABEL_MAX} characters.`)
+      }
     }
 
     const check = await validateAndSanitizeRoleDeptJobCat(code, input.departmentId, input.jobCategoryId)
     if (!check.valid) throw bad(check.error || 'Invalid department or job category.')
-    if (isCombinableRoleCode(code) && !check.cleanDeptId && (inputs.length > 1 || isOtherRoleCode(code))) {
-      throw bad(
-        isOtherRoleCode(code)
-          ? `Choose a department for the role "${roleName}".`
-          : 'Choose a department for the Operational Staff role.',
-      )
+    if (isCombinableRoleCode(code) && !check.cleanDeptId && inputs.length > 1) {
+      throw bad(`Choose a department for the role "${roleName || role.name}".`)
     }
     if (input.locIds.length === 0) {
       throw bad(`Choose at least one property for the role "${roleName || role.name}".`)
@@ -268,6 +283,7 @@ export async function resolveRoles(inputs: RoleInput[]): Promise<ResolvedRole[]>
       roleId: role.id,
       roleCode: code,
       roleName,
+      departmentLabel,
       departmentId: check.cleanDeptId,
       sourceDepartmentId:
         input.originalDepartmentId !== undefined ? (input.originalDepartmentId ?? null) : check.cleanDeptId,
@@ -282,8 +298,23 @@ export async function resolveRoles(inputs: RoleInput[]): Promise<ResolvedRole[]>
     const dup = depts.find((d, i) => depts.indexOf(d) !== i)!
     throw bad(`The ${names.get(dup) || 'same'} department is used by two roles. Each role needs its own department.`)
   }
-  const sources = resolved.map((r) => r.sourceDepartmentId ?? '')
+  // Admin roles have no department: their rows are matched by property instead.
+  const sources = resolved.filter((r) => r.roleCode !== ADMIN_ROLE_CODE).map((r) => r.sourceDepartmentId ?? '')
   if (new Set(sources).size !== sources.length) throw bad('Two roles were sent for the same existing role.')
+  // Permissions are per property, so a property belongs to one of a person's Admin roles only.
+  const adminLoc = new Map<string, string>()
+  for (const r of resolved.filter((x) => x.roleCode === ADMIN_ROLE_CODE)) {
+    for (const locId of r.locIds) {
+      const other = adminLoc.get(locId)
+      if (other !== undefined) {
+        const names = await Property.findByPk(locId, { attributes: ['property_name'] })
+        throw bad(
+          `${names?.property_name || 'A property'} is in two Admin roles ("${other}" and "${r.roleName || 'Admin'}"). Each property can be in one Admin role only.`,
+        )
+      }
+      adminLoc.set(locId, r.roleName || 'Admin')
+    }
+  }
 
   const allLocIds = Array.from(new Set(resolved.flatMap((r) => r.locIds)))
   const found = await Property.count({ where: { id: { [Op.in]: allLocIds }, isDeleted: false } })
@@ -305,8 +336,9 @@ export interface UserRoleSummary {
   roleCode: string | null
   roleName: string | null
   label: string
+  departmentLabel: string | null
   departmentId: string | null
-  department: { id: string; code: string; name: string } | null
+  department: { id: string; code: string; name: string; flowCode: string | null } | null
   jobCategoryId: string | null
   jobCategory: { id: string; code: string | null; name: string } | null
   locIds: string[]
@@ -320,11 +352,12 @@ type RowLike = {
   locId: string
   roleId?: string | null
   roleName?: string | null
+  departmentLabel?: string | null
   departmentId?: string | null
   jobCategoryId?: string | null
   createdAt?: Date | string | null
   role?: { code?: string | null; name?: string | null } | null
-  department?: { id: string; code: string; name: string } | null
+  department?: { id: string; code: string; name: string; flowCode?: string | null } | null
   jobCategory?: { id: string; code?: string | null; name: string } | null
   property?: { property_name?: string | null } | null
 }
@@ -336,7 +369,8 @@ type RowLike = {
 export function groupUserRoles(rows: RowLike[]): UserRoleSummary[] {
   const groups = new Map<string, RowLike[]>()
   for (const row of rows) {
-    const key = row.departmentId || `none:${row.roleId || ''}`
+    // Roles without a department (Admin) are told apart by their name and department name.
+    const key = row.departmentId || `none:${row.roleId || ''}:${row.roleName || ''}:${row.departmentLabel || ''}`
     groups.set(key, [...(groups.get(key) || []), row])
   }
   const firstSeen = (list: RowLike[]) =>
@@ -357,9 +391,15 @@ export function groupUserRoles(rows: RowLike[]): UserRoleSummary[] {
         roleCode: head.role?.code ?? null,
         roleName: head.roleName ?? null,
         label: roleLabelOf(head),
+        departmentLabel: head.departmentLabel ?? null,
         departmentId: head.departmentId ?? null,
         department: head.department
-          ? { id: head.department.id, code: head.department.code, name: head.department.name }
+          ? {
+              id: head.department.id,
+              code: head.department.code,
+              name: head.department.name,
+              flowCode: flowOf(head.department),
+            }
           : null,
         jobCategoryId: head.jobCategoryId ?? null,
         jobCategory: head.jobCategory
@@ -386,6 +426,7 @@ export async function currentRoleInputs(userId: string, transaction?: Transactio
   return groupUserRoles(rows as unknown as RowLike[]).map((r) => ({
     roleCode: r.roleCode || '',
     roleName: r.roleName,
+    departmentLabel: r.departmentLabel,
     departmentId: r.departmentId,
     originalDepartmentId: r.departmentId,
     jobCategoryId: r.jobCategoryId,
@@ -525,6 +566,7 @@ export async function syncUserRoles(params: {
     const values = {
       roleId: role.roleId,
       roleName: role.roleName,
+      departmentLabel: role.departmentLabel,
       departmentId: role.departmentId,
       jobCategoryId: role.jobCategoryId,
       isActive: true,
@@ -534,6 +576,7 @@ export async function syncUserRoles(params: {
       const changed =
         row.roleId !== values.roleId ||
         (row.roleName ?? null) !== values.roleName ||
+        (row.departmentLabel ?? null) !== values.departmentLabel ||
         (row.departmentId ?? null) !== values.departmentId ||
         moving.some((m) => m.row === row) ||
         (row.jobCategoryId ?? null) !== values.jobCategoryId ||
@@ -556,7 +599,7 @@ export async function syncUserRoles(params: {
     }
   }
 
-  // Property Admin permissions belong to the admin role: drop them where it was removed.
+  // Admin permissions belong to the admin role: drop them where it was removed.
   const adminRole = await Role.findOne({ where: { code: ADMIN_ROLE_CODE }, attributes: ['id'], transaction })
   if (adminRole) {
     const adminBefore = new Set(existing.filter((r) => r.roleId === adminRole.id).map((r) => r.locId))
@@ -572,8 +615,8 @@ export async function syncUserRoles(params: {
 }
 
 /**
- * Invariants of a person's rows: one set of role values per department, and at most one
- * Operational Staff role. Throws (rolling the transaction back) when broken.
+ * Invariants of a person's rows: one set of role values per department.
+ * Throws (rolling the transaction back) when broken.
  */
 export async function assertRoleRowsConsistent(userId: string, transaction?: Transaction): Promise<void> {
   const rows = await UserLocation.findAll({
@@ -582,7 +625,6 @@ export async function assertRoleRowsConsistent(userId: string, transaction?: Tra
     ...(transaction ? { transaction } : {}),
   })
   const byDept = new Map<string, string>()
-  const employeeDepts = new Set<string>()
   for (const r of rows as Array<UserLocation & { role?: Role | null }>) {
     if (!r.departmentId) continue
     const sig = `${r.roleId}|${r.roleName ?? ''}|${r.jobCategoryId ?? ''}`
@@ -591,7 +633,5 @@ export async function assertRoleRowsConsistent(userId: string, transaction?: Tra
       throw new Error(`Inconsistent role rows for user ${userId} in department ${r.departmentId}`)
     }
     byDept.set(r.departmentId, sig)
-    if ((r.role?.code || '').toUpperCase() === EMPLOYEE_ROLE_CODE) employeeDepts.add(r.departmentId)
   }
-  if (employeeDepts.size > 1) throw new Error(`User ${userId} has more than one Operational Staff role`)
 }

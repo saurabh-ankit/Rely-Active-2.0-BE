@@ -6,7 +6,19 @@ import { EmployeeManager, Property, Role, User, UserLocation } from '../models/i
  * they work at (employee_managers.managerId, per locId). No chosen admin = "Not reporting".
  */
 
-export const RETIRED_ROLE_CODES = ['MANAGER']
+/** Roles no one can be given any more (their holders were moved to other roles). */
+export const RETIRED_ROLE_CODES = ['MANAGER', 'OTHER', 'VENDOR']
+
+export function retiredRoleMessage(code: string): string {
+  switch (code.toUpperCase()) {
+    case 'OTHER':
+      return 'The Other role is retired. Use Operational Staff and give the role a name.'
+    case 'VENDOR':
+      return 'The Vendor role is no longer available.'
+    default:
+      return 'The Manager role is retired. Use Admin or an employee role.'
+  }
+}
 
 /** Active admins of a property, longest-serving first. */
 export async function locationAdminIds(locId: string, excludeUserIds: string[] = []): Promise<string[]> {

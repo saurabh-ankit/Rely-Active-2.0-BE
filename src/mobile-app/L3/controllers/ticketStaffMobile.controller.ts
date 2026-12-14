@@ -46,6 +46,7 @@ import {
   type UpdateTicketTatInput,
 } from '../../../validations/ticketStaff.validation.js'
 import { activePropertyOf } from '../../../utils/staffLocation.util.js'
+import { departmentIdsOfFlow, flowOf } from '../../../utils/departmentFlow.util.js'
 
 // ── Access control ──────────────────────────────────────────────────────────
 
@@ -56,22 +57,14 @@ const DEPARTMENT_TICKET_CATEGORIES: Record<StaffTicketDepartment, string[]> = {
   CON: [TicketCategory.CONCIERGE],
 }
 
-/** Maps a department to the L3 ticket workflow it belongs to, if any. */
-function resolveStaffTicketDepartment(name?: string | null, code?: string | null): StaffTicketDepartment | null {
-  const codeUpper = (code || '').toUpperCase()
-  const nameUpper = (name || '').toUpperCase()
-  if (
-    codeUpper === 'RNM' ||
-    nameUpper.includes('REPAIR') ||
-    nameUpper.includes('MAINTENANCE') ||
-    nameUpper.includes('R&M')
-  ) {
-    return 'RNM'
-  }
-  if (codeUpper === 'CON' || nameUpper.includes('CONCIERGE')) {
-    return 'CON'
-  }
-  return null
+/** Maps a department to the L3 ticket workflow (its flow) it belongs to, if any. */
+function resolveStaffTicketDepartment(dept: {
+  name?: string | null
+  code?: string | null
+  flowCode?: string | null
+}): StaffTicketDepartment | null {
+  const flow = flowOf(dept)
+  return flow === 'RNM' || flow === 'CON' ? flow : null
 }
 
 interface StaffTicketContext {
@@ -127,11 +120,20 @@ async function getStaffTicketContext(req: AuthenticatedRequest): Promise<StaffTi
     if (locId && userLocation.locId !== locId) continue
     const dept = userLocation.department
     if (!dept || dept.isActive === false) continue
-    const staffDept = resolveStaffTicketDepartment(dept.name, dept.code)
+    const staffDept = resolveStaffTicketDepartment(dept)
     if (!staffDept) continue
     departmentIds.add(dept.id)
     departmentIdsByType[staffDept].push(dept.id)
     DEPARTMENT_TICKET_CATEGORIES[staffDept].forEach((c) => categories.add(c))
+  }
+  // Tickets sit in the standard department of a flow: staff of a department created in that
+  // flow work them too.
+  for (const flow of ['RNM', 'CON'] as const) {
+    if (departmentIdsByType[flow].length === 0) continue
+    for (const id of await departmentIdsOfFlow(flow)) {
+      departmentIds.add(id)
+      if (!departmentIdsByType[flow].includes(id)) departmentIdsByType[flow].push(id)
+    }
   }
 
   if (departmentIds.size === 0) {

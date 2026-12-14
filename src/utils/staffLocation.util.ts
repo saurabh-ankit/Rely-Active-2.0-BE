@@ -21,7 +21,7 @@ const fmt = (d: Date) => d.toISOString().slice(0, 16).replace('T', ' ')
 const ADMIN_CODES = ['ADMIN', 'SUPER_ADMIN']
 
 /**
- * The staff member's active rows. A Doctor or Nurse who is also a Property Admin works in the
+ * The staff member's active rows. A Doctor or Nurse who is also an Admin works in the
  * staff app only at their medical properties: admin-only rows are left out when they hold others.
  */
 async function staffPostings(userId: string) {

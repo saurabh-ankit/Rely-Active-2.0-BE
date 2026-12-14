@@ -11,6 +11,7 @@ import {
   getResidentUnitChangeImpact,
   getResidentCareTeam,
   assignCareTeamMember,
+  getCareTeamCandidates,
   removeCareTeamMember,
   getResidentClinicalData,
   getResidentLabReports,
@@ -177,6 +178,7 @@ router.get('/:id/billing', getResidentBillingData)
 
 // ── Care Team routes ───────────────────────────────────────────────────────
 router.get('/:residentId/care-team', getResidentCareTeam)
+router.get('/:residentId/care-team/candidates', getCareTeamCandidates)
 router.post('/:residentId/care-team', assignCareTeamMember)
 router.delete('/:residentId/care-team/:memberId', removeCareTeamMember)
 

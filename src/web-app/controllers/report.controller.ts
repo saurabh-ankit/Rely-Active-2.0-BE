@@ -21,10 +21,9 @@ import {
   type PreviewReportQuery,
   type ReportKey,
 } from '../../validations/report.validation.js'
+import { getPermissionSet } from '../../services/permission.service.js'
 
-/** Excel reports for one property. Only Super Admins and Admins may see or download them. */
-
-const REPORT_ROLES = ['SUPER_ADMIN', 'ADMIN']
+/** Excel reports for one property: Super Admins, and anyone with Reports access there. */
 /** Safety cap on rows in one file. */
 const MAX_ROWS = 50_000
 
@@ -38,14 +37,9 @@ const FLATS_FROM = `FROM property_units pu
 
 /**
  * The property the reports are for, or an error response. Super Admins may use any property;
- * Admins only those they are assigned to or that belong to a company they are assigned in.
+ * others need View on Reports at that property (Manage Permissions).
  */
 async function resolveProperty(req: AuthenticatedRequest, res: Response): Promise<Property | null> {
-  const roles = req.user?.roles ?? []
-  if (!roles.some((r) => REPORT_ROLES.includes(r))) {
-    res.status(403).json({ success: false, message: 'Only a Super Admin or Admin can view reports.' })
-    return null
-  }
   const locationId = req.params.locationId as string | undefined
   if (!locationId || locationId === 'ALL') {
     res.status(400).json({ success: false, message: 'Select a property to view its reports.' })
@@ -59,19 +53,10 @@ async function resolveProperty(req: AuthenticatedRequest, res: Response): Promis
     res.status(404).json({ success: false, message: 'Property not found.' })
     return null
   }
-  if (!roles.includes('SUPER_ADMIN')) {
-    const [access] = await q<{ ok: number }>(
-      `SELECT 1 AS ok FROM user_locations ul
-      LEFT JOIN properties p ON p.id = ul.locId
-      WHERE ul.userId = :userId AND ul.isDeleted = 0
-        AND (ul.locId = :loc OR COALESCE(ul.companyId, p.companyId) = :companyId)
-      LIMIT 1`,
-      { userId: req.user?.id ?? null, companyId: property.companyId },
-    )
-    if (!access) {
-      res.status(403).json({ success: false, message: 'You do not have access to this property.' })
-      return null
-    }
+  const perms = await getPermissionSet(req.user?.id ?? '', property.id)
+  if (!perms.can('REPORTS', 'view')) {
+    res.status(403).json({ success: false, message: 'You do not have access to reports for this property.' })
+    return null
   }
   return { id: property.id, name: property.name }
 }

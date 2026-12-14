@@ -6,8 +6,13 @@ export interface UserLocationAttributes extends BaseAttributes {
   userId: string
   locId: string
   roleId?: string | null
-  /** Name of an OTHER role (e.g. "Driver"); null for every other role. */
+  /** Custom name of an Operational Staff or Admin role (e.g. "Driver"); null = the role's own name. */
   roleName?: string | null
+  /**
+   * Name the role's department goes by: free text for an Admin (no departmentId), or the name of
+   * an Operational Staff role's department (its departmentId is the workflow).
+   */
+  departmentLabel?: string | null
   companyId?: string | null
   departmentId?: string | null
   jobCategoryId?: string | null
@@ -21,6 +26,7 @@ export type UserLocationCreationAttributes = Optional<
   | 'id'
   | 'roleId'
   | 'roleName'
+  | 'departmentLabel'
   | 'companyId'
   | 'departmentId'
   | 'jobCategoryId'
@@ -47,6 +53,7 @@ export class UserLocation
   declare locId: string
   declare roleId: string | null
   declare roleName: string | null
+  declare departmentLabel: string | null
   declare companyId: string | null
   declare departmentId: string | null
   declare jobCategoryId: string | null
@@ -78,6 +85,10 @@ UserLocation.init(
     },
     roleName: {
       type: DataTypes.STRING(100),
+      allowNull: true,
+    },
+    departmentLabel: {
+      type: DataTypes.STRING(150),
       allowNull: true,
     },
     companyId: {

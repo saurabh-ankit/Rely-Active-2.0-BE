@@ -35,6 +35,7 @@ import { FnbMenuStatus, FnbSubscriptionStatus, FnbDietaryType } from '../../enum
 import { Op } from 'sequelize'
 import { todayYmdLocal } from '../../utils/roster.util.js'
 import { deliveryUnitInclude, showDeliveryUnit } from '../../utils/fnbDeliveryUnit.util.js'
+import { flowWhere } from '../../utils/departmentFlow.util.js'
 
 // ─── From dish.controller.ts ───────────────────────────────────────────
 export async function getAllDishes(req: Request, res: Response): Promise<void> {
@@ -2046,22 +2047,25 @@ export async function getFnbStaffEmployees(req: Request, res: Response): Promise
       authReq.user?.defaultLocationId ||
       undefined
 
-    // Find Food & Beverage department
-    const fnbDepartment = await Department.findOne({
-      where: {
-        [Op.or]: [{ code: 'FNB' }, { name: { [Op.like]: '%Food%Beverage%' } }],
-        isActive: true,
-      },
-    })
+    // Food & Beverage and the departments created in its flow
+    const fnbDepartmentIds = (
+      await Department.findAll({
+        where: {
+          isActive: true,
+          [Op.or]: [flowWhere('FNB'), { flowCode: null, name: { [Op.like]: '%Food%Beverage%' } }],
+        },
+        attributes: ['id'],
+      })
+    ).map((d) => d.id)
 
-    if (!fnbDepartment) {
+    if (fnbDepartmentIds.length === 0) {
       res.status(200).json({ success: true, data: [] })
       return
     }
 
     // Find user locations assigned to FNB department
     const userLocWhere: Record<string, unknown> = {
-      departmentId: fnbDepartment.id,
+      departmentId: { [Op.in]: fnbDepartmentIds },
       isDeleted: false,
     }
     if (locId) {

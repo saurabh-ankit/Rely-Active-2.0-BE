@@ -30,9 +30,10 @@ import {
 import { invoicedSourceIds } from '../../../services/billing/invoicedSources.js'
 import { ServiceType } from '../../../enums/billing.enum.js'
 import { activePropertyOf } from '../../../utils/staffLocation.util.js'
+import { flowWhere } from '../../../utils/departmentFlow.util.js'
 
 /** Department whose staff mark residents' dine-in and event attendance. */
-export const ATTENDANCE_DEPARTMENT_CODE = 'ATT'
+export const ATTENDANCE_DEPARTMENT_CODE = 'ATT' as const
 
 /** Registrations the attendance staff work with: booked ones, and ones already marked. */
 const MARKABLE_STATUSES = [RegistrationStatus.CONFIRMED, RegistrationStatus.ATTENDED, RegistrationStatus.NO_SHOW]
@@ -51,7 +52,7 @@ export async function requireAttendanceStaff(req: Request, res: Response, next: 
     if (ctx.isSuperAdmin) return next()
     const inAttendance = await UserLocation.count({
       where: { userId: id, isDeleted: false },
-      include: [{ model: Department, as: 'department', where: { code: ATTENDANCE_DEPARTMENT_CODE }, required: true }],
+      include: [{ model: Department, as: 'department', where: flowWhere(ATTENDANCE_DEPARTMENT_CODE), required: true }],
     })
     if (!inAttendance) {
       res.status(403).json({ success: false, message: 'Only Attendance staff can mark attendance.' })

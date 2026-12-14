@@ -5,9 +5,10 @@ import {
   type NotificationSeverity,
 } from '../../enums/notification.enum.js'
 import { Op } from 'sequelize'
-import { Department, TicketFeedback, UserLocation, type Ticket } from '../../models/index.js'
+import { TicketFeedback, UserLocation, type Ticket } from '../../models/index.js'
 import type { NotificationActorInput } from './notificationAudience.service.js'
 import { createNotificationEvent, type NotificationRecipientInput } from './notification.service.js'
+import { departmentIdsOfFlow, sameFlowDepartmentIds, TICKET_FLOWS } from '../../utils/departmentFlow.util.js'
 
 export interface PublishTicketNotificationInput {
   ticket: Ticket
@@ -26,9 +27,6 @@ export interface PublishTicketNotificationInput {
   severity?: NotificationSeverity
 }
 
-/** Departments that work on tickets; their staff get the property-wide ticket notifications. */
-const TICKET_DEPARTMENT_CODES = ['RNM', 'CON']
-
 /**
  * Staff at the ticket's property who should hear about a new or escalated ticket:
  * property admins (mapped without a department) and staff of the ticket's department
@@ -40,17 +38,17 @@ export async function listLocationStaffRecipients(
   departmentId?: string | null,
 ): Promise<NotificationRecipientInput[]> {
   if (!locId) return []
+  // The ticket's department and the departments created in its flow; else every ticket department.
+  const departmentIds = departmentId
+    ? await sameFlowDepartmentIds(departmentId)
+    : await departmentIdsOfFlow(TICKET_FLOWS)
   const locationStaff = await UserLocation.findAll({
     where: {
       locId,
       isDeleted: false,
-      [Op.or]: [
-        { departmentId: null },
-        departmentId ? { departmentId } : { '$department.code$': { [Op.in]: TICKET_DEPARTMENT_CODES } },
-      ],
+      [Op.or]: [{ departmentId: null }, { departmentId: { [Op.in]: departmentIds } }],
     },
     attributes: ['userId'],
-    include: [{ model: Department, as: 'department', attributes: [], required: false }],
   })
   const userIds = new Set(
     locationStaff

@@ -1,6 +1,7 @@
 import { UserLocationPermission } from '../models/index.js'
 import { flattenCatalog, parentKeyOf } from '../config/permissions/resourceCatalog.js'
 import { AuthorizationService } from './authorization.service.js'
+import { flowOf, type DepartmentFlow } from '../utils/departmentFlow.util.js'
 
 export type PermissionAction = 'view' | 'create' | 'update' | 'delete'
 
@@ -10,18 +11,19 @@ export const PERMISSION_ACTIONS: PermissionAction[] = ['view', 'create', 'update
 /**
  * Department staff get their department's module without explicit grants. This mirrors
  * the frontend's department-manager shortcuts (src/hooks/useLocation.ts) so screens and
- * APIs agree. Matched on department code, or on the name like the frontend does.
+ * APIs agree. Matched on the department's flow, so a department created in a flow counts too.
  */
-const departmentModules = (code: string, name: string): string[] => {
-  const c = code.toUpperCase()
-  const n = name.toUpperCase()
-  if (c === 'RNM' || n.includes('REPAIR') || n.includes('MAINTENANCE') || n.includes('R&M')) return ['TICKETS']
-  if (c === 'CON' || n.includes('CONCIERGE')) return ['TICKETS']
-  if (c === 'FNB' || n.includes('FOOD') || n.includes('BEVERAGE') || n.includes('F&B')) return ['FNB']
-  if (c === 'EVT' || c === 'EVENT' || c === 'EVENTS' || n.includes('EVENT')) return ['EVENTS']
-  if (c === 'SEC' || c === 'GNS' || c === 'SECURITY' || n.includes('GATE') || n.includes('SECURITY')) return ['GNS']
-  if (c === 'HK' || n.includes('HOUSEKEEPING')) return ['ROSTER', 'EMPLOYEE']
-  return []
+const FLOW_MODULES: Partial<Record<DepartmentFlow, string[]>> = {
+  RNM: ['TICKETS'],
+  CON: ['TICKETS'],
+  FNB: ['FNB'],
+  EVT: ['EVENTS'],
+  SEC: ['GNS'],
+  HK: ['ROSTER', 'EMPLOYEE'],
+}
+const departmentModules = (code: string, name: string, flowCode?: string | null): string[] => {
+  const flow = flowOf({ code, name, flowCode: flowCode ?? null })
+  return (flow && FLOW_MODULES[flow]) || []
 }
 
 const rootOf = (key: string) => key.split('.')[0]!
@@ -55,7 +57,8 @@ export async function getPermissionSet(userId: string, locationId: string | null
   const deptModules = new Set(
     ctx.scopes
       .filter((s) => !s.locationId || s.locationId === locationId)
-      .flatMap((s) => departmentModules(s.departmentCode || '', s.departmentName || '')),
+      // Admin rows have no department, so an Admin's own department label grants nothing.
+      .flatMap((s) => departmentModules(s.departmentCode || '', s.departmentName || '', s.departmentFlow)),
   )
 
   const has = (key: string, action: PermissionAction) => granted.has(`${key}:${action}`) || deptModules.has(rootOf(key))

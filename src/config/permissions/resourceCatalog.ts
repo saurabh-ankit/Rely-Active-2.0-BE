@@ -9,14 +9,16 @@
  *   1. Add the entry here (sub-module keys are `PARENT.CHILD`).
  *   2. Pick `grant`: 'inherit' copies what admins already have on the parent module
  *      (default for sub-modules, so splitting a module never takes access away);
- *      'none' starts with nobody (default for new modules; super admins always pass).
+ *      'none' starts with nobody (default for new modules; super admins always pass);
+ *      'admins' gives every Admin full access at their properties (for a screen all
+ *      Admins could already open, so making it a permission takes nothing away).
  *   3. Add the same key to the frontend `src/lib/permissions/resourceKeys.ts`.
  *   4. Protect routes with `authorizeResource` / `resourceGuard` and gate the screens.
  *   5. Restart the server — the row appears in the access matrix.
  * Removing an entry deactivates the resource (grants are kept in case it returns).
  */
 
-export type ResourceGrant = 'inherit' | 'none'
+export type ResourceGrant = 'inherit' | 'none' | 'admins'
 
 export interface CatalogEntry {
   key: string
@@ -146,6 +148,22 @@ export const RESOURCE_CATALOG = [
       { key: 'EVENTS.VENUES', name: 'Venues', description: 'Event venues' },
       { key: 'EVENTS.REQUESTS', name: 'Event requests', description: 'Event requests from residents' },
     ],
+  },
+  {
+    key: 'AMENITIES',
+    name: 'Amenities',
+    description: 'Amenity slots, bookings and blocks',
+    grant: 'admins',
+    children: [
+      { key: 'AMENITIES.BOOKINGS', name: 'Bookings', description: 'Book and cancel slots, booking history' },
+      { key: 'AMENITIES.SLOTS', name: 'Slots & blocks', description: 'Slot timings and capacity, blocking slots' },
+    ],
+  },
+  {
+    key: 'REPORTS',
+    name: 'Reports',
+    description: 'Excel reports of the property: preview and download',
+    grant: 'admins',
   },
   {
     key: 'ACTIVITY_CALENDAR',

@@ -2,7 +2,9 @@ import { Op } from 'sequelize'
 import sequelize from '../config/db/index.js'
 import { logger } from '../config/logger.js'
 import { flattenCatalog } from '../config/permissions/resourceCatalog.js'
-import { Resource, UserLocationPermission } from '../models/index.js'
+import { Resource, Role, UserLocation, UserLocationPermission } from '../models/index.js'
+
+const ALL_ACTIONS = ['view', 'create', 'update', 'delete'] as const
 
 /**
  * Writes the resource catalogue to the `resources` table. Safe to run on every start:
@@ -10,6 +12,7 @@ import { Resource, UserLocationPermission } from '../models/index.js'
  * - deactivates keys no longer in the catalogue (their grants are kept),
  * - for a resource whose starting grants haven't been applied yet: with `grant: 'inherit'`,
  *   everyone who holds an action on the parent module gets the same action on it.
+ *   With `grant: 'admins'`, every Admin gets every action on it at the properties they administer.
  *   This happens once (stamped in `grantsAppliedAt`), so access an admin removes later
  *   is never re-added.
  */
@@ -78,9 +81,40 @@ export async function syncResourceCatalog(): Promise<void> {
           }))
         if (toCreate.length) await UserLocationPermission.bulkCreate(toCreate, { transaction })
         inherited += toCreate.length
+      } else if (entry.grant === 'admins') {
+        const adminRows = await UserLocation.findAll({
+          where: { isActive: true, isDeleted: false },
+          attributes: ['userId', 'locId'],
+          include: [{ model: Role, as: 'role', attributes: [], where: { code: 'ADMIN' }, required: true }],
+          transaction,
+        })
+        const already = await UserLocationPermission.findAll({
+          where: { resourceKey: entry.key, isDeleted: false },
+          attributes: ['userId', 'locationId', 'permission'],
+          transaction,
+        })
+        const have = new Set(already.map((g) => `${g.userId}|${g.locationId}|${g.permission}`))
+        const toCreate = []
+        for (const ul of adminRows) {
+          for (const permission of ALL_ACTIONS) {
+            const k = `${ul.userId}|${ul.locId}|${permission}`
+            if (have.has(k)) continue
+            have.add(k)
+            toCreate.push({
+              userId: ul.userId,
+              locationId: ul.locId,
+              resourceKey: entry.key,
+              permission,
+              isActive: true,
+              isDeleted: false,
+            })
+          }
+        }
+        if (toCreate.length) await UserLocationPermission.bulkCreate(toCreate, { transaction })
+        inherited += toCreate.length
       }
       await row.update({ grantsAppliedAt: new Date() }, { transaction })
     }
-    if (inherited) logger.info({ inherited }, 'Resource catalogue: inherited sub-module grants')
+    if (inherited) logger.info({ inherited }, 'Resource catalogue: starting grants applied')
   })
 }

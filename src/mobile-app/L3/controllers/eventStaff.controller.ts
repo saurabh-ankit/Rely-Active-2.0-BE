@@ -6,9 +6,10 @@ import { Department, Event, EventRegistration, EventVenue, UserLocation } from '
 import { AuthorizationService } from '../../../services/authorization.service.js'
 import { localDayBounds, todayDay } from '../../../utils/billing/dates.js'
 import { activePropertyOf } from '../../../utils/staffLocation.util.js'
+import { flowWhere } from '../../../utils/departmentFlow.util.js'
 
 /** Department whose staff run the property's events. */
-export const EVENT_DEPARTMENT_CODE = 'EVT'
+export const EVENT_DEPARTMENT_CODE = 'EVT' as const
 
 /** Days ahead the events list covers by default (and at most). */
 const DEFAULT_DAYS = 14
@@ -32,7 +33,7 @@ export async function requireEventStaff(req: Request, res: Response, next: NextF
     if (ctx.isSuperAdmin) return next()
     const inEvents = await UserLocation.count({
       where: { userId: id, isDeleted: false, isActive: true },
-      include: [{ model: Department, as: 'department', where: { code: EVENT_DEPARTMENT_CODE }, required: true }],
+      include: [{ model: Department, as: 'department', where: flowWhere(EVENT_DEPARTMENT_CODE), required: true }],
     })
     if (!inEvents) {
       res.status(403).json({ success: false, message: 'Only Event staff can see the events list.' })
