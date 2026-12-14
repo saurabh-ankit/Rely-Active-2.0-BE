@@ -97,7 +97,8 @@ export async function loadAvailability(residentIds: Array<string | null | undefi
       since: row.pausedAt.toISOString(),
       reason: row.reason ?? null,
     }
-    ctx.pauses.set(`${row.serviceType}:${row.sourceId}`, availability)
+    // A medication paused for one time of day is keyed `type:id:timeOfDay`; a whole-item pause has no time.
+    ctx.pauses.set(`${row.serviceType}:${row.sourceId}${row.timeOfDay ? `:${row.timeOfDay}` : ''}`, availability)
   }
   return ctx
 }
@@ -135,12 +136,24 @@ function serviceAvailability(
   return found[0] ?? null
 }
 
-export const medicationAvailability = (
+/**
+ * A medicine is held when it is paused whole, or when the dose's own time of day is paused.
+ * `timeOfDay` as a list is for the whole card: held only if every one of those times is paused.
+ */
+export function medicationAvailability(
   ctx: AvailabilityContext,
   kind: 'MEDICATION' | 'INSULIN',
   row: AvailabilitySubject & { id: string },
   dueAt?: Date,
-) => serviceAvailability(ctx, row, [[PausableServiceType[kind], row.id]], dueAt)
+  timeOfDay?: string | string[] | null,
+): Availability | null {
+  const type = PausableServiceType[kind]
+  const whole = serviceAvailability(ctx, row, [[type, row.id]], dueAt)
+  if (whole || !timeOfDay || (Array.isArray(timeOfDay) && timeOfDay.length === 0)) return whole
+  if (!Array.isArray(timeOfDay)) return serviceAvailability(ctx, row, [[type, `${row.id}:${timeOfDay}`]], dueAt)
+  const each = timeOfDay.map((t) => serviceAvailability(ctx, row, [[type, `${row.id}:${t}`]], dueAt))
+  return each.every(Boolean) ? each[0]! : null
+}
 
 export const careTaskAvailability = (
   ctx: AvailabilityContext,

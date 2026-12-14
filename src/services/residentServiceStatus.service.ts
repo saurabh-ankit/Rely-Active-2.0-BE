@@ -39,6 +39,7 @@ export async function getServiceStatus(residentId: string, familyMemberId: strin
     paused: rows.map((row) => ({
       serviceType: row.serviceType,
       sourceId: row.sourceId,
+      timeOfDay: row.timeOfDay,
       eventId: eventIds.get(row.sourceId) ?? null,
       label: row.sourceLabel,
       expectedResumeDate: row.expectedResumeDate,

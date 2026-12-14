@@ -12,6 +12,8 @@ export interface ResidentServicePauseAttributes extends BaseAttributes {
   serviceType: PausableServiceType
   sourceId: string
   sourceLabel: string
+  /** Medication / insulin only: the one time of day that is paused. Null = the whole item. */
+  timeOfDay?: string | null
   status: ServicePauseStatus
   reason?: string | null
   expectedResumeDate?: string | null
@@ -27,6 +29,7 @@ export type ResidentServicePauseCreationAttributes = Optional<
   ResidentServicePauseAttributes,
   | 'id'
   | 'familyMemberId'
+  | 'timeOfDay'
   | 'status'
   | 'reason'
   | 'expectedResumeDate'
@@ -52,6 +55,7 @@ export class ResidentServicePause
   declare serviceType: PausableServiceType
   declare sourceId: string
   declare sourceLabel: string
+  declare timeOfDay: string | null
   declare status: ServicePauseStatus
   declare reason: string | null
   declare expectedResumeDate: string | null
@@ -75,6 +79,11 @@ ResidentServicePause.init(
     serviceType: { type: DataTypes.ENUM(...Object.values(PausableServiceType)), allowNull: false },
     sourceId: { type: DataTypes.UUID, allowNull: false, comment: 'Id of the paused row in its own table' },
     sourceLabel: { type: DataTypes.STRING(255), allowNull: false },
+    timeOfDay: {
+      type: DataTypes.STRING(16),
+      allowNull: true,
+      comment: 'Paused time of a medication; null = whole item',
+    },
     status: {
       type: DataTypes.ENUM(...Object.values(ServicePauseStatus)),
       allowNull: false,

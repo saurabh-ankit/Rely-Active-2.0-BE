@@ -7,6 +7,12 @@ export const pauseServicesSchema = z.object({
       z.object({
         serviceType: z.nativeEnum(PausableServiceType),
         sourceId: z.string().uuid('Valid service ID is required'),
+        /** Medication / insulin: only these times of day. Omitted = every time that is still running. */
+        timeOfDays: z
+          .array(z.enum(['morning', 'afternoon', 'evening', 'night']))
+          .min(1)
+          .max(4)
+          .optional(),
       }),
     )
     .min(1, 'Select at least one service')

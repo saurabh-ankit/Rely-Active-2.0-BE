@@ -8,6 +8,7 @@ import gnsRouter from './gns.routes.js'
 import eventMobileRouter, { eventVenueMobileRouter, eventRequestMobileRouter } from './eventMobile.routes.js'
 import appointmentMobileRouter from './appointmentMobile.routes.js'
 import medicalHistoryMobileRouter from './medicalHistoryMobile.routes.js'
+import medicationMobileRouter from './medicationMobile.routes.js'
 import careTeamMobileRouter from './careTeamMobile.routes.js'
 import assistantMobileRouter from './assistantMobile.routes.js'
 import feedbackMobileRouter, { advertisementMobileRouter } from './feedbackMobile.routes.js'
@@ -73,6 +74,9 @@ l1MobileRouter.use('/appointments', appointmentMobileRouter)
 
 // ── Medical History (/api/v1/mobile/l1/medical/history) ──
 l1MobileRouter.use('/medical/history', medicalHistoryMobileRouter)
+
+// ── Medications (/api/v1/mobile/l1/medical/medications) ──
+l1MobileRouter.use('/medical/medications', medicationMobileRouter)
 
 // ── Care team (/api/v1/mobile/l1/medical/care-team) ──
 l1MobileRouter.use('/medical/care-team', careTeamMobileRouter)
