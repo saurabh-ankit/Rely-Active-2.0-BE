@@ -9,56 +9,53 @@ import { registerDeviceTokenSafe } from '../../../services/notifications/notific
 import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
 import { describeStaffLocations } from '../../../utils/staffLocation.util.js'
 import { groupUserRoles, roleLabelOf } from '../../../services/userRoles.service.js'
+import { flowOf } from '../../../utils/departmentFlow.util.js'
 
-const ALLOWED_L3_DEPT_CODES = ['FNB', 'SEC', 'CON', 'RNM', 'HK', 'HOUSEKEEPING', 'EVT', 'EVENTS', 'MED', 'ATT']
+type DeptRef = { name?: string | null; code?: string | null; flowCode?: string | null } | null | undefined
 
-export function isAllowedL3Department(deptName?: string | null, deptCode?: string | null): boolean {
-  if (deptCode && ALLOWED_L3_DEPT_CODES.includes(deptCode.toUpperCase())) {
-    return true
+/** Departments whose staff use the L3 app: every department in a flow (standard or custom). */
+export function isAllowedL3Department(dept: DeptRef): boolean {
+  return flowOf(dept) !== null
+}
+
+export function isHousekeepingDepartment(dept: DeptRef): boolean {
+  return flowOf(dept) === 'HK'
+}
+
+/**
+ * A department as the L3 app sees it: `code` is its flow (the app picks screens from it),
+ * `name` is the name the role's department was given (else the department's own name),
+ * `departmentCode` its real code.
+ */
+export function l3Department(
+  dept: { id: string; code: string; name: string; flowCode?: string | null },
+  label?: string | null,
+) {
+  return {
+    id: dept.id,
+    code: flowOf(dept) || dept.code,
+    name: label?.trim() || dept.name,
+    departmentCode: dept.code,
+    flowCode: flowOf(dept),
   }
-  if (!deptName) return false
-  const nameUpper = deptName.toUpperCase()
-  return (
-    nameUpper.includes('FOOD') ||
-    nameUpper.includes('BEVERAGE') ||
-    nameUpper.includes('F&B') ||
-    nameUpper.includes('FNB') ||
-    nameUpper.includes('SECURITY') ||
-    nameUpper.includes('GATE') ||
-    nameUpper.includes('CONCIERGE') ||
-    nameUpper.includes('REPAIR') ||
-    nameUpper.includes('MAINTENANCE') ||
-    nameUpper.includes('R&M') ||
-    nameUpper.includes('HOUSEKEEPING') ||
-    nameUpper.includes('CLEANING') ||
-    nameUpper.includes('EVENT') ||
-    nameUpper.includes('MED')
-  )
 }
 
-export function isHousekeepingDepartment(deptName?: string | null, deptCode?: string | null): boolean {
-  const code = (deptCode || '').toUpperCase()
-  if (code === 'HK' || code === 'HOUSEKEEPING') return true
-  const nameUpper = (deptName || '').toUpperCase()
-  return nameUpper.includes('HOUSEKEEPING') || nameUpper.includes('CLEANING')
-}
-
-/** Role code/name for Operational Staff and named Other roles (L3 field staff). */
+/** Role code/name for Operational Staff (L3 field staff). */
 export function isOperationalStaffRole(roleCode?: string | null, roleName?: string | null): boolean {
   const code = (roleCode || '').toUpperCase()
-  if (code === 'EMPLOYEE' || code === 'OTHER') return true
+  if (code === 'EMPLOYEE') return true
   const name = (roleName || '').toUpperCase()
   return name.includes('OPERATIONAL STAFF') || name.includes('EMPLOYEE')
 }
 
 /** Only Operational Staff use the L3 app for Housekeeping; admins use the web app. */
 export function isL3EligibleUserLocation(ul: {
-  department?: { name?: string | null; code?: string | null } | null
+  department?: { name?: string | null; code?: string | null; flowCode?: string | null } | null
   role?: { name?: string | null; code?: string | null } | null
 }): boolean {
   const dept = ul.department
-  if (!dept || !isAllowedL3Department(dept.name, dept.code)) return false
-  if (isHousekeepingDepartment(dept.name, dept.code)) {
+  if (!dept || !isAllowedL3Department(dept)) return false
+  if (isHousekeepingDepartment(dept)) {
     return isOperationalStaffRole(ul.role?.code, ul.role?.name)
   }
   return true
@@ -86,7 +83,7 @@ function describeStaffUser(
       roleCode: r.roleCode,
       roleName: r.roleName,
       label: r.label,
-      department: r.department,
+      department: r.department ? l3Department(r.department, r.departmentLabel) : null,
       jobCategory: r.jobCategory,
       locIds: r.locIds,
       locations: r.locations,
@@ -94,11 +91,11 @@ function describeStaffUser(
   )
 
   const primaryFlow = flows[0]
-  const primaryDept: { id: string; code: string; name: string } | null =
+  const primaryDept: ReturnType<typeof l3Department> | null =
     primaryFlow?.department ||
     (() => {
-      const d = userDepts.find((x) => isAllowedL3Department(x.name, x.code)) || userDepts[0]
-      return d ? { id: d.id, code: d.code, name: d.name } : null
+      const d = userDepts.find((x) => isAllowedL3Department(x)) || userDepts[0]
+      return d ? l3Department(d, activeLocs.find((ul) => ul.departmentId === d.id)?.departmentLabel) : null
     })()
   const primaryUserLoc =
     eligibleLocs.find((ul) => ul.departmentId === primaryDept?.id) ||
@@ -106,7 +103,7 @@ function describeStaffUser(
     activeLocs.find((ul) => ul.departmentId === primaryDept?.id) ||
     activeLocs[0]
 
-  // A Doctor or Nurse who is also a Property Admin: admin-only properties are not staff-app properties.
+  // A Doctor or Nurse who is also an Admin: admin-only properties are not staff-app properties.
   const isAdminRow = (ul: any) => ['ADMIN', 'SUPER_ADMIN'].includes(String(ul.role?.code || '').toUpperCase())
   const workLocs = activeLocs.some((ul) => !isAdminRow(ul)) ? activeLocs.filter((ul) => !isAdminRow(ul)) : activeLocs
 
@@ -119,10 +116,14 @@ function describeStaffUser(
     .filter((l) => Boolean(l.id && l.id !== 'undefined' && l.id !== 'null'))
     .filter((l) => (seen.has(l.id) ? false : (seen.add(l.id), true)))
 
+  // The department name typed for the person's role there, if any.
+  const labelOfDept = new Map<string, string>()
+  for (const ul of activeLocs)
+    if (ul.departmentId && ul.departmentLabel) labelOfDept.set(ul.departmentId, ul.departmentLabel)
   const deptSeen = new Set<string>()
   const assignedDepartments = userDepts
     .filter((d) => (deptSeen.has(d.id) ? false : (deptSeen.add(d.id), true)))
-    .map((d) => ({ id: d.id, code: d.code, name: d.name }))
+    .map((d) => l3Department(d, labelOfDept.get(d.id)))
 
   const payload = {
     id: user.id,
@@ -251,7 +252,7 @@ export async function staffLogin(req: Request, res: Response): Promise<void> {
       .filter((d): d is Department => Boolean(d && d.isActive !== false))
 
     const hasAllowedDept =
-      authCtx.isSuperAdmin || isNurseOrMedical || eligibleDepts.some((d) => isAllowedL3Department(d.name, d.code))
+      authCtx.isSuperAdmin || isNurseOrMedical || eligibleDepts.some((d) => isAllowedL3Department(d))
 
     if (!hasAllowedDept) {
       res.status(403).json({

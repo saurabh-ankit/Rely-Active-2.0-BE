@@ -17,13 +17,12 @@ export async function seedRbacData() {
       description: 'Platform-level administrator with full system access',
       isSystem: true,
     },
-    { name: 'Property Admin', code: 'ADMIN', description: 'Property-level administrator', isSystem: true },
+    { name: 'Admin', code: 'ADMIN', description: 'Property-level administrator', isSystem: true },
     { name: 'Department Manager', code: 'MANAGER', description: 'Department-level manager', isSystem: true },
     { name: 'Operational Staff', code: 'EMPLOYEE', description: 'Operational staff member', isSystem: true },
     { name: 'Doctor', code: 'DOCTOR', description: 'Medical practitioner', isSystem: true },
     { name: 'Nurse', code: 'NURSE', description: 'Nursing staff member', isSystem: true },
     { name: 'Caregiver', code: 'CAREGIVER', description: 'Assigned resident caregiver', isSystem: true },
-    { name: 'Vendor', code: 'VENDOR', description: 'External contractor', isSystem: true },
   ]
 
   // Remove obsolete Resident role if present

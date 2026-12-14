@@ -28,6 +28,7 @@ import {
   UserDetail,
   UserLocation,
   Role,
+  JobCategory,
   ResidentCareTeam,
   ResidentDocument,
   ResidentConditionLog,
@@ -49,6 +50,8 @@ import type { ResidentTimelineQuery } from '../../validations/residentTimeline.v
 import type { CreateResidentDocumentInput } from '../../validations/residentDocument.validation.js'
 import type { UpdateResidentConditionInput } from '../../validations/residentCondition.validation.js'
 import { verifyToken } from '../../utils/jwt.js'
+import { getPermissionSet } from '../../services/permission.service.js'
+import { isInhouseCategory, resolveResidentCareRole } from '../../utils/residentCareRole.util.js'
 import sequelize from '../../config/db/index.js'
 import {
   applyUnitChange,
@@ -568,6 +571,7 @@ export async function getAllResidents(req: Request, res: Response): Promise<void
 
     const out = await getOutSubjectKeys(residents.map((r) => r.id))
     const mccd = await getLifeRecordStatuses(residents.map((r) => r.id))
+    const careTeams = await getCareTeamsBySubject(residents.map((r) => r.id))
     res.status(200).json({
       success: true,
       data: residents.map((r) => {
@@ -576,10 +580,12 @@ export async function getAllResidents(req: Request, res: Response): Promise<void
           ...json,
           isOut: out.has(r.id),
           lifeRecordStatus: mccd.get(r.id) ?? null,
+          careTeam: careTeams.get(r.id) ?? [],
           familyMembers: json.familyMembers?.map((m) => ({
             ...m,
             isOut: out.has(subjectKey(r.id, m.id)),
             lifeRecordStatus: mccd.get(subjectKey(r.id, m.id)) ?? null,
+            careTeam: careTeams.get(subjectKey(r.id, m.id)) ?? [],
           })),
         }
       }),
@@ -1965,6 +1971,138 @@ export async function getResidentTimelineData(req: AuthenticatedRequest, res: Re
 
 // ── Care Team ─────────────────────────────────────────────────────────────────
 
+/** A care team member as the resident list shows them. */
+interface CareTeamSummary {
+  id: string
+  userId: string
+  role: CareTeamRole
+  name: string
+  photoUrl: string | null
+}
+
+/**
+ * Active care teams of these households, keyed by clinical subject (resident id, or
+ * `residentId:familyMemberId`), in one query.
+ */
+async function getCareTeamsBySubject(residentIds: string[]): Promise<Map<string, CareTeamSummary[]>> {
+  const bySubject = new Map<string, CareTeamSummary[]>()
+  if (residentIds.length === 0) return bySubject
+  const rows = (await ResidentCareTeam.findAll({
+    where: { residentId: residentIds, isActive: true, isDeleted: false },
+    attributes: ['id', 'residentId', 'familyMemberId', 'userId', 'role'],
+    include: [
+      {
+        model: User,
+        as: 'user',
+        attributes: ['id', 'username'],
+        where: { isDeleted: false },
+        include: [
+          { model: UserDetail, as: 'profile', attributes: ['firstName', 'lastName', 'photoUrl'], required: false },
+        ],
+      },
+    ],
+    order: [['createdAt', 'ASC']],
+  })) as Array<ResidentCareTeam & { user?: User & { profile?: UserDetail | null } }>
+  for (const row of rows) {
+    const key = subjectKey(row.residentId, row.familyMemberId)
+    const profile = row.user?.profile
+    const name = `${profile?.firstName || ''} ${profile?.lastName || ''}`.trim() || row.user?.username || 'Staff'
+    if (!bySubject.has(key)) bySubject.set(key, [])
+    bySubject
+      .get(key)!
+      .push({ id: row.id, userId: row.userId, role: row.role, name, photoUrl: profile?.photoUrl ?? null })
+  }
+  return bySubject
+}
+
+/**
+ * Who may change a resident's care team: Super Admins, and anyone who can update the resident's
+ * Medical tab or the roster at the resident's property (the roster's "Manage residents" edits the
+ * same rows). Sends 403 and returns false otherwise.
+ */
+async function canEditCareTeam(req: AuthenticatedRequest, res: Response, locId: string): Promise<boolean> {
+  const perms = await getPermissionSet(req.user?.id ?? '', locId)
+  if (perms.can('RESIDENT.MEDICAL', 'update') || perms.can('ROSTER', 'update')) return true
+  res.status(403).json({ success: false, message: 'You do not have access to change this care team.' })
+  return false
+}
+
+/**
+ * GET /residents/:residentId/care-team/candidates
+ * Staff of the resident's property who can join the care team: nurses, caregivers and in-house
+ * doctors (visiting doctors have no fixed residents), the same people the roster's
+ * "Manage residents" accepts.
+ */
+export async function getCareTeamCandidates(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const residentId = String(req.params.residentId)
+    const resident = await Resident.findOne({
+      where: { id: residentId, isDeleted: false },
+      attributes: ['id', 'locId'],
+    })
+    if (!resident) {
+      res.status(404).json({ success: false, message: 'Resident not found' })
+      return
+    }
+
+    const rows = (await UserLocation.findAll({
+      where: { locId: resident.locId, isActive: true, isDeleted: false },
+      include: [
+        { model: Role, as: 'role', attributes: ['code'], where: { code: ['NURSE', 'CAREGIVER', 'DOCTOR'] } },
+        { model: JobCategory, as: 'jobCategory', attributes: ['code', 'name'], required: false },
+        {
+          model: User,
+          as: 'user',
+          attributes: ['id', 'username'],
+          where: { isActive: true, isDeleted: false },
+          include: [
+            {
+              model: UserDetail,
+              as: 'profile',
+              attributes: ['firstName', 'lastName', 'photoUrl', 'employeeCode'],
+              required: false,
+            },
+          ],
+        },
+      ],
+    })) as Array<
+      UserLocation & {
+        role?: Role
+        jobCategory?: JobCategory | null
+        user?: User & { profile?: UserDetail | null }
+      }
+    >
+
+    // One entry per person, with the same role order as resolveResidentCareRole.
+    const RANK: Record<string, number> = { NURSE: 0, CAREGIVER: 1, DOCTOR: 2 }
+    const byUser = new Map<
+      string,
+      { userId: string; role: CareTeamRole; name: string; photoUrl: string | null; employeeCode: string | null }
+    >()
+    for (const ul of rows) {
+      const code = ul.role?.code as CareTeamRole | undefined
+      if (!code || !ul.user) continue
+      if (code === 'DOCTOR' && !isInhouseCategory(ul.jobCategory)) continue
+      const prev = byUser.get(ul.userId)
+      if (prev && RANK[prev.role]! <= RANK[code]!) continue
+      const profile = ul.user.profile
+      const name = `${profile?.firstName || ''} ${profile?.lastName || ''}`.trim() || ul.user.username || 'Staff'
+      byUser.set(ul.userId, {
+        userId: ul.userId,
+        role: code,
+        name,
+        photoUrl: profile?.photoUrl ?? null,
+        employeeCode: profile?.employeeCode ?? null,
+      })
+    }
+    const data = [...byUser.values()].sort((a, b) => a.name.localeCompare(b.name))
+    res.status(200).json({ success: true, data })
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Unknown error'
+    res.status(500).json({ success: false, message })
+  }
+}
+
 /**
  * GET /residents/:residentId/care-team
  * Returns the care team (doctors + nurses) assigned to a resident.
@@ -2009,11 +2147,11 @@ export async function getResidentCareTeam(req: Request, res: Response): Promise<
 export async function assignCareTeamMember(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const { residentId } = req.params
-    const { userId, role, locId, note } = req.body
+    const { userId, role, note } = req.body
     const operatingUserId = req.user?.id || null
 
-    if (!userId || !role || !locId) {
-      res.status(400).json({ success: false, message: 'userId, role, and locId are required' })
+    if (!userId || !role) {
+      res.status(400).json({ success: false, message: 'userId and role are required' })
       return
     }
 
@@ -2028,6 +2166,9 @@ export async function assignCareTeamMember(req: AuthenticatedRequest, res: Respo
       res.status(404).json({ success: false, message: 'Resident not found' })
       return
     }
+    // The care team belongs to the resident's own property.
+    const locId = resident.locId
+    if (!(await canEditCareTeam(req, res, locId))) return
 
     const familyMemberId = await resolveFamilyMember(res, residentId as string)
     if (familyMemberId === undefined) return
@@ -2041,26 +2182,20 @@ export async function assignCareTeamMember(req: AuthenticatedRequest, res: Respo
       return
     }
 
-    const user = (await User.findByPk(userId as string, {
-      include: [
-        {
-          model: UserLocation,
-          as: 'userLocations',
-          include: [{ model: Role, as: 'role' }],
-        },
-      ],
-    })) as (User & { userLocations?: Array<UserLocation & { role?: Role }> }) | null
-
+    const user = await User.findOne({ where: { id: userId as string, isDeleted: false }, attributes: ['id'] })
     if (!user) {
       res.status(404).json({ success: false, message: 'User not found' })
       return
     }
 
-    const hasRole = user.userLocations?.some((ul) => ul.role?.code === upperRole)
-    if (!hasRole) {
+    // Same rule as the roster's "Manage residents": a nurse, caregiver or in-house doctor of this property.
+    const careRole = await resolveResidentCareRole(userId as string, locId)
+    if (careRole !== upperRole) {
       res.status(400).json({
         success: false,
-        message: `Selected user does not have the ${upperRole} role`,
+        message: careRole
+          ? `Selected user is a ${careRole.toLowerCase()} at this property, not a ${upperRole.toLowerCase()}`
+          : 'Only nurses, caregivers and in-house doctors of this property can be on the care team',
       })
       return
     }
@@ -2076,7 +2211,7 @@ export async function assignCareTeamMember(req: AuthenticatedRequest, res: Respo
       familyMemberId,
       userId: userId as string,
       role: upperRole as CareTeamRole,
-      locId: locId as string,
+      locId,
       note: (note as string | undefined)?.trim() || null,
       isActive: true,
       isDeleted: false,
@@ -2103,7 +2238,7 @@ export async function assignCareTeamMember(req: AuthenticatedRequest, res: Respo
 
     res.status(201).json({
       success: true,
-      message: `${upperRole === 'DOCTOR' ? 'Doctor' : 'Nurse'} assigned to care team successfully`,
+      message: `${upperRole === 'DOCTOR' ? 'Doctor' : upperRole === 'NURSE' ? 'Nurse' : 'Caregiver'} assigned to care team successfully`,
       data: created,
     })
   } catch (err: unknown) {
@@ -2131,6 +2266,7 @@ export async function removeCareTeamMember(req: AuthenticatedRequest, res: Respo
       res.status(404).json({ success: false, message: 'Care team member not found' })
       return
     }
+    if (!(await canEditCareTeam(req, res, record.locId))) return
 
     await record.update({ isDeleted: true, isActive: false, updatedBy: operatingUserId })
 

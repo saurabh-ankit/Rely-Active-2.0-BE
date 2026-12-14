@@ -111,11 +111,12 @@ const profileFields = {
     .optional(),
 }
 
-/** One role of a person: Operational Staff / Other (+ name) / any single role, with its properties. */
+/** One role of a person: Operational Staff (+ optional name) / Admin (+ optional name and department) / any single role. */
 const roleEntrySchema = z
   .object({
     roleCode: z.string().trim().min(1, 'Choose a role'),
     roleName: z.string().max(100, 'Role names can be at most 100 characters').nullable().optional(),
+    departmentLabel: z.string().max(150, 'Department names can be at most 150 characters').nullable().optional(),
     departmentId: z.string().nullable().optional(),
     originalDepartmentId: z.string().nullable().optional(),
     jobCategoryId: z.string().nullable().optional(),

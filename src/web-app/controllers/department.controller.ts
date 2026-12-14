@@ -1,11 +1,23 @@
 import type { Request, Response } from 'express'
+import { Op } from 'sequelize'
+import sequelize from '../../config/db/index.js'
 import { Department, JobCategory } from '../../models/index.js'
+import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
+import { HttpError } from '../../middlewares/error/http-error.js'
+import { AuthorizationService } from '../../services/authorization.service.js'
+import { CUSTOM_DEPARTMENT_FLOWS, DEPARTMENT_FLOWS, flowOf, isDepartmentFlow } from '../../utils/departmentFlow.util.js'
 
 /**
  * Ensure standard operational departments and their job categories exist.
  * Runs on every GET /departments, so it only creates or re-enables: it never deletes. The one-time
  * removal of obsolete departments / job categories is migration 20261210120000.
  */
+const STANDARD_DEPARTMENT_CODES = ['RNM', 'CON', 'FNB', 'SEC', 'HK', 'EVT', 'ATT', 'MED']
+
+/** A department someone created (in one of the flows), not one of the standard ones. */
+const isCustomDepartment = (d: { code?: string | null }) =>
+  !STANDARD_DEPARTMENT_CODES.includes((d.code || '').toUpperCase())
+
 async function ensureStandardDepartmentsAndJobCategories() {
   const TARGET_DEPARTMENTS = [
     {
@@ -80,12 +92,14 @@ async function ensureStandardDepartmentsAndJobCategories() {
     if (!dept) {
       dept = await Department.create({
         code: deptData.code,
+        flowCode: deptData.code,
         name: deptData.name,
         description: deptData.description,
         isActive: true,
       })
-    } else if (dept.name !== deptData.name || !dept.isActive) {
+    } else if (dept.name !== deptData.name || !dept.isActive || dept.flowCode !== deptData.code) {
       dept.name = deptData.name
+      dept.flowCode = deptData.code
       dept.isActive = true
       await dept.save()
     }
@@ -163,6 +177,8 @@ export async function getAllDepartments(req: Request, res: Response): Promise<vo
         return {
           id: d.id,
           code: d.code,
+          flowCode: flowOf(d),
+          isCustom: isCustomDepartment(d),
           name: d.name,
           description: d.description,
           jobCategories: filteredJobCats,
@@ -181,6 +197,8 @@ export async function getAllDepartments(req: Request, res: Response): Promise<vo
         return {
           id: d.id,
           code: d.code,
+          flowCode: flowOf(d),
+          isCustom: isCustomDepartment(d),
           name: d.name,
           description: d.description,
           jobCategories: [
@@ -198,6 +216,8 @@ export async function getAllDepartments(req: Request, res: Response): Promise<vo
       return {
         id: d.id,
         code: d.code,
+        flowCode: flowOf(d),
+        isCustom: isCustomDepartment(d),
         name: d.name,
         description: d.description,
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -215,6 +235,150 @@ export async function getAllDepartments(req: Request, res: Response): Promise<vo
       data: formattedDepartments,
     })
   } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Unknown error'
+    res.status(500).json({ success: false, message })
+  }
+}
+
+/** GET /departments/flows: the flows a new department can work in. */
+export function getDepartmentFlows(_req: Request, res: Response): void {
+  res.status(200).json({
+    success: true,
+    data: CUSTOM_DEPARTMENT_FLOWS.map((code) => ({ code, name: DEPARTMENT_FLOWS[code] })),
+  })
+}
+
+const NAME_MAX = 150
+const JOB_CATEGORY_MAX = 20
+
+const cleanName = (v: unknown) => (typeof v === 'string' ? v.trim().replace(/\s+/g, ' ') : '')
+
+/** A unique department or job category code made from a name, e.g. "Night Crew" -> "D_NIGHT_CREW". */
+async function uniqueCode(prefix: string, name: string, taken: (code: string) => Promise<boolean>): Promise<string> {
+  const slug =
+    name
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 40) || 'DEPT'
+  const base = `${prefix}${slug}`
+  if (!(await taken(base))) return base
+  for (let i = 2; i < 1000; i++) {
+    const code = `${base.slice(0, 45)}_${i}`
+    if (!(await taken(code))) return code
+  }
+  throw new HttpError(409, 'Could not make a unique code for this name.')
+}
+
+/**
+ * POST /departments: a new department in one of the flows. Body: { name, flowCode, jobCategories?: string[] }.
+ * Its staff then work in that flow (L3 screens, tickets, roster, ...) under the department's own name.
+ * Super Admins and Admins only.
+ */
+export async function createDepartment(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const callerId = req.user?.id
+    const ctx = callerId ? await AuthorizationService.getUserAuthorizationContext(callerId) : null
+    if (!ctx || (!ctx.isSuperAdmin && !ctx.roles.includes('ADMIN'))) {
+      throw new HttpError(403, 'Only a Super Admin or an Admin can add departments.')
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>
+    const name = cleanName(body.name)
+    const flowCode = String(body.flowCode ?? body.flow_code ?? '').toUpperCase()
+    if (!name) throw new HttpError(400, 'Enter a department name.')
+    if (name.length > NAME_MAX) throw new HttpError(400, `Department names can be at most ${NAME_MAX} characters.`)
+    if (!isDepartmentFlow(flowCode) || !CUSTOM_DEPARTMENT_FLOWS.includes(flowCode)) {
+      throw new HttpError(400, 'Choose the flow this department works in.')
+    }
+
+    const rawCats = Array.isArray(body.jobCategories) ? body.jobCategories : []
+    const catNames: string[] = []
+    for (const raw of rawCats) {
+      const n = cleanName(raw)
+      if (!n) continue
+      if (n.length > NAME_MAX) throw new HttpError(400, `Job category names can be at most ${NAME_MAX} characters.`)
+      if (catNames.some((c) => c.toLowerCase() === n.toLowerCase())) continue
+      catNames.push(n)
+    }
+    if (catNames.length > JOB_CATEGORY_MAX) {
+      throw new HttpError(400, `A department can have at most ${JOB_CATEGORY_MAX} job categories.`)
+    }
+    if (catNames.length === 0) catNames.push('General')
+
+    const clash = await Department.findOne({
+      where: {
+        isActive: true,
+        [Op.and]: [sequelize.where(sequelize.fn('LOWER', sequelize.col('name')), name.toLowerCase())],
+      },
+      attributes: ['id'],
+    })
+    if (clash) throw new HttpError(409, `A department named "${name}" already exists.`)
+
+    const created = await sequelize.transaction(async (transaction) => {
+      const code = await uniqueCode(
+        'D_',
+        name,
+        async (c) => (await Department.count({ where: { code: c }, transaction })) > 0,
+      )
+      const dept = await Department.create(
+        {
+          code,
+          flowCode,
+          name,
+          description: `${name} (${DEPARTMENT_FLOWS[flowCode]})`,
+          isActive: true,
+          createdBy: callerId ?? null,
+        },
+        { transaction },
+      )
+      const jobCategories = []
+      for (const catName of catNames) {
+        const jcCode = await uniqueCode(
+          `${code.slice(0, 20)}_`,
+          catName,
+          async (c) => (await JobCategory.count({ where: { code: c }, transaction })) > 0,
+        )
+        jobCategories.push(
+          await JobCategory.create(
+            {
+              departmentId: dept.id,
+              code: jcCode,
+              name: catName,
+              description: catName,
+              isActive: true,
+              createdBy: callerId ?? null,
+            },
+            { transaction },
+          ),
+        )
+      }
+      return { dept, jobCategories }
+    })
+
+    res.status(201).json({
+      success: true,
+      message: 'Department added',
+      data: {
+        id: created.dept.id,
+        code: created.dept.code,
+        flowCode,
+        isCustom: true,
+        name: created.dept.name,
+        description: created.dept.description,
+        jobCategories: created.jobCategories.map((j) => ({
+          id: j.id,
+          code: j.code,
+          name: j.name,
+          description: j.description,
+        })),
+      },
+    })
+  } catch (err: unknown) {
+    if (err instanceof HttpError) {
+      res.status(err.status).json({ success: false, message: err.message })
+      return
+    }
     const message = err instanceof Error ? err.message : 'Unknown error'
     res.status(500).json({ success: false, message })
   }

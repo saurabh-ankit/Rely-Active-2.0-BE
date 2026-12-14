@@ -1,6 +1,7 @@
 import type { Transaction } from 'sequelize'
 import { Department, Property, Role, User, UserDetail, UserLocation } from '../models/index.js'
 import { roleLabelOf } from '../services/userRoles.service.js'
+import { flowOf } from './departmentFlow.util.js'
 
 /**
  * Which of a person's roles a shift is for (`shift_assignments.userLocationId`): a user_locations row,
@@ -8,10 +9,8 @@ import { roleLabelOf } from '../services/userRoles.service.js'
  * may still be NULL (all roles); they get a role the next time they are saved.
  */
 
-const isHousekeeping = (dept?: { code?: string | null; name?: string | null } | null) => {
-  const code = (dept?.code || '').toUpperCase()
-  return code === 'HK' || code === 'HOUSEKEEPING' || /HOUSEKEEPING|CLEANING/i.test(dept?.name || '')
-}
+const isHousekeeping = (dept?: { code?: string | null; name?: string | null; flowCode?: string | null } | null) =>
+  flowOf(dept) === 'HK'
 
 type RoleRow = UserLocation & {
   role?: Role | null
@@ -20,7 +19,7 @@ type RoleRow = UserLocation & {
 
 const roleInclude = [
   { model: Role, as: 'role', attributes: ['code', 'name'] },
-  { model: Department, as: 'department', attributes: ['id', 'code', 'name'] },
+  { model: Department, as: 'department', attributes: ['id', 'code', 'name', 'flowCode'] },
 ]
 
 /** The person's active roles at one property. */
@@ -184,6 +183,6 @@ export const shiftRoleListInclude = {
   attributes: ['id', 'roleName', 'departmentId'],
   include: [
     { model: Role, as: 'role', attributes: ['code', 'name'] },
-    { model: Department, as: 'department', attributes: ['id', 'code', 'name'] },
+    { model: Department, as: 'department', attributes: ['id', 'code', 'name', 'flowCode'] },
   ],
 }

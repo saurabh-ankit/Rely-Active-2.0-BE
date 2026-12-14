@@ -7,6 +7,7 @@ import { AuthorizationService } from '../../services/authorization.service.js'
 import { registerDeviceTokenSafe } from '../../services/notifications/notificationDeviceToken.service.js'
 import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
 import type { LoginInput } from '../../validations/login.validation.js'
+import { flowOf } from '../../utils/departmentFlow.util.js'
 
 export async function login(req: Request, res: Response): Promise<void> {
   try {
@@ -129,6 +130,7 @@ export async function login(req: Request, res: Response): Promise<void> {
                 id: primaryDept.id,
                 name: primaryDept.name,
                 code: primaryDept.code,
+                flowCode: flowOf(primaryDept),
               }
             : null,
           role: primaryRole
@@ -207,6 +209,7 @@ export async function getMe(req: AuthenticatedRequest, res: Response): Promise<v
               id: primaryDept.id,
               name: primaryDept.name,
               code: primaryDept.code,
+              flowCode: flowOf(primaryDept),
             }
           : null,
         role: primaryRole

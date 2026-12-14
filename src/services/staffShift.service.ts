@@ -35,13 +35,13 @@ function timeToMinutes(value?: string | null): number | null {
 /**
  * Today's shift for each employee.
  * Returns a map of employeeId -> shift info (only employees with a shift today).
- * With `departmentId`, only shifts that count for that department: shifts for all of the
- * person's roles, and shifts limited to their role in that department.
+ * With `departmentId` (one id, or the departments of one flow), only shifts that count for it:
+ * shifts for all of the person's roles, and shifts limited to their role in that department.
  */
 export async function getShiftInfoForEmployees(
   employeeIds: string[],
   locId?: string,
-  departmentId?: string | null,
+  departmentId?: string | string[] | null,
 ): Promise<Record<string, EmployeeShiftInfo>> {
   if (employeeIds.length === 0) return {}
 
@@ -64,8 +64,9 @@ export async function getShiftInfoForEmployees(
     ],
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
   })) as any[]
-  const assignments = departmentId
-    ? allAssignments.filter((a) => !a.userLocationId || a.userLocation?.departmentId === departmentId)
+  const deptIds = departmentId ? new Set(Array.isArray(departmentId) ? departmentId : [departmentId]) : null
+  const assignments = deptIds
+    ? allAssignments.filter((a) => !a.userLocationId || deptIds.has(a.userLocation?.departmentId))
     : allAssignments
 
   // Today's roster entries marking someone absent / off
