@@ -3,6 +3,12 @@ export enum ResidentType {
   TENANT = 'TENANT',
 }
 
+export enum TenureType {
+  RTL = 'RTL',
+  RENTAL = 'RENTAL',
+  SHORT_STAY = 'SHORT_STAY',
+}
+
 export enum OwnershipType {
   PRIMARY = 'PRIMARY',
   CO_OWNER = 'CO_OWNER',

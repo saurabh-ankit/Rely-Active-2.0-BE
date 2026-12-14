@@ -1,7 +1,7 @@
 import { DataTypes, Optional } from 'sequelize'
 import sequelize from '../config/db/index.js'
 import { BaseAttributes, BaseModel, baseModelColumns } from './base.model.js'
-import { CareLevel, Gender, OwnershipType, ResidentStatus, ResidentType } from '../enums/resident.enum.js'
+import { CareLevel, Gender, OwnershipType, ResidentStatus, ResidentType, TenureType } from '../enums/resident.enum.js'
 
 import type { PropertyUnit } from './propertyUnit.model.js'
 import type { ResidentFamilyMember } from './residentFamilyMember.model.js'
@@ -18,6 +18,7 @@ export interface ResidentAttributes extends BaseAttributes {
   companyId?: string | null
   carePackageId?: string | null
   residentType: ResidentType
+  tenureType?: TenureType | null
   ownershipType?: OwnershipType | null
   isResiding: boolean
   firstName: string
@@ -33,6 +34,7 @@ export interface ResidentAttributes extends BaseAttributes {
   photoUrl?: string | null
   moveInDate?: Date | string | null
   moveOutDate?: Date | string | null
+  contractEndDate?: Date | string | null
   rentAmount?: number | null
   payRentToCompany?: boolean
   careLevel?: CareLevel | null
@@ -50,6 +52,7 @@ export type ResidentCreationAttributes = Optional<
   | 'id'
   | 'companyId'
   | 'carePackageId'
+  | 'tenureType'
   | 'ownershipType'
   | 'isResiding'
   | 'lastName'
@@ -64,6 +67,7 @@ export type ResidentCreationAttributes = Optional<
   | 'photoUrl'
   | 'moveInDate'
   | 'moveOutDate'
+  | 'contractEndDate'
   | 'rentAmount'
   | 'payRentToCompany'
   | 'careLevel'
@@ -92,6 +96,7 @@ export class Resident extends BaseModel<ResidentAttributes, ResidentCreationAttr
   declare carePackage?: Package
   declare careTaskAssignments?: CareTaskAssignment[]
   declare residentType: ResidentType
+  declare tenureType: TenureType | null
   declare ownershipType: OwnershipType | null
   declare isResiding: boolean
   declare firstName: string
@@ -107,6 +112,7 @@ export class Resident extends BaseModel<ResidentAttributes, ResidentCreationAttr
   declare photoUrl: string | null
   declare moveInDate: Date | string | null
   declare moveOutDate: Date | string | null
+  declare contractEndDate: Date | string | null
   declare rentAmount: number | null
   declare payRentToCompany: boolean
   declare careLevel: CareLevel | null
@@ -142,6 +148,10 @@ Resident.init(
     residentType: {
       type: DataTypes.ENUM('OWNER', 'TENANT'),
       allowNull: false,
+    },
+    tenureType: {
+      type: DataTypes.ENUM('RTL', 'RENTAL', 'SHORT_STAY'),
+      allowNull: true,
     },
     ownershipType: {
       type: DataTypes.ENUM('PRIMARY', 'CO_OWNER', 'DEPENDENT'),
@@ -203,6 +213,10 @@ Resident.init(
       allowNull: true,
     },
     moveOutDate: {
+      type: DataTypes.DATEONLY,
+      allowNull: true,
+    },
+    contractEndDate: {
       type: DataTypes.DATEONLY,
       allowNull: true,
     },

@@ -31,7 +31,7 @@ import {
   ResidentDocument,
   ResidentConditionLog,
 } from '../../models/index.js'
-import { CareLevel, OwnershipType, ResidentStatus, ResidentType } from '../../enums/resident.enum.js'
+import { CareLevel, OwnershipType, ResidentStatus, ResidentType, TenureType } from '../../enums/resident.enum.js'
 import { SubscriptionStatus } from '../../enums/packageSubscription.enum.js'
 import { FnbSubscriptionStatus } from '../../enums/fnb.enum.js'
 import { OccupancyStatus } from '../../enums/propertyUnit.enum.js'
@@ -67,6 +67,7 @@ export async function createResident(req: AuthenticatedRequest, res: Response): 
       locId,
       companyId,
       residentType,
+      tenureType,
       ownershipType,
       isResiding,
       firstName,
@@ -81,6 +82,7 @@ export async function createResident(req: AuthenticatedRequest, res: Response): 
       bloodGroup,
       photoUrl,
       moveInDate,
+      contractEndDate,
       rentAmount,
       payRentToCompany,
       careLevel,
@@ -146,10 +148,16 @@ export async function createResident(req: AuthenticatedRequest, res: Response): 
     }
 
     const type = residentType as ResidentType
+    const resolvedTenureType: TenureType =
+      tenureType && Object.values(TenureType).includes(tenureType as TenureType)
+        ? (tenureType as TenureType)
+        : type === ResidentType.OWNER
+          ? TenureType.RTL
+          : TenureType.RENTAL
     const residingFlag = isResiding !== undefined ? Boolean(isResiding) : true
 
-    // 1. Mandatory Off-site Owner Validation for Tenant Onboarding
-    if (type === ResidentType.TENANT) {
+    // 1. Mandatory Off-site Owner Validation for Tenant Onboarding (skip for Short Stay / Guest Rooms)
+    if (type === ResidentType.TENANT && resolvedTenureType !== TenureType.SHORT_STAY) {
       const existingOwner = await Resident.findOne({
         where: {
           unitId,
@@ -258,6 +266,7 @@ export async function createResident(req: AuthenticatedRequest, res: Response): 
       companyId: companyId || null,
       carePackageId: selectedCarePackage ? selectedCarePackage.id : null,
       residentType: type,
+      tenureType: resolvedTenureType,
       ownershipType: (ownershipType as OwnershipType) || OwnershipType.PRIMARY,
       isResiding: residingFlag,
       firstName: firstName.trim(),
@@ -272,6 +281,7 @@ export async function createResident(req: AuthenticatedRequest, res: Response): 
       bloodGroup: bloodGroup || null,
       photoUrl: finalPhotoUrl,
       moveInDate: moveInDate || null,
+      contractEndDate: contractEndDate || null,
       rentAmount: rentAmount !== undefined && rentAmount !== null && rentAmount !== '' ? Number(rentAmount) : null,
       payRentToCompany: payRentToCompany !== undefined ? Boolean(payRentToCompany) : false,
       careLevel: careLevel ? (careLevel as CareLevel) : CareLevel.STABLE,
@@ -612,6 +622,8 @@ export async function updateResident(req: Request, res: Response): Promise<void>
       bloodGroup,
       photoUrl,
       moveOutDate,
+      contractEndDate,
+      tenureType,
       rentAmount,
       payRentToCompany,
       careLevel,
@@ -968,6 +980,13 @@ export async function updateResident(req: Request, res: Response): Promise<void>
       bloodGroup: bloodGroup !== undefined ? bloodGroup : resident.bloodGroup,
       photoUrl: finalPhotoUrl,
       moveOutDate: moveOutDate !== undefined ? moveOutDate : resident.moveOutDate,
+      contractEndDate: contractEndDate !== undefined ? contractEndDate : resident.contractEndDate,
+      tenureType:
+        tenureType !== undefined
+          ? tenureType && Object.values(TenureType).includes(tenureType as TenureType)
+            ? (tenureType as TenureType)
+            : null
+          : resident.tenureType,
       rentAmount:
         rentAmount !== undefined
           ? rentAmount !== null && rentAmount !== ''
