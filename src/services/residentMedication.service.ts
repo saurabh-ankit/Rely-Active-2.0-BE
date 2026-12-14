@@ -1,7 +1,7 @@
-import type { Transaction } from 'sequelize'
+import { Op, col, fn, where as sqlWhere, type Transaction } from 'sequelize'
 import sequelize from '../config/db/index.js'
 import { HttpError } from '../middlewares/error/http-error.js'
-import { InventoryItem, InventoryItemLocation, ResidentMedication } from '../models/index.js'
+import { InventoryCategory, InventoryItem, InventoryItemLocation, ResidentMedication } from '../models/index.js'
 import { InventoryStock } from '../models/inventoryStock.model.js'
 import type { ConsultantMedicationEntry } from '../models/consultant.model.js'
 import type { MedicationTiming } from '../models/residentMedication.model.js'
@@ -91,8 +91,19 @@ export interface LocationMedicineFilters {
   limit?: number | undefined
 }
 
+/** Medicines come from the Pharmacy inventory category only (matched by name, ignoring case). */
+const PHARMACY_CATEGORY = 'pharmacy'
+
+async function pharmacyCategoryIds(): Promise<string[]> {
+  const categories = await InventoryCategory.findAll({
+    attributes: ['id'],
+    where: { isActive: true, [Op.and]: [sqlWhere(fn('LOWER', fn('TRIM', col('name'))), PHARMACY_CATEGORY)] },
+  })
+  return categories.map((c) => c.id)
+}
+
 /**
- * Active inventory items linked to a location, with current stock, for the medicine picker.
+ * Active Pharmacy items linked to a location, with current stock, for the medicine picker.
  */
 export async function listLocationMedicinesData(locationId: string, filters: LocationMedicineFilters = {}) {
   const search = filters.search?.trim().toLowerCase() || ''
@@ -100,13 +111,16 @@ export async function listLocationMedicinesData(locationId: string, filters: Loc
   const excludePackType = filters.excludePackType?.trim().toLowerCase() || ''
   const limit = filters.limit && filters.limit > 0 ? Math.min(Math.floor(filters.limit), 100) : 50
 
-  const links = await InventoryItemLocation.findAll({ where: { locationId } })
+  const [links, categoryIds] = await Promise.all([
+    InventoryItemLocation.findAll({ where: { locationId } }),
+    pharmacyCategoryIds(),
+  ])
   const itemIds = links.map((l) => l.itemId)
-  if (itemIds.length === 0) return []
+  if (itemIds.length === 0 || categoryIds.length === 0) return []
 
   const [items, stocks] = await Promise.all([
     InventoryItem.findAll({
-      where: { id: itemIds, isActive: true },
+      where: { id: itemIds, isActive: true, categoryId: { [Op.in]: categoryIds } },
       order: [['name', 'ASC']],
     }),
     InventoryStock.findAll({ where: { locationId } }),
@@ -172,6 +186,9 @@ export async function resolveMedicationValues(params: {
     ])
     if (!link || !item || !item.isActive) {
       throw new HttpError(400, 'Selected medicine is not available at this location')
+    }
+    if (!(await pharmacyCategoryIds()).includes(item.categoryId)) {
+      throw new HttpError(400, 'Selected medicine must be a Pharmacy item')
     }
     if (requiredPackType && String(item.packType || '').toLowerCase() !== requiredPackType) {
       throw new HttpError(400, `Selected item must be packType "${requiredPackType}" for ${label}`)
