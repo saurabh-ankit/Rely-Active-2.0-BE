@@ -44,7 +44,39 @@ export interface PausableServiceItem {
   /** The family member this item belongs to, when it is not the resident's own. */
   familyMemberName: string | null
   familyMemberId: string | null
+  /**
+   * Medication / insulin: the times of day that can still be paused ("10:00" in `time`).
+   * A pause is made per time, so a medicine taken at 10 AM and 8 PM can have just one of them held.
+   */
+  timings?: PausableTiming[]
+  /** What was chosen to pause (set by `pickPausableServices`): the times of day of `timings`. */
+  pauseTimes?: string[]
 }
+
+export interface PausableTiming {
+  timeOfDay: string
+  time: string
+}
+
+const TIME_OF_DAY_ORDER = ['morning', 'afternoon', 'evening', 'night']
+const TIME_OF_DAY_LABEL: Record<string, string> = {
+  morning: 'Morning',
+  afternoon: 'Afternoon',
+  evening: 'Evening',
+  night: 'Night',
+}
+
+/** "10:00" -> "10:00 AM" */
+const clock12 = (time: string): string => {
+  const minutes = clockToMinutes(time)
+  if (minutes === null) return time
+  const h = Math.floor(minutes / 60) % 24
+  return `${String(h % 12 || 12).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`
+}
+
+/** "Dolo 50 · Morning (10:00 AM)" */
+const timedLabel = (label: string, timing: PausableTiming): string =>
+  `${label} · ${TIME_OF_DAY_LABEL[timing.timeOfDay] ?? timing.timeOfDay} (${clock12(timing.time)})`
 
 interface PauseContext {
   residentId: string
@@ -157,6 +189,10 @@ const medicationAdapter =
       sourceId: row.id,
       label: row.medicineName,
       detail: `${fmtDay(row.startDate)} – ${row.isUntilDischarge ? 'until discharge' : row.endDate ? fmtDay(row.endDate) : 'ongoing'}`,
+      timings: (Array.isArray(row.timings) ? row.timings : [])
+        .filter((t) => t?.selected)
+        .sort((a, b) => TIME_OF_DAY_ORDER.indexOf(a.timeOfDay) - TIME_OF_DAY_ORDER.indexOf(b.timeOfDay))
+        .map((t) => ({ timeOfDay: t.timeOfDay as string, time: t.time })),
       ...owner(ctx),
     }))
   }
@@ -406,10 +442,31 @@ export async function listPausableServices(
   const all = (await Promise.all(ADAPTERS.map((adapter) => adapter(ctx)))).flat()
   const paused = await ResidentServicePause.findAll({
     where: { residentId, status: ServicePauseStatus.PAUSED },
-    attributes: ['serviceType', 'sourceId'],
+    attributes: ['serviceType', 'sourceId', 'timeOfDay'],
   })
-  const pausedKeys = new Set(paused.map((p) => itemKey(p.serviceType, p.sourceId)))
-  return all.filter((item) => !pausedKeys.has(itemKey(item.serviceType, item.sourceId)))
+  // A pause without a time holds the whole item; one with a time holds only that dose.
+  const pausedKeys = new Set(paused.filter((p) => !p.timeOfDay).map((p) => itemKey(p.serviceType, p.sourceId)))
+  const pausedTimes = new Map<string, Set<string>>()
+  for (const p of paused) {
+    if (!p.timeOfDay) continue
+    const key = itemKey(p.serviceType, p.sourceId)
+    pausedTimes.set(key, (pausedTimes.get(key) ?? new Set()).add(p.timeOfDay))
+  }
+  const result: PausableServiceItem[] = []
+  for (const item of all) {
+    const key = itemKey(item.serviceType, item.sourceId)
+    if (pausedKeys.has(key)) continue
+    if (!item.timings) {
+      result.push(item)
+      continue
+    }
+    // Only the times that are not paused yet; nothing left means the whole medicine is paused.
+    const heldTimes = pausedTimes.get(key)
+    const timings = heldTimes ? item.timings.filter((t) => !heldTimes.has(t.timeOfDay)) : item.timings
+    if (timings.length === 0 && (heldTimes || item.timings.length > 0)) continue
+    result.push({ ...item, timings })
+  }
+  return result
 }
 
 export function formatServicePause(row: ResidentServicePause) {
@@ -420,6 +477,7 @@ export function formatServicePause(row: ResidentServicePause) {
     serviceType: row.serviceType,
     sourceId: row.sourceId,
     sourceLabel: row.sourceLabel,
+    timeOfDay: row.timeOfDay,
     status: row.status,
     reason: row.reason,
     expectedResumeDate: row.expectedResumeDate,
@@ -477,7 +535,14 @@ export async function pickPausableServices(
   return items.map((item) => {
     const found = available.get(itemKey(item.serviceType, item.sourceId))
     if (!found) throw new HttpError(409, 'One of the selected services is no longer active or is already paused')
-    return found
+    if (!found.timings?.length) return found
+    // Medication / insulin: the chosen times (all that are still running when none is named).
+    const open = found.timings.map((t) => t.timeOfDay)
+    const chosen = item.timeOfDays ?? open
+    if (chosen.some((t) => !open.includes(t))) {
+      throw new HttpError(409, 'One of the selected times is not scheduled or is already paused')
+    }
+    return { ...found, pauseTimes: open.filter((t) => chosen.includes(t)) }
   })
 }
 
@@ -497,27 +562,37 @@ export async function createPauses(
   const { residentId, userId } = params
   const created: ResidentServicePause[] = []
   for (const item of params.items) {
-    created.push(
-      await ResidentServicePause.create(
-        {
-          residentId,
-          familyMemberId: item.familyMemberId,
-          locationId: params.locationId,
-          serviceType: item.serviceType,
-          sourceId: item.sourceId,
-          sourceLabel: item.label.slice(0, 255),
-          status: ServicePauseStatus.PAUSED,
-          reason: params.reason,
-          expectedResumeDate: params.expectedResumeDate,
-          pausedAt: params.at,
-          pausedBy: userId,
-          inOutId: params.inOutId ?? null,
-          createdBy: userId,
-          updatedBy: userId,
-        },
-        { transaction },
-      ),
-    )
+    // One row per paused time for medication / insulin; one row for everything else (or a medicine with no times).
+    const timings = item.timings?.length
+      ? item.timings.filter((t) => !item.pauseTimes || item.pauseTimes.includes(t.timeOfDay))
+      : []
+    const targets: Array<{ timeOfDay: string | null; label: string }> = timings.length
+      ? timings.map((t) => ({ timeOfDay: t.timeOfDay, label: timedLabel(item.label, t) }))
+      : [{ timeOfDay: null, label: item.label }]
+    for (const target of targets) {
+      created.push(
+        await ResidentServicePause.create(
+          {
+            residentId,
+            familyMemberId: item.familyMemberId,
+            locationId: params.locationId,
+            serviceType: item.serviceType,
+            sourceId: item.sourceId,
+            sourceLabel: target.label.slice(0, 255),
+            timeOfDay: target.timeOfDay,
+            status: ServicePauseStatus.PAUSED,
+            reason: params.reason,
+            expectedResumeDate: params.expectedResumeDate,
+            pausedAt: params.at,
+            pausedBy: userId,
+            inOutId: params.inOutId ?? null,
+            createdBy: userId,
+            updatedBy: userId,
+          },
+          { transaction },
+        ),
+      )
+    }
     if (item.serviceType === PausableServiceType.FOOD_PACKAGE) {
       await setFoodPackageStatus(
         item.sourceId,

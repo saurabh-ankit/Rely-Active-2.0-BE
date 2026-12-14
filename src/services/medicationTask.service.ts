@@ -378,7 +378,7 @@ async function buildMedicationGroups(
             : nurseTaskAvailability(
                 availabilityContext,
                 row,
-                medicationAvailability(availabilityContext, kind, row, dueMoment(targetDate, t.time)),
+                medicationAvailability(availabilityContext, kind, row, dueMoment(targetDate, t.time), t.timeOfDay),
               ),
         }
       })
@@ -421,7 +421,13 @@ async function buildMedicationGroups(
       availability: nurseTaskAvailability(
         availabilityContext,
         row,
-        medicationAvailability(availabilityContext, kind, row),
+        medicationAvailability(
+          availabilityContext,
+          kind,
+          row,
+          undefined,
+          selectedTimings(row).map((t) => t.timeOfDay),
+        ),
       ),
       slots,
     }
@@ -803,7 +809,13 @@ async function resolveTaskSlot(params: {
   await assertNurseCanAct(row)
   const availability = await loadAvailability([row.residentId])
   assertAvailable(
-    medicationAvailability(availability, input.kind, row, dueMoment(input.scheduledDate, timing.time)),
+    medicationAvailability(
+      availability,
+      input.kind,
+      row,
+      dueMoment(input.scheduledDate, timing.time),
+      timing.timeOfDay,
+    ),
     'dose',
   )
   return { row, timing, existing }
