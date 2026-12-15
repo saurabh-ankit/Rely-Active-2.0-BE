@@ -230,13 +230,19 @@ export async function login(req: Request, res: Response): Promise<void> {
     }
 
     let isMatch = await bcrypt.compare(strPassword, user.passwordHash)
-    if (!isMatch && isCrmIntegrationEnabled() && user.isCrmUser) {
+    if (
+      !isMatch &&
+      isCrmIntegrationEnabled() &&
+      (user.isCrmUser || user.sourceSystem === 'CRM' || Boolean(user.crmJobCategoryCode))
+    ) {
       const crmCheck = await verifyCrmCredentials({
         username: user.email || trimmedUsername,
         password: strPassword,
       })
       if (crmCheck.valid) {
         isMatch = true
+        const syncedHash = await bcrypt.hash(strPassword, 10)
+        await user.update({ passwordHash: syncedHash })
       }
     }
 

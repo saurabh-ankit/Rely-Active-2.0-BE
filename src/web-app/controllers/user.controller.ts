@@ -1029,10 +1029,10 @@ export async function assignUserRole(req: Request, res: Response): Promise<void>
     }
     if (isCurrentlySuperAdmin) {
       await assertCanDemoteSuperAdmin(targetUser, operatingUserId)
-      if (!['ADMIN'].includes((targetRole.code || '').toUpperCase())) {
+      if (!becomesCrmUser) {
         res.status(400).json({
           success: false,
-          message: 'Edit the employee to choose the one property this role should keep.',
+          message: 'A Super Admin can only be changed to a CRM User role.',
         })
         return
       }
@@ -1221,20 +1221,11 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
     }
     if (isSuperAdminDemotion) {
       await assertCanDemoteSuperAdmin(user, operatingUserId)
-      const propertyKeys = [
-        'roles',
-        'propertyIds',
-        'property_ids',
-        'properties',
-        'locIds',
-        'loc_ids',
-        'locationIds',
-        'location_ids',
-        'locations',
-      ]
-      const sendsProperties = propertyKeys.some((k) => req.body[k] !== undefined)
-      if (requestedRoleCode !== 'ADMIN' && !sendsProperties) {
-        res.status(400).json({ success: false, message: 'Choose the property this employee should keep.' })
+      if (!requestsCrmUser) {
+        res.status(400).json({
+          success: false,
+          message: 'A Super Admin can only be changed to a CRM User role.',
+        })
         return
       }
     }
@@ -1490,7 +1481,7 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
       userUpdatePayload.isCrmUser = true
       userUpdatePayload.crmJobCategoryCode = crmAssignment.jobCategoryCode
       userUpdatePayload.crmReportingToEmail = crmAssignment.reportingToEmail
-    } else if (wasCrmUserFlag || user.crmJobCategoryCode || user.crmReportingToEmail) {
+    } else if (!finalIsSuperAdmin && (wasCrmUserFlag || user.crmJobCategoryCode || user.crmReportingToEmail)) {
       // Leaving the CRM: the user's Rely CRM account is deactivated below.
       userUpdatePayload.isCrmUser = false
       userUpdatePayload.crmJobCategoryCode = null

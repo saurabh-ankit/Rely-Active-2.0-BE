@@ -1,9 +1,10 @@
 import type { Request, Response } from 'express'
+import crypto from 'node:crypto'
 import bcrypt from 'bcryptjs'
-import { Op } from 'sequelize'
+import { Op, type Transaction } from 'sequelize'
 import sequelize from '../../config/db/index.js'
 import { HttpError } from '../../middlewares/error/http-error.js'
-import { Department, Property, Role, User, UserDetail, UserLocation } from '../../models/index.js'
+import { Department, EmployeeManager, Property, Role, User, UserDetail, UserLocation } from '../../models/index.js'
 import {
   CRM_USER_ROLE_CODE,
   createActiveSwitchCode,
@@ -11,6 +12,7 @@ import {
   isCrmIntegrationEnabled,
 } from '../../services/crmIntegration.service.js'
 import { AuthorizationService } from '../../services/authorization.service.js'
+import { assertCanDemoteSuperAdmin, syncSuperAdminLocations } from '../../services/superAdmin.service.js'
 
 // Every handler here is behind requireSyncKey (see web-app/routes/auth.routes.ts).
 
@@ -43,10 +45,40 @@ async function generateCrmEmpCode(): Promise<string> {
   return candidate
 }
 
+async function generateUniqueActiveUsername(trimmedEmail: string, transaction: Transaction): Promise<string> {
+  const cleanedEmail = trimmedEmail.replace(/\s+/g, '')
+  const candidates: string[] = []
+  if (cleanedEmail && cleanedEmail.length <= 30 && cleanedEmail.length >= 3) {
+    candidates.push(cleanedEmail)
+  }
+  const localPart = (cleanedEmail.split('@')[0] || 'crm_user').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^_+|_+$/g, '')
+  const prefix = (localPart.length >= 3 ? localPart : `crm_${localPart || 'user'}`).slice(0, 22)
+  const emailHash = crypto
+    .createHash('sha256')
+    .update(cleanedEmail || crypto.randomUUID())
+    .digest('hex')
+    .slice(0, 6)
+  candidates.push(`${prefix}_${emailHash}`.slice(0, 30))
+
+  for (const candidate of candidates) {
+    const taken = await User.findOne({ where: { username: candidate }, attributes: ['id'], transaction })
+    if (!taken) return candidate
+  }
+
+  for (let i = 0; i < 10; i++) {
+    const suffix = crypto.randomBytes(3).toString('hex')
+    const candidate = `${prefix.slice(0, 22)}_${suffix}`.slice(0, 30)
+    const taken = await User.findOne({ where: { username: candidate }, attributes: ['id'], transaction })
+    if (!taken) return candidate
+  }
+  return `crm_${crypto.randomBytes(8).toString('hex')}`
+}
+
 /**
  * POST /api/v1/crm/internal/sync-from-crm
- * Upserts a CRM user into Active `users` (isCrmUser) and `user_details`. CRM users get no `user_locations`.
- * Active stores the CRM job category *code* and the reporting manager's *email*; the CRM keeps the IDs.
+ * Upserts a CRM user into Active `users` and `user_details`.
+ *  - Sales Admin (`salesadmin` / `isSuperAdmin`) -> Active `SUPER_ADMIN` across all properties (`isCrmUser = false`)
+ *  - Any other CRM role -> Active CRM-only user (`isCrmUser = true`, no `user_locations`)
  * All writes run in one transaction.
  */
 export async function syncFromCrm(req: Request, res: Response): Promise<void> {
@@ -58,6 +90,8 @@ export async function syncFromCrm(req: Request, res: Response): Promise<void> {
       phoneNumber,
       passwordHash,
       jobCategoryCode,
+      crmRole,
+      isSuperAdmin,
       reportingToEmail,
       isActive = true,
       isDeleted = false,
@@ -73,6 +107,8 @@ export async function syncFromCrm(req: Request, res: Response): Promise<void> {
       phoneNumber?: string | null
       passwordHash?: string | null
       jobCategoryCode?: string | null
+      crmRole?: string | null
+      isSuperAdmin?: boolean
       reportingToEmail?: string | null
       isActive?: boolean
       isDeleted?: boolean
@@ -87,9 +123,14 @@ export async function syncFromCrm(req: Request, res: Response): Promise<void> {
       res.status(400).json({ success: false, message: 'email or activeUserId is required' })
       return
     }
+    const normalizedCrmRole = (crmRole || '').trim().toLowerCase()
+    const rawJobCategoryCode = (jobCategoryCode || '').trim().toUpperCase() || null
+    const targetIsSuperAdmin =
+      Boolean(isSuperAdmin) || normalizedCrmRole === 'salesadmin' || rawJobCategoryCode === 'CRM_SALESADMIN'
+
     const crmFields = {
-      crmJobCategoryCode: (jobCategoryCode || '').trim().toUpperCase() || null,
-      crmReportingToEmail: (reportingToEmail || '').trim().toLowerCase() || null,
+      crmJobCategoryCode: targetIsSuperAdmin ? 'CRM_SALESADMIN' : rawJobCategoryCode,
+      crmReportingToEmail: targetIsSuperAdmin ? null : (reportingToEmail || '').trim().toLowerCase() || null,
     }
 
     const result = await sequelize.transaction(async (transaction) => {
@@ -104,31 +145,44 @@ export async function syncFromCrm(req: Request, res: Response): Promise<void> {
         })
       }
 
-      // A super admin's CRM account mirrors Active (pushUserToCrm), never the other way round.
+      if (user && trimmedEmail && (user.email || '').trim().toLowerCase() !== trimmedEmail) {
+        const emailOwner = await User.findOne({
+          where: { email: trimmedEmail, isDeleted: false, id: { [Op.ne]: user.id } },
+          attributes: ['id'],
+          transaction,
+        })
+        if (emailOwner) {
+          throw new HttpError(409, 'Email address is already in use by another user in Rely Active.')
+        }
+      }
+
       const linkState = user ? await getCrmLinkState(user.id, transaction) : null
-      if (user && linkState?.isSuperAdmin) {
-        return user
+
+      if (user && user.sourceSystem === 'ACTIVE' && !linkState?.isCrmUser && !linkState?.isSuperAdmin) {
+        throw new HttpError(
+          409,
+          'This email belongs to an existing Rely Active staff account and cannot be overwritten from Rely CRM.',
+        )
+      }
+
+      const activeAccount = Boolean(isActive && !isDeleted)
+      if (user && linkState?.isSuperAdmin && (!targetIsSuperAdmin || !activeAccount)) {
+        await assertCanDemoteSuperAdmin(user, null, transaction)
       }
 
       const { firstName, lastName } = splitFullName(fullName)
-      const normalizedStatus = isActive && !isDeleted ? 'ACTIVE' : 'INACTIVE'
-      const effectiveCrmUser = Boolean(isActive && !isDeleted)
+      const normalizedStatus = activeAccount ? 'ACTIVE' : 'INACTIVE'
+      const effectiveCrmUser = !targetIsSuperAdmin && activeAccount
 
       if (user) {
-        if (user.sourceSystem === 'ACTIVE') {
-          if (!linkState?.isCrmUser) {
-            throw new HttpError(
-              409,
-              'This email belongs to an existing Rely Active staff account and cannot be overwritten from Rely CRM.',
-            )
-          }
-          // Never overwrite Active-native profile fields or password when updating a linked account
+        if (user.sourceSystem === 'ACTIVE' && !linkState?.isSuperAdmin && !targetIsSuperAdmin) {
+          // Never overwrite Active-native profile fields or password when updating a linked CRM_USER account
           await user.update({ isCrmUser: effectiveCrmUser, ...crmFields }, { transaction })
         } else {
           await user.update(
             {
               email: trimmedEmail || user.email,
-              username: user.username || trimmedEmail,
+              username: user.username || (await generateUniqueActiveUsername(trimmedEmail, transaction)),
               phone: phoneNumber ?? user.phone,
               ...(passwordHash ? { passwordHash } : {}),
               status: normalizedStatus,
@@ -144,9 +198,8 @@ export async function syncFromCrm(req: Request, res: Response): Promise<void> {
           if (existingDetail) {
             await existingDetail.update(
               {
-                firstName,
-                lastName,
-                phone: phoneNumber ?? existingDetail.phone,
+                ...(fullName ? { firstName, lastName } : {}),
+                ...(phoneNumber !== undefined ? { phone: phoneNumber ?? existingDetail.phone } : {}),
                 ...(gender ? { gender: normalizeGender(gender) } : {}),
                 ...(address !== undefined ? { address: address || null } : {}),
                 ...(dateOfBirth ? { dateOfBirth } : {}),
@@ -173,16 +226,17 @@ export async function syncFromCrm(req: Request, res: Response): Promise<void> {
           }
         }
       } else {
+        const username = await generateUniqueActiveUsername(trimmedEmail, transaction)
         user = await User.create(
           {
-            username: trimmedEmail,
+            username,
             email: trimmedEmail,
             phone: phoneNumber || null,
             passwordHash: passwordHash || null,
             status: normalizedStatus,
             isActive: Boolean(isActive),
             isDeleted: Boolean(isDeleted),
-            isCrmUser: true,
+            isCrmUser: effectiveCrmUser,
             ...crmFields,
             sourceSystem: 'CRM',
           },
@@ -206,10 +260,23 @@ export async function syncFromCrm(req: Request, res: Response): Promise<void> {
         )
       }
 
-      // A CRM user holds no property: users.isCrmUser marks them. Drop any CRM_USER rows left from before.
-      const crmUserRole = await Role.findOne({ where: { code: CRM_USER_ROLE_CODE }, transaction })
-      if (crmUserRole) {
-        await UserLocation.destroy({ where: { userId: user.id, roleId: crmUserRole.id }, force: true, transaction })
+      if (targetIsSuperAdmin) {
+        const existingLocationsCount = linkState?.isSuperAdmin
+          ? await UserLocation.count({ where: { userId: user.id, isDeleted: false }, transaction })
+          : 0
+        if (!linkState?.isSuperAdmin || existingLocationsCount === 0) {
+          await syncSuperAdminLocations(user.id, null, transaction)
+        }
+      } else {
+        if (linkState?.isSuperAdmin) {
+          await UserLocation.destroy({ where: { userId: user.id }, force: true, transaction })
+          await EmployeeManager.destroy({ where: { userId: user.id }, force: true, transaction })
+        }
+        // A CRM user holds no property: users.isCrmUser marks them. Drop any CRM_USER rows left from before.
+        const crmUserRole = await Role.findOne({ where: { code: CRM_USER_ROLE_CODE }, transaction })
+        if (crmUserRole) {
+          await UserLocation.destroy({ where: { userId: user.id, roleId: crmUserRole.id }, force: true, transaction })
+        }
       }
       return user
     })
@@ -221,6 +288,7 @@ export async function syncFromCrm(req: Request, res: Response): Promise<void> {
         email: result.email,
         username: result.username,
         isCrmUser: result.isCrmUser,
+        isSuperAdmin: targetIsSuperAdmin,
         crmJobCategoryCode: result.crmJobCategoryCode,
       },
     })

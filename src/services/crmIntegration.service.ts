@@ -308,15 +308,18 @@ export async function getCrmUserOptions(params?: { excludeEmail?: string | null 
   const exclude = normEmail(params?.excludeEmail)
   return {
     departmentId: dept.id,
-    jobCategories: catalog.jobCategories.map((jc) => ({
-      code: normCode(jc.jobCategoryCode),
-      name: jc.name,
-      description: jc.description || jc.name,
-      crmRole: (jc.roleCode || '').toLowerCase(),
-      requiresReportingTo: Boolean(jc.requiresReportingTo),
-      accessScope: jc.accessScope || null,
-      reportingManagerEmails: allowedManagerEmails(jc).filter((e) => e !== exclude),
-    })),
+    // Super Admin (Sales Admin) is assigned via the top-level SUPER_ADMIN role, not CRM_USER.
+    jobCategories: catalog.jobCategories
+      .filter((jc) => !jc.isSuperAdminRole)
+      .map((jc) => ({
+        code: normCode(jc.jobCategoryCode),
+        name: jc.name,
+        description: jc.description || jc.name,
+        crmRole: (jc.roleCode || '').toLowerCase(),
+        requiresReportingTo: Boolean(jc.requiresReportingTo),
+        accessScope: jc.accessScope || null,
+        reportingManagerEmails: allowedManagerEmails(jc).filter((e) => e !== exclude),
+      })),
     reportingManagers: catalog.reportingManagers
       .filter((m) => m.email && normEmail(m.email) !== exclude)
       .map((m) => ({ email: normEmail(m.email), fullName: m.fullName, role: m.role, roleName: m.roleName })),
@@ -335,6 +338,9 @@ function resolveAssignment(
   if (!code) throw new HttpError(400, 'CRM job category is required for a CRM user.')
   const jc = catalog.jobCategories.find((j) => normCode(j.jobCategoryCode) === code)
   if (!jc) throw new HttpError(400, 'Select a valid CRM job category: this one is not available in Rely CRM.')
+  if (jc.isSuperAdminRole) {
+    throw new HttpError(400, 'Select the Super Admin role to create a Sales Admin with access to both platforms.')
+  }
   const crmRole = (jc.roleCode || '').toLowerCase()
 
   if (!jc.requiresReportingTo) {
