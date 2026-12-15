@@ -2991,7 +2991,11 @@ export const swapShiftEmployeeDates = async (req: AuthenticatedRequest, res: Res
 }
 
 // ── Shift resident pool ───────────────────────────────────────────────────────
-const OCCUPIED_STATUSES = [OccupancyStatus.OWNER_OCCUPIED, OccupancyStatus.TENANT_OCCUPIED]
+const OCCUPIED_STATUSES = [
+  OccupancyStatus.OWNER_OCCUPIED,
+  OccupancyStatus.TENANT_OCCUPIED,
+  OccupancyStatus.SHORT_STAY_OCCUPIED,
+]
 
 export const createShiftResidentPool = async (req: AuthenticatedRequest, res: Response) => {
   try {

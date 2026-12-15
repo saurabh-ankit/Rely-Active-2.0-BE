@@ -166,10 +166,11 @@ property_units
          └── resident_family_members (Family members living in flat)
 ```
 
-1. **Owner (`OWNER`)**: Can be marked as `Physically Residing` (`isResiding = true`) or `Off-site Landlord` (`isResiding = false`).
-2. **Tenant (`TENANT`)**: Must be `Physically Residing` (`isResiding = true`). Tenants can ONLY be onboarded to flats that have a registered **Off-site Owner**.
-3. **Family Members (`resident_family_members`)**: Stored with `firstName`, `lastName`, `relation`, `gender`, `dob` (Date of Birth), `phone`, `email`, `isResiding` (inherits `false` if primary owner is non-residing), `createdBy`, `updatedBy`, and optional **individual mobile app login credentials** (`username`, `passwordHash`).
-4. **Audit Tracking**: `createdBy` and `updatedBy` are automatically populated with operator identity (`req.user.id || req.user.username || 'system'`) across both `residents` and `resident_family_members`.
+1. **Right To Live / RTL (`RIGHT_TO_LIVE`)**: Occupies the apartment until cancellation or demise. Can be marked as `Physically Residing` (`isResiding = true`) or `Off-site Landlord` (`isResiding = false`).
+2. **Rental (`RENTAL`)**: An 11-month renewable contract (`moveOutDate` = planned end). Must be `Physically Residing` (`isResiding = true`). Rentals can ONLY be onboarded to flats that have a registered **Off-site RTL resident**.
+3. **Short stay (`SHORT_STAY`)**: Guests, trial stays and post-surgery care, 1 day to 3 months (`moveOutDate` required). Same flat rule as a Rental, and the flat must have no one living in it.
+4. **Family Members (`resident_family_members`)**: Stored with `firstName`, `lastName`, `relation`, `gender`, `dob` (Date of Birth), `phone`, `email`, `isResiding` (inherits `false` if primary owner is non-residing), `createdBy`, `updatedBy`, and optional **individual mobile app login credentials** (`username`, `passwordHash`).
+5. **Audit Tracking**: `createdBy` and `updatedBy` are automatically populated with operator identity (`req.user.id || req.user.username || 'system'`) across both `residents` and `resident_family_members`.
 
 ### Mobile App Authentication Endpoint
 

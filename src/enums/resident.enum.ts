@@ -1,6 +1,9 @@
 export enum ResidentType {
-  OWNER = 'OWNER',
-  TENANT = 'TENANT',
+  /** Right To Live (RTL): occupies the apartment until cancellation or demise. */
+  RIGHT_TO_LIVE = 'RIGHT_TO_LIVE',
+  /** Rental: 11-month renewable contract on a vacant RTL apartment. */
+  RENTAL = 'RENTAL',
+  SHORT_STAY = 'SHORT_STAY',
 }
 
 export enum OwnershipType {

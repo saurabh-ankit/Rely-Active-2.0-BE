@@ -164,7 +164,7 @@ PropertyUnit.init(
       allowNull: true,
     },
     occupancyStatus: {
-      type: DataTypes.ENUM('VACANT', 'OWNER_OCCUPIED', 'TENANT_OCCUPIED'),
+      type: DataTypes.ENUM('VACANT', 'OWNER_OCCUPIED', 'TENANT_OCCUPIED', 'SHORT_STAY_OCCUPIED'),
       allowNull: false,
       defaultValue: 'VACANT',
     },

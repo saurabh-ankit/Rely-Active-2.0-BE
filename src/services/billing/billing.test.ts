@@ -94,8 +94,10 @@ describe('charge sources', () => {
     )
   })
 
-  it('adjusts packages but not rent', () => {
+  it('adjusts packages and short stays but not rent', () => {
     const adjustable = RECURRING_SOURCES.filter((s) => s.adjustable).map((s) => s.serviceType)
-    expect(adjustable.sort()).toEqual([ServiceType.CARE_PACKAGE, ServiceType.FOOD_PACKAGE].sort())
+    expect(adjustable.sort()).toEqual(
+      [ServiceType.CARE_PACKAGE, ServiceType.FOOD_PACKAGE, ServiceType.SHORT_STAY].sort(),
+    )
   })
 })
