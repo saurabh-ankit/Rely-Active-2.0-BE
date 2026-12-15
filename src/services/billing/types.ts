@@ -71,6 +71,8 @@ export interface RecurringItem {
   familyMemberId?: string | null
   name: string
   monthlyPrice: number
+  /** A charge per active day instead of per month (short stay); monthlyPrice is then 0. */
+  dailyPrice?: number
   /** Inclusive active range; null bounds are open. */
   activeFrom: string | null
   activeTo: string | null

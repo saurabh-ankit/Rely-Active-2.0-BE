@@ -90,7 +90,7 @@ async function listResidingPeople(locationId: string) {
         residentId: r.id,
         familyMemberId: null,
         name: householdName,
-        label: r.residentType === 'TENANT' ? 'Tenant' : 'Owner',
+        label: r.residentType === 'RENTAL' ? 'Rental' : r.residentType === 'SHORT_STAY' ? 'Short stay' : 'RTL',
         photoUrl: r.photoUrl ?? null,
       })
     }

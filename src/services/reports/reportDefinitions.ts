@@ -61,14 +61,14 @@ const regInRange = `COALESCE(er.registrationDate, ${localDay('er.registeredAt')}
 const ticketFlat = `COALESCE(t.unitId, ${residentFlatSql('t.residentId')})`
 
 /** The Resident Type column of the Residents report; co-owners count as owners and dependents as family. */
-const RESIDENT_TYPES = ['Owner', 'Owner (offsite)', 'Tenant', 'Family member']
+const RESIDENT_TYPES = ['Right To Live (RTL)', 'Right To Live (RTL, off-site)', 'Rental', 'Short stay', 'Family member']
 
 export const REPORTS: ReportDefinition[] = [
   {
     key: 'residents',
     title: 'Residents',
     description:
-      'Everyone linked to each flat: owners (offsite ones too), co-owners, tenants and family members, with contact details.',
+      'Everyone linked to each flat: Right To Live (RTL) residents (off-site ones too), co-owners, rentals, short stays and family members, with contact details.',
     dateBasis: null,
     filter: { label: 'Status', column: 'x.status', options: options('ACTIVE', 'PENDING', 'INACTIVE', 'MOVED_OUT') },
     filters: [
@@ -105,9 +105,10 @@ export const REPORTS: ReportDefinition[] = [
         SELECT r.unitId, ${unitSql('r.unitId')} AS unit, ${fullName('r')} AS name,
           CASE
             WHEN r.ownershipType = 'DEPENDENT' THEN 'Family member'
-            WHEN r.residentType = 'TENANT' THEN 'Tenant'
-            WHEN r.isResiding = 1 THEN 'Owner'
-            ELSE 'Owner (offsite)'
+            WHEN r.residentType = 'RENTAL' THEN 'Rental'
+            WHEN r.residentType = 'SHORT_STAY' THEN 'Short stay'
+            WHEN r.isResiding = 1 THEN 'Right To Live (RTL)'
+            ELSE 'Right To Live (RTL, off-site)'
           END AS residentType,
           NULL AS relation, ${yesNo('r.isResiding')} AS residing, r.phone, r.email, r.gender, ${ymd('r.dob')} AS dob,
           r.bloodGroup, r.careLevel, r.emergencyContact, ${ymd('r.moveInDate')} AS moveInDate,

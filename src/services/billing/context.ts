@@ -233,8 +233,8 @@ export async function labelOldFlats(ctx: UnitBillingContext, lines: ServiceLine[
 export function resolveBillTo(ctx: UnitBillingContext): InvoiceBillTo {
   const residing = ctx.residents.filter((r) => r.isResiding)
   const payer =
-    residing.find((r) => r.ownershipType === OwnershipType.PRIMARY && r.residentType === ResidentType.OWNER) ||
-    residing.find((r) => r.residentType === ResidentType.TENANT) ||
+    residing.find((r) => r.ownershipType === OwnershipType.PRIMARY && r.residentType === ResidentType.RIGHT_TO_LIVE) ||
+    residing.find((r) => r.residentType === ResidentType.RENTAL) ||
     residing.find((r) => r.ownershipType === OwnershipType.PRIMARY) ||
     residing[0] ||
     ctx.residents[0]

@@ -16,7 +16,6 @@ import {
   endOfMonth,
   isFullCalendarMonth,
   overlapRange,
-  prorateMonthly,
   roundMoney,
   startOfMonth,
   todayDay,
@@ -33,6 +32,7 @@ import {
 } from './context.js'
 import { PAUSABLE_RECURRING, PAUSE_REFUND, chargesOfLines, pauseRefundLines, refundKey } from './pauseRefunds.js'
 import type { PackageCharge, RefundedAmounts } from './pauseRefunds.js'
+import { recurringAmount } from './recurringAmount.js'
 import { RECURRING_SOURCES } from './sources/recurring.sources.js'
 import { getTaxConfig } from './tax.service.js'
 import { USAGE_SOURCES } from './sources/usage.sources.js'
@@ -120,7 +120,7 @@ const describePeriod = (from: string, to: string) =>
 /** Prorated cost of a recurring item over the part of [from, to] it was active. */
 const activeCost = (item: RecurringItem, from: string, to: string) => {
   const overlap = overlapRange(from, to, item.activeFrom, item.activeTo)
-  return overlap ? { ...overlap, amount: prorateMonthly(item.monthlyPrice, overlap.from, overlap.to) } : null
+  return overlap ? { ...overlap, amount: recurringAmount(item, overlap.from, overlap.to) } : null
 }
 
 const dmy = (day: string) => `${day.slice(8, 10)}/${day.slice(5, 7)}/${day.slice(0, 4)}`
@@ -137,7 +137,8 @@ const recurringLine = (
 ): ServiceLine => {
   const days = daysInclusive(from, to)
   // A whole calendar month is the package's monthly price, with no quantity (shown as N/A).
-  const fullMonth = isFullCalendarMonth(from, to)
+  // A daily charge (short stay) is always shown as days × rate.
+  const fullMonth = item.dailyPrice === undefined && isFullCalendarMonth(from, to)
   return {
     id: `${source.serviceType}:${item.sourceId}:${from}`,
     serviceType: source.serviceType,
@@ -246,7 +247,7 @@ async function recurringLines(ctx: UnitBillingContext, mode: BillingMode, start:
       const cost = activeCost(item, start, end)
       if (!cost || cost.amount <= 0) continue
       for (const seg of splitOnMoves(ctx, item.residentId, cost.from, cost.to)) {
-        const amount = prorateMonthly(item.monthlyPrice, seg.from, seg.to)
+        const amount = recurringAmount(item, seg.from, seg.to)
         if (amount <= 0) continue
         const fromUnitId = fromUnitFor(ctx, item.residentId, seg.from)
         const tag = fromUnitId ? '' : mode === BillingMode.MONTHLY ? 'Advance' : ''

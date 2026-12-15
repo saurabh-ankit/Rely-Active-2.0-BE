@@ -2,6 +2,7 @@ export enum OccupancyStatus {
   VACANT = 'VACANT',
   OWNER_OCCUPIED = 'OWNER_OCCUPIED',
   TENANT_OCCUPIED = 'TENANT_OCCUPIED',
+  SHORT_STAY_OCCUPIED = 'SHORT_STAY_OCCUPIED',
 }
 
 export enum UnitType {

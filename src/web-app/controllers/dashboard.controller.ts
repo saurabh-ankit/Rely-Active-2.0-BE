@@ -58,7 +58,7 @@ export async function getDashboardStats(req: Request, res: Response): Promise<vo
         SUM(status = '${ResidentStatus.ACTIVE}' AND isResiding = 1 AND careLevel = '${CareLevel.MODERATE}') AS moderate,
         SUM(status = '${ResidentStatus.ACTIVE}' AND isResiding = 1 AND careLevel = '${CareLevel.CRITICAL}') AS critical,
         SUM(DATE(moveInDate) = :today) AS movedInToday,
-        SUM(DATE(moveOutDate) = :today) AS movedOutToday
+        SUM(status = '${ResidentStatus.MOVED_OUT}' AND DATE(moveOutDate) = :today) AS movedOutToday
       FROM residents WHERE isDeleted = 0 AND ${at('locId')}`,
       { today },
     )
@@ -241,17 +241,18 @@ export async function getDashboardStats(req: Request, res: Response): Promise<vo
       SELECT COUNT(*) AS total,
         SUM(u.occupancyStatus = 'OWNER_OCCUPIED') AS owner,
         SUM(u.occupancyStatus = 'TENANT_OCCUPIED') AS tenant,
+        SUM(u.occupancyStatus = 'SHORT_STAY_OCCUPIED') AS shortStay,
         SUM(COALESCE(u.occupancyStatus, 'VACANT') = 'VACANT') AS vacant,
         SUM(COALESCE(u.occupancyStatus, 'VACANT') = 'VACANT' AND u.status IN ('booked','on_hold')) AS booked,
         COUNT(DISTINCT b.id) AS blocks, COUNT(DISTINCT f.id) AS floors
       ${unitJoin}`)
     const unitTypes = await q<{ t: string | null; total: number; occupied: number }>(`
       SELECT UPPER(COALESCE(NULLIF(u.unit_type, ''), 'Other')) AS t, COUNT(*) AS total,
-        SUM(u.occupancyStatus IN ('OWNER_OCCUPIED','TENANT_OCCUPIED')) AS occupied
+        SUM(u.occupancyStatus IN ('OWNER_OCCUPIED','TENANT_OCCUPIED','SHORT_STAY_OCCUPIED')) AS occupied
       ${unitJoin} GROUP BY t ORDER BY total DESC`)
     const blocks = await q<{ name: string; total: number; occupied: number }>(`
       SELECT b.block_name AS name, COUNT(*) AS total,
-        SUM(u.occupancyStatus IN ('OWNER_OCCUPIED','TENANT_OCCUPIED')) AS occupied
+        SUM(u.occupancyStatus IN ('OWNER_OCCUPIED','TENANT_OCCUPIED','SHORT_STAY_OCCUPIED')) AS occupied
       ${unitJoin} GROUP BY b.id, b.block_name, b.sort_order ORDER BY b.sort_order, b.block_name`)
     const moveIns = await q<{ m: string; n: number }>(
       `
@@ -262,13 +263,13 @@ export async function getDashboardStats(req: Request, res: Response): Promise<vo
     const moveOuts = await q<{ m: string; n: number }>(
       `
       SELECT DATE_FORMAT(moveOutDate, '%Y-%m') AS m, COUNT(*) AS n FROM residents
-      WHERE isDeleted = 0 AND ${at('locId')} AND moveOutDate >= :fromMonth GROUP BY m`,
+      WHERE isDeleted = 0 AND ${at('locId')} AND status = '${ResidentStatus.MOVED_OUT}' AND moveOutDate >= :fromMonth GROUP BY m`,
       { fromMonth },
     )
     const moveInByMonth = monthMap(moveIns)
     const moveOutByMonth = monthMap(moveOuts)
     const totalUnits = num(units?.total)
-    const occupiedUnits = num(units?.owner) + num(units?.tenant)
+    const occupiedUnits = num(units?.owner) + num(units?.tenant) + num(units?.shortStay)
 
     // ── Billing ───────────────────────────────────────────────────────────────
     const [inv] = await q(`
@@ -481,6 +482,7 @@ export async function getDashboardStats(req: Request, res: Response): Promise<vo
           occupied: occupiedUnits,
           ownerOccupied: num(units?.owner),
           tenantOccupied: num(units?.tenant),
+          shortStayOccupied: num(units?.shortStay),
           vacant: num(units?.vacant),
           booked: num(units?.booked),
           occupancyRate: pct(occupiedUnits, totalUnits),
