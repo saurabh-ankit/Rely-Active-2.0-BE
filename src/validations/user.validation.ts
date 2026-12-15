@@ -337,3 +337,25 @@ export const assignUserRoleSchema = z
     message: 'Valid roleId or roleCode is required',
     path: ['roleCode'],
   })
+
+export const updateSelfProfileSchema = z
+  .object({
+    firstName: optionalNameField,
+    first_name: optionalNameField,
+    lastName: optionalNameField,
+    last_name: optionalNameField,
+    email: z
+      .string()
+      .optional()
+      .refine((val) => !val || EMAIL_REGEX.test(val.trim()), {
+        message: 'Invalid email address format',
+      }),
+    phone: optionalPhoneField('Phone number must start with a digit between 6-9 and be exactly 10 digits'),
+    password: z
+      .string()
+      .optional()
+      .refine((val) => !val || val.length >= 6, {
+        message: 'Password must be at least 6 characters long',
+      }),
+  })
+  .passthrough()

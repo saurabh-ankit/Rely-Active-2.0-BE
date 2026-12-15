@@ -135,6 +135,7 @@ function normalizeHttpUrl(raw?: string): string | null {
   try {
     const parsed = new URL(trimmed)
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    if (process.env.NODE_ENV === 'production' && parsed.protocol !== 'https:') return null
     return parsed.toString().replace(/\/+$/, '')
   } catch {
     return null
