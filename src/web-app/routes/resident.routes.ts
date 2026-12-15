@@ -16,6 +16,7 @@ import {
   getResidentLabReports,
   getResidentTimelineData,
   getResidentDocuments,
+  getResidentAssets,
   createResidentDocument,
   updateResidentCondition,
 } from '../controllers/resident.controller.js'
@@ -72,6 +73,7 @@ import {
 } from '../../validations/residentGuardian.validation.js'
 import { upload } from '../../middlewares/upload.js'
 import { authenticate } from '../../middlewares/authenticate.js'
+import { authorizeResource } from '../../middlewares/authorizeResource.js'
 import {
   createHospitalizationRequestSchema,
   hospitalizationRequestParamSchema,
@@ -531,6 +533,15 @@ router.get(
   validateParams(residentIdParamSchema),
   validateQuery(residentTimelineQuerySchema),
   getResidentTimelineData,
+)
+
+// ── Resident assets ────────────────────────────────────────────────────────
+router.get(
+  '/:residentId/assets',
+  authenticate,
+  authorizeResource('ASSET.ASSIGNMENTS', 'view'),
+  validateParams(residentIdParamSchema),
+  getResidentAssets,
 )
 
 // ── Resident documents ─────────────────────────────────────────────────────
