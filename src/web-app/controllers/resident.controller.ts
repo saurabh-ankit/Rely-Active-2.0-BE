@@ -40,6 +40,7 @@ import { syncPackageTasksForResidents } from './careTaskAssignment.controller.js
 import { setFamilyCarePackage } from '../../services/familyCarePackage.service.js'
 import { getResidentClinicalChart, listResidentLabReportsForResident } from '../../services/residentClinical.service.js'
 import { formatResidentDocument, listResidentDocumentsForResident } from '../../services/residentDocument.service.js'
+import { listResidentAssets } from '../../services/residentAsset.service.js'
 import { getResidentTimeline } from '../../services/residentTimeline.service.js'
 import { getOutSubjectKeys } from '../../services/residentInOut.service.js'
 import { getLifeRecordStatuses } from '../../services/residentLifeRecord.service.js'
@@ -1853,6 +1854,27 @@ export async function getResidentDocuments(req: AuthenticatedRequest, res: Respo
     res.status(200).json({ success: true, message: 'Resident documents fetched successfully', data })
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Failed to fetch resident documents'
+    res.status(500).json({ success: false, message })
+  }
+}
+
+/**
+ * GET /residents/:residentId/assets
+ * Assets assigned directly to the resident (active and returned).
+ */
+export async function getResidentAssets(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const residentId = String(req.params.residentId || '').trim()
+    const resident = await Resident.findOne({ where: { id: residentId, isDeleted: false }, attributes: ['id'] })
+    if (!resident) {
+      res.status(404).json({ success: false, message: 'Resident not found' })
+      return
+    }
+
+    const data = await listResidentAssets(residentId)
+    res.status(200).json({ success: true, message: 'Resident assets fetched successfully', data })
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Failed to fetch resident assets'
     res.status(500).json({ success: false, message })
   }
 }
