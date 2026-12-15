@@ -8,7 +8,7 @@ function digest(value: string): Buffer {
 
 /**
  * Guards the Active <-> CRM internal APIs. The only way in is an `x-sync-key` header equal to
- * INTERNAL_SYNC_API_KEY from .env. With no (valid) key configured the APIs stay closed (503).
+ * CRM_BRIDGE_API_KEY from .env. With no (valid) key configured the APIs stay closed (503).
  */
 export function requireSyncKey(req: Request, res: Response, next: NextFunction): void {
   const expected = getInternalSyncApiKey()

@@ -429,7 +429,7 @@ export async function getUserById(req: Request, res: Response): Promise<void> {
   }
 }
 
-/** GET /users/crm/options: CRM job categories and reporting managers, live from Rely CRM. */
+/** GET /crm/options: CRM job categories and reporting managers, live from Rely CRM. */
 export async function getCrmUserOptions(req: Request, res: Response): Promise<void> {
   try {
     const excludeUserId = typeof req.query.excludeUserId === 'string' ? sanitizeUuid(req.query.excludeUserId) : null

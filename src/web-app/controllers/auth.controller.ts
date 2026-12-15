@@ -10,11 +10,132 @@ import {
   buildCrmRedirectUrl,
   checkCrmUserAccess,
   computePlatformAccess,
+  consumeActiveSwitchCode,
   isCrmIntegrationEnabled,
+  requestCrmSwitchCode,
   verifyCrmCredentials,
 } from '../../services/crmIntegration.service.js'
 import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
 import type { LoginInput } from '../../validations/login.validation.js'
+
+const USER_AUTH_INCLUDE = [
+  { model: UserDetail, as: 'profile' },
+  {
+    model: UserLocation,
+    as: 'userLocations',
+    where: { isActive: true, isDeleted: false },
+    required: false,
+    include: [
+      { model: Role, as: 'role' },
+      { model: Department, as: 'department' },
+    ],
+  },
+]
+
+type UserWithAuthRelations = User & {
+  profile?: unknown
+  userLocations?: Array<UserLocation & { role?: Role; department?: Department }>
+}
+
+async function buildUserAuthData(
+  user: UserWithAuthRelations,
+  options?: {
+    issueToken?: boolean | undefined
+    fcmToken?: string | undefined
+    deviceId?: string | undefined
+    platform?: LoginInput['platform'] | undefined
+    appVersion?: string | undefined
+  },
+) {
+  const authCtx = await AuthorizationService.getUserAuthorizationContext(user.id)
+  const crmAccess = await checkCrmUserAccess({
+    email: user.email,
+    activeUserId: user.id,
+    username: user.username,
+  })
+  const platformAccess = computePlatformAccess({
+    email: user.email,
+    activeRoles: authCtx.roles,
+    isSuperAdmin: authCtx.isSuperAdmin,
+    isCrmUserFlag: user.isCrmUser,
+    crmAccess,
+  })
+
+  if (platformAccess.targetPlatform === 'CRM' && options?.issueToken) {
+    const switchCode = await requestCrmSwitchCode({
+      activeUserId: user.id,
+      email: user.email,
+      username: user.username,
+    })
+    platformAccess.crmRedirectUrl = switchCode ? buildCrmRedirectUrl(switchCode) : null
+  }
+
+  const token =
+    options?.issueToken && platformAccess.targetPlatform !== 'CRM'
+      ? generateToken({
+          userId: user.id,
+          email: user.email,
+          companyId: user.companyId,
+          defaultLocationId: user.defaultLocationId,
+          roles: authCtx.roles,
+        })
+      : ''
+
+  if (options?.issueToken && platformAccess.targetPlatform !== 'CRM') {
+    await registerDeviceTokenSafe({
+      recipientType: NotificationRecipientType.USER,
+      recipientUserId: user.id,
+      appSurface: NotificationAppSurface.WEB_APP,
+      platform: options.platform,
+      fcmToken: options.fcmToken,
+      deviceId: options.deviceId,
+      appVersion: options.appVersion,
+      createdBy: user.id,
+    })
+  }
+
+  const userLocs = user.userLocations || []
+  const primaryUserLoc = userLocs[0]
+  const primaryDept = primaryUserLoc?.department
+  const primaryRole = primaryUserLoc?.role
+
+  return {
+    token,
+    platformAccess,
+    user: {
+      id: user.id,
+      username: user.username,
+      email: user.email,
+      phone: user.phone,
+      companyId: user.companyId,
+      defaultLocationId: user.defaultLocationId,
+      profile: user.profile,
+      isSuperAdmin: authCtx.isSuperAdmin,
+      roles: authCtx.roles,
+      permissions: authCtx.permissions,
+      scopes: authCtx.scopes,
+      isCrmUser: user.isCrmUser,
+      crmRole: platformAccess.crmRole,
+      crmJobCategoryCode: user.crmJobCategoryCode,
+      platformAccess,
+      department: primaryDept
+        ? {
+            id: primaryDept.id,
+            name: primaryDept.name,
+            code: primaryDept.code,
+          }
+        : null,
+      role: primaryRole
+        ? {
+            id: primaryRole.id,
+            name: primaryRole.name,
+            code: primaryRole.code,
+          }
+        : null,
+      userLocations: userLocs,
+    },
+  }
+}
 
 export async function login(req: Request, res: Response): Promise<void> {
   try {
@@ -39,32 +160,24 @@ export async function login(req: Request, res: Response): Promise<void> {
       return
     }
 
-    const user = await User.findOne({
+    const user = (await User.findOne({
       where: {
         isDeleted: false,
         [Op.or]: [{ username: trimmedUsername }, { email: trimmedUsername.toLowerCase() }],
       },
-      include: [
-        { model: UserDetail, as: 'profile' },
-        {
-          model: UserLocation,
-          as: 'userLocations',
-          where: { isActive: true, isDeleted: false },
-          required: false,
-          include: [
-            { model: Role, as: 'role' },
-            { model: Department, as: 'department' },
-          ],
-        },
-      ],
-    })
+      include: USER_AUTH_INCLUDE,
+    })) as UserWithAuthRelations | null
 
     if (!user || !user.passwordHash) {
       // Fallback: if user exists only in CRM DB (e.g., created before sync), verify directly via CRM
       if (isCrmIntegrationEnabled()) {
         const crmCheck = await verifyCrmCredentials({ username: trimmedUsername, password: strPassword })
         if (crmCheck.valid && crmCheck.user) {
-          const crmRedirectUrl = buildCrmRedirectUrl(req.headers.origin)
+          const switchCode = await requestCrmSwitchCode({
+            crmUserId: crmCheck.user.id,
+            email: crmCheck.user.email,
+          })
+          const crmRedirectUrl = switchCode ? buildCrmRedirectUrl(switchCode) : null
           const platformAccess = {
             crmEnabled: true,
             canAccessActive: false,
@@ -135,95 +248,19 @@ export async function login(req: Request, res: Response): Promise<void> {
       return
     }
 
-    const lastLogin = new Date()
-    await user.update({ lastLogin })
-
-    const authCtx = await AuthorizationService.getUserAuthorizationContext(user.id)
-    const crmAccess = await checkCrmUserAccess({
-      email: user.email,
-      activeUserId: user.id,
-      username: user.username,
+    await user.update({ lastLogin: new Date() })
+    const data = await buildUserAuthData(user, {
+      issueToken: true,
+      fcmToken,
+      deviceId,
+      platform,
+      appVersion,
     })
-
-    const platformAccess = computePlatformAccess({
-      email: user.email,
-      activeRoles: authCtx.roles,
-      isSuperAdmin: authCtx.isSuperAdmin,
-      isCrmUserFlag: user.isCrmUser,
-      crmAccess,
-      requestOrigin: req.headers.origin,
-    })
-
-    const token =
-      platformAccess.targetPlatform === 'CRM'
-        ? ''
-        : generateToken({
-            userId: user.id,
-            email: user.email,
-            companyId: user.companyId,
-            defaultLocationId: user.defaultLocationId,
-            roles: authCtx.roles,
-          })
-
-    if (platformAccess.targetPlatform !== 'CRM') {
-      await registerDeviceTokenSafe({
-        recipientType: NotificationRecipientType.USER,
-        recipientUserId: user.id,
-        appSurface: NotificationAppSurface.WEB_APP,
-        platform,
-        fcmToken,
-        deviceId,
-        appVersion,
-        createdBy: user.id,
-      })
-    }
-
-    const userLocs =
-      (user as User & { userLocations?: Array<UserLocation & { role?: Role; department?: Department }> })
-        .userLocations || []
-    const primaryUserLoc = userLocs[0]
-    const primaryDept = primaryUserLoc?.department
-    const primaryRole = primaryUserLoc?.role
 
     res.status(200).json({
       success: true,
       message: 'Login successful',
-      data: {
-        token,
-        platformAccess,
-        user: {
-          id: user.id,
-          username: user.username,
-          email: user.email,
-          phone: user.phone,
-          companyId: user.companyId,
-          defaultLocationId: user.defaultLocationId,
-          profile: (user as User & { profile?: unknown }).profile,
-          isSuperAdmin: authCtx.isSuperAdmin,
-          roles: authCtx.roles,
-          permissions: authCtx.permissions,
-          scopes: authCtx.scopes,
-          isCrmUser: user.isCrmUser,
-          crmRole: platformAccess.crmRole,
-          crmJobCategoryCode: user.crmJobCategoryCode,
-          platformAccess,
-          department: primaryDept
-            ? {
-                id: primaryDept.id,
-                name: primaryDept.name,
-                code: primaryDept.code,
-              }
-            : null,
-          role: primaryRole
-            ? {
-                id: primaryRole.id,
-                name: primaryRole.name,
-                code: primaryRole.code,
-              }
-            : null,
-          userLocations: userLocs,
-        },
-      },
+      data,
     })
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Internal server error during login'
@@ -234,6 +271,108 @@ export async function login(req: Request, res: Response): Promise<void> {
   }
 }
 
+export async function exchangeSwitchToken(req: Request, res: Response): Promise<void> {
+  try {
+    const { code, fcmToken, deviceId, platform, appVersion } = (req.body || {}) as {
+      code?: string
+      fcmToken?: string
+      deviceId?: string
+      platform?: LoginInput['platform']
+      appVersion?: string
+    }
+
+    if (!code || typeof code !== 'string') {
+      res.status(400).json({ success: false, message: 'Switch code is required' })
+      return
+    }
+
+    const userId = await consumeActiveSwitchCode(code)
+    if (!userId) {
+      res.status(401).json({ success: false, message: 'Switch link expired or invalid. Please sign in again.' })
+      return
+    }
+
+    const user = (await User.findOne({
+      where: { id: userId, isDeleted: false },
+      include: USER_AUTH_INCLUDE,
+    })) as UserWithAuthRelations | null
+
+    if (!user || user.status !== 'ACTIVE' || !user.isActive) {
+      res.status(403).json({ success: false, message: 'Your account is pending approval or inactive.' })
+      return
+    }
+
+    await user.update({ lastLogin: new Date() })
+    const data = await buildUserAuthData(user, {
+      issueToken: true,
+      fcmToken,
+      deviceId,
+      platform,
+      appVersion,
+    })
+
+    res.status(200).json({
+      success: true,
+      message: 'Switch sign-in successful',
+      data,
+    })
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Internal server error during switch sign-in'
+    res.status(500).json({ success: false, message })
+  }
+}
+
+export async function switchToCrm(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    if (!req.user?.id) {
+      res.status(401).json({ success: false, message: 'Authentication required' })
+      return
+    }
+    if (!isCrmIntegrationEnabled()) {
+      res.status(503).json({ success: false, message: 'Rely CRM integration is not configured.' })
+      return
+    }
+
+    const user = (await User.findOne({
+      where: { id: req.user.id, isDeleted: false },
+      include: USER_AUTH_INCLUDE,
+    })) as UserWithAuthRelations | null
+
+    if (!user || user.status !== 'ACTIVE' || !user.isActive) {
+      res.status(403).json({ success: false, message: 'Your account is pending approval or inactive.' })
+      return
+    }
+
+    const authData = await buildUserAuthData(user, { issueToken: false })
+    if (!authData.platformAccess.canAccessCrm) {
+      res.status(403).json({ success: false, message: 'You do not have access to switch to Rely CRM.' })
+      return
+    }
+
+    const switchCode = await requestCrmSwitchCode({
+      activeUserId: user.id,
+      email: user.email,
+      username: user.username,
+    })
+    const redirectUrl = switchCode ? buildCrmRedirectUrl(switchCode) : null
+    if (!redirectUrl) {
+      res.status(503).json({
+        success: false,
+        message: 'Rely CRM is not reachable right now. Please try again in a moment.',
+      })
+      return
+    }
+
+    res.status(200).json({
+      success: true,
+      data: { redirectUrl },
+    })
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Failed to switch to Rely CRM'
+    res.status(500).json({ success: false, message })
+  }
+}
+
 export async function getMe(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     if (!req.user?.id) {
@@ -241,82 +380,19 @@ export async function getMe(req: AuthenticatedRequest, res: Response): Promise<v
       return
     }
 
-    const user = await User.findByPk(req.user.id, {
-      include: [
-        { model: UserDetail, as: 'profile' },
-        {
-          model: UserLocation,
-          as: 'userLocations',
-          where: { isActive: true, isDeleted: false },
-          required: false,
-          include: [
-            { model: Role, as: 'role' },
-            { model: Department, as: 'department' },
-          ],
-        },
-      ],
-    })
+    const user = (await User.findByPk(req.user.id, {
+      include: USER_AUTH_INCLUDE,
+    })) as UserWithAuthRelations | null
 
     if (!user) {
       res.status(404).json({ success: false, message: 'User not found' })
       return
     }
 
-    const authCtx = await AuthorizationService.getUserAuthorizationContext(user.id)
-    const crmAccess = await checkCrmUserAccess({
-      email: user.email,
-      activeUserId: user.id,
-      username: user.username,
-    })
-    const platformAccess = computePlatformAccess({
-      email: user.email,
-      activeRoles: authCtx.roles,
-      isSuperAdmin: authCtx.isSuperAdmin,
-      isCrmUserFlag: user.isCrmUser,
-      crmAccess,
-    })
-
-    const userLocs =
-      (user as User & { userLocations?: Array<UserLocation & { role?: Role; department?: Department }> })
-        .userLocations || []
-    const primaryUserLoc = userLocs[0]
-    const primaryDept = primaryUserLoc?.department
-    const primaryRole = primaryUserLoc?.role
-
+    const authData = await buildUserAuthData(user, { issueToken: false })
     res.status(200).json({
       success: true,
-      data: {
-        id: user.id,
-        username: user.username,
-        email: user.email,
-        phone: user.phone,
-        companyId: user.companyId,
-        defaultLocationId: user.defaultLocationId,
-        profile: (user as User & { profile?: unknown }).profile,
-        isSuperAdmin: authCtx.isSuperAdmin,
-        roles: authCtx.roles,
-        permissions: authCtx.permissions,
-        scopes: authCtx.scopes,
-        isCrmUser: user.isCrmUser,
-        crmRole: platformAccess.crmRole,
-        crmJobCategoryCode: user.crmJobCategoryCode,
-        platformAccess,
-        department: primaryDept
-          ? {
-              id: primaryDept.id,
-              name: primaryDept.name,
-              code: primaryDept.code,
-            }
-          : null,
-        role: primaryRole
-          ? {
-              id: primaryRole.id,
-              name: primaryRole.name,
-              code: primaryRole.code,
-            }
-          : null,
-        userLocations: userLocs,
-      },
+      data: authData.user,
     })
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Internal server error fetching user profile'

@@ -2,7 +2,13 @@ import type { Request, Response } from 'express'
 import { Op } from 'sequelize'
 import sequelize from '../../config/db/index.js'
 import { Department, Property, Role, User, UserDetail, UserLocation } from '../../models/index.js'
-import { CRM_USER_ROLE_CODE, getCrmLinkState } from '../../services/crmIntegration.service.js'
+import {
+  CRM_USER_ROLE_CODE,
+  createActiveSwitchCode,
+  getCrmLinkState,
+  isCrmIntegrationEnabled,
+} from '../../services/crmIntegration.service.js'
+import { AuthorizationService } from '../../services/authorization.service.js'
 
 // Every handler here is behind requireSyncKey (see web-app/routes/auth.routes.ts).
 
@@ -36,7 +42,7 @@ async function generateCrmEmpCode(): Promise<string> {
 }
 
 /**
- * POST /api/v1/auth/internal/sync-from-crm
+ * POST /api/v1/crm/internal/sync-from-crm
  * Upserts a CRM user into Active `users` (isCrmUser) and `user_details`. CRM users get no `user_locations`.
  * Active stores the CRM job category *code* and the reporting manager's *email*; the CRM keeps the IDs.
  * All writes run in one transaction.
@@ -215,7 +221,7 @@ export async function syncFromCrm(req: Request, res: Response): Promise<void> {
 }
 
 /**
- * GET /api/v1/auth/internal/employees
+ * GET /api/v1/crm/internal/employees
  * Returns Active employees so CRM Onboard can display and onboard them.
  */
 export async function listEmployeesForCrm(req: Request, res: Response): Promise<void> {
@@ -291,7 +297,7 @@ export async function listEmployeesForCrm(req: Request, res: Response): Promise<
 }
 
 /**
- * GET /api/v1/auth/internal/employee-credential/:activeUserId
+ * GET /api/v1/crm/internal/employee-credential/:activeUserId
  * Internal sync helper so CRM onboarding can preserve an Active employee's existing password hash.
  */
 export async function getEmployeeCredentialForCrm(req: Request, res: Response): Promise<void> {
@@ -311,6 +317,63 @@ export async function getEmployeeCredentialForCrm(req: Request, res: Response): 
     })
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Failed to fetch employee credential'
+    res.status(500).json({ success: false, message })
+  }
+}
+
+/**
+ * POST /api/v1/crm/internal/switch-token
+ * Creates a single-use, 60s switch code for CRM -> Active handoff.
+ */
+export async function createSwitchTokenForCrm(req: Request, res: Response): Promise<void> {
+  try {
+    if (!isCrmIntegrationEnabled()) {
+      res.status(503).json({ success: false, message: 'Rely CRM integration is disabled' })
+      return
+    }
+    const { activeUserId, email } = (req.body || {}) as {
+      activeUserId?: string | null
+      email?: string | null
+    }
+    const trimmedEmail = (email || '').trim().toLowerCase()
+    if (!activeUserId && !trimmedEmail) {
+      res.status(400).json({ success: false, message: 'activeUserId or email is required' })
+      return
+    }
+
+    let user: User | null = null
+    if (activeUserId) {
+      user = await User.findOne({ where: { id: activeUserId, isDeleted: false } })
+    }
+    if (!user && trimmedEmail) {
+      user = await User.findOne({
+        where: {
+          isDeleted: false,
+          [Op.or]: [{ email: trimmedEmail }, { username: trimmedEmail }],
+        },
+      })
+    }
+
+    if (!user || user.status !== 'ACTIVE' || !user.isActive) {
+      res.status(404).json({ success: false, message: 'Active user not found or inactive' })
+      return
+    }
+
+    const authCtx = await AuthorizationService.getUserAuthorizationContext(user.id)
+    const linkState = await getCrmLinkState(user.id)
+    const canAccessActive =
+      authCtx.isSuperAdmin ||
+      (!linkState.isCrmUser && authCtx.roles.some((r) => r.toUpperCase() !== CRM_USER_ROLE_CODE))
+
+    if (!canAccessActive) {
+      res.status(403).json({ success: false, message: 'User does not have Rely Active access' })
+      return
+    }
+
+    const data = await createActiveSwitchCode(user.id)
+    res.status(200).json({ success: true, data })
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Failed to create switch token'
     res.status(500).json({ success: false, message })
   }
 }

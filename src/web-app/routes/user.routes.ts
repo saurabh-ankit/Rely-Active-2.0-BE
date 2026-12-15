@@ -3,7 +3,6 @@ import {
   assignUserRole,
   createUser,
   getAllUsers,
-  getCrmUserOptions,
   getSelfProfile,
   getUserAccessibleProperties,
   getUserById,
@@ -38,7 +37,6 @@ router.put('/profile/me', uploadUserPhoto, updateSelfProfile)
 router.get('/accessible-properties', getUserAccessibleProperties)
 router.get('/user-properties', getUserAccessibleProperties)
 router.get('/me/properties', getUserAccessibleProperties)
-router.get('/crm/options', authorize('USER_VIEW'), getCrmUserOptions)
 router.get('/', authorize('USER_VIEW'), getAllUsers)
 router.get('/:id', authorize('USER_VIEW'), getUserById)
 // Employee activity tabs and editing follow the Employee sections. The plain user list and

@@ -1,7 +1,10 @@
-import type { Transaction } from 'sequelize'
+import crypto from 'node:crypto'
+import axios from 'axios'
+import { Op, type Transaction } from 'sequelize'
+import sequelize from '../config/db/index.js'
 import { logger } from '../config/logger.js'
 import { HttpError } from '../middlewares/error/http-error.js'
-import { Department, Role, User, UserDetail, UserLocation } from '../models/index.js'
+import { Department, PlatformSwitchToken, Role, User, UserDetail, UserLocation } from '../models/index.js'
 import { SUPER_ADMIN_ROLE_CODE } from './superAdmin.service.js'
 
 /*
@@ -122,50 +125,73 @@ export class CrmIntegrationError extends HttpError {}
 
 // ── Config (.env) ──────────────────────────────────────────────────────────────
 
-/** Shortest INTERNAL_SYNC_API_KEY accepted; anything shorter counts as not configured. */
+/** Shortest CRM_BRIDGE_API_KEY accepted; anything shorter counts as not configured. */
 export const MIN_SYNC_KEY_LENGTH = 32
+const SWITCH_CODE_TTL_MS = 60_000
 
-/** The Active <-> CRM sync key, read from .env only. Null when missing or too short. */
-export function getInternalSyncApiKey(): string | null {
-  const key = (process.env.INTERNAL_SYNC_API_KEY || '').trim()
-  return key.length >= MIN_SYNC_KEY_LENGTH ? key : null
-}
-
-/** CRM integration is on only when it is switched on in .env and a valid sync key is set. */
-export function isCrmIntegrationEnabled(): boolean {
-  return process.env.CRM_INTEGRATION_ENABLED === 'true' && getInternalSyncApiKey() !== null
-}
-
-/** Logs, once at startup, why the integration is off when CRM_INTEGRATION_ENABLED=true. */
-export function warnIfSyncKeyMisconfigured(): void {
-  if (process.env.CRM_INTEGRATION_ENABLED === 'true' && !getInternalSyncApiKey()) {
-    logger.error(
-      `CRM integration is OFF: INTERNAL_SYNC_API_KEY is missing or shorter than ${MIN_SYNC_KEY_LENGTH} characters`,
-    )
+function normalizeHttpUrl(raw?: string): string | null {
+  const trimmed = (raw || '').trim().replace(/\/+$/, '')
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    return parsed.toString().replace(/\/+$/, '')
+  } catch {
+    return null
   }
 }
 
-export function getCrmApiBaseUrl(): string {
-  return (process.env.CRM_API_BASE_URL || 'http://localhost:3001/v1').replace(/\/+$/, '')
+function hashSwitchCode(code: string): string {
+  return crypto.createHash('sha256').update(code).digest('hex')
 }
 
-export function getCrmFrontendUrl(): string {
-  return (process.env.CRM_FRONTEND_URL || 'http://localhost:5173').replace(/\/+$/, '')
+/** The Active <-> CRM bridge key, read from .env only (CRM_BRIDGE_API_KEY). Null when missing or too short. */
+export function getInternalSyncApiKey(): string | null {
+  const key = (process.env.CRM_BRIDGE_API_KEY || '').trim()
+  return key.length >= MIN_SYNC_KEY_LENGTH ? key : null
 }
 
-export function buildCrmRedirectUrl(requestOrigin?: string | undefined): string {
-  let base = getCrmFrontendUrl()
-  if (requestOrigin) {
-    try {
-      const originHost = new URL(requestOrigin).hostname
-      const targetUrl = new URL(base)
-      if (originHost && targetUrl.hostname === 'localhost' && originHost !== 'localhost') {
-        targetUrl.hostname = originHost
-        base = targetUrl.toString().replace(/\/+$/, '')
-      }
-    } catch {
-      // ignore invalid origin
-    }
+export function getCrmApiBaseUrl(): string | null {
+  return normalizeHttpUrl(process.env.CRM_BE_URL)
+}
+
+export function getCrmFrontendUrl(): string | null {
+  return normalizeHttpUrl(process.env.CRM_FE_URL)
+}
+
+/** CRM integration is on only when switched on in .env with valid URLs and bridge key. */
+export function isCrmIntegrationEnabled(): boolean {
+  return (
+    process.env.ACTIVE_CRM_ENABLED === 'true' &&
+    getInternalSyncApiKey() !== null &&
+    getCrmApiBaseUrl() !== null &&
+    getCrmFrontendUrl() !== null
+  )
+}
+
+/** Logs, once at startup, why the integration is off when ACTIVE_CRM_ENABLED=true. */
+export function warnIfSyncKeyMisconfigured(): void {
+  if (process.env.ACTIVE_CRM_ENABLED !== 'true') return
+  const issues: string[] = []
+  if (!getInternalSyncApiKey()) {
+    issues.push(`CRM_BRIDGE_API_KEY is missing or shorter than ${MIN_SYNC_KEY_LENGTH} characters`)
+  }
+  if (!getCrmApiBaseUrl()) {
+    issues.push('CRM_BE_URL is missing or not a valid http(s) URL')
+  }
+  if (!getCrmFrontendUrl()) {
+    issues.push('CRM_FE_URL is missing or not a valid http(s) URL')
+  }
+  if (issues.length > 0) {
+    logger.error(`CRM integration is OFF: ${issues.join('; ')}`)
+  }
+}
+
+export function buildCrmRedirectUrl(switchCode?: string | null): string | null {
+  const base = getCrmFrontendUrl()
+  if (!base) return null
+  if (switchCode) {
+    return `${base}/login?switchCode=${encodeURIComponent(switchCode)}`
   }
   return `${base}/login`
 }
@@ -174,6 +200,21 @@ export function buildCrmRedirectUrl(requestOrigin?: string | undefined): string 
 
 const CRM_UNREACHABLE = 'Rely CRM is not reachable right now. Please try again in a moment.'
 
+function toCrmResponseError(status: number, path: string, payload: unknown): CrmIntegrationError {
+  const message =
+    payload && typeof payload === 'object' && typeof (payload as { message?: unknown }).message === 'string'
+      ? (payload as { message: string }).message
+      : undefined
+  logger.warn({ status, path, message }, 'CRM returned an error')
+  if (status === 401 || status === 503) {
+    return new CrmIntegrationError(503, 'Rely CRM refused the request: check the bridge key on both servers.')
+  }
+  if (status >= 400 && status < 500) {
+    return new CrmIntegrationError(400, `Rely CRM: ${message || 'request rejected'}`)
+  }
+  return new CrmIntegrationError(502, `Rely CRM could not complete the request${message ? `: ${message}` : ''}`)
+}
+
 /**
  * Calls the CRM and throws CrmIntegrationError on any failure:
  * 503 when not configured or unreachable, the CRM's own message (as 400) when it rejects the request.
@@ -181,46 +222,41 @@ const CRM_UNREACHABLE = 'Rely CRM is not reachable right now. Please try again i
  */
 async function requestCrm<T>(method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs = 6000): Promise<T> {
   const key = getInternalSyncApiKey()
-  if (!isCrmIntegrationEnabled() || !key) {
+  const baseUrl = getCrmApiBaseUrl()
+  if (!isCrmIntegrationEnabled() || !key || !baseUrl) {
     throw new CrmIntegrationError(503, 'Rely CRM integration is not configured.')
   }
   for (let attempt = 0; attempt < 2; attempt++) {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
-    let res: globalThis.Response
     try {
-      res = await fetch(`${getCrmApiBaseUrl()}${path}`, {
+      const res = await axios.request<{ data?: T; message?: string } & T>({
         method,
+        url: `${baseUrl}${path}`,
         headers: { 'Content-Type': 'application/json', 'x-sync-key': key },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-        signal: controller.signal,
+        ...(body !== undefined ? { data: body } : {}),
+        timeout: timeoutMs,
       })
+      const json = res.data
+      if (!json || typeof json !== 'object') {
+        return json as T
+      }
+      return (json.data ?? json) as T
     } catch (err) {
-      clearTimeout(timer)
+      if (axios.isAxiosError(err) && err.response) {
+        throw toCrmResponseError(err.response.status, path, err.response.data)
+      }
       if (attempt === 0) {
         await new Promise((r) => setTimeout(r, 400))
         continue
       }
-      logger.warn({ err, path }, 'CRM request failed')
+      logger.warn(
+        {
+          err: axios.isAxiosError(err) ? `${err.code ? `${err.code}: ` : ''}${err.message}` : err,
+          path,
+        },
+        'CRM request failed',
+      )
       throw new CrmIntegrationError(503, CRM_UNREACHABLE)
     }
-    clearTimeout(timer)
-
-    const json = (await res.json().catch(() => null)) as ({ data?: T; message?: string } & T) | null
-    if (!res.ok) {
-      logger.warn({ status: res.status, path, message: json?.message }, 'CRM returned an error')
-      if (res.status === 401 || res.status === 503) {
-        throw new CrmIntegrationError(503, 'Rely CRM refused the request: check INTERNAL_SYNC_API_KEY on both servers.')
-      }
-      if (res.status >= 400 && res.status < 500) {
-        throw new CrmIntegrationError(400, `Rely CRM: ${json?.message || 'request rejected'}`)
-      }
-      throw new CrmIntegrationError(
-        502,
-        `Rely CRM could not complete the request${json?.message ? `: ${json.message}` : ''}`,
-      )
-    }
-    return (json?.data ?? json) as T
   }
   throw new CrmIntegrationError(503, CRM_UNREACHABLE)
 }
@@ -237,7 +273,7 @@ async function postToCrmOrNull<T>(path: string, body: unknown): Promise<T | null
 // ── Options (job categories + reporting managers), live from the CRM ──────────
 
 async function fetchCrmCatalog(): Promise<CrmCatalog> {
-  const data = await requestCrm<Partial<CrmCatalog>>('GET', '/auth/internal/job-categories-and-reporting-managers')
+  const data = await requestCrm<Partial<CrmCatalog>>('GET', '/active/internal/job-categories-and-reporting-managers')
   return {
     jobCategories: Array.isArray(data?.jobCategories) ? data.jobCategories : [],
     reportingManagers: Array.isArray(data?.reportingManagers) ? data.reportingManagers : [],
@@ -438,7 +474,7 @@ export async function pushUserToCrm(
   const fullName = [user.profile?.firstName, user.profile?.lastName].filter(Boolean).join(' ').trim()
   const result = await requestCrm<{ matched?: boolean; crmUserId?: string | null }>(
     'POST',
-    '/auth/internal/sync-from-active',
+    '/active/internal/sync-from-active',
     {
       activeUserId: user.id,
       username: user.username,
@@ -472,7 +508,7 @@ export async function checkCrmUserAccess(params: {
   username?: string | null
 }): Promise<CrmAccessInfo> {
   if (!isCrmIntegrationEnabled()) return { hasAccess: false }
-  return (await postToCrmOrNull<CrmAccessInfo>('/auth/internal/user-access', params)) || { hasAccess: false }
+  return (await postToCrmOrNull<CrmAccessInfo>('/active/internal/user-access', params)) || { hasAccess: false }
 }
 
 export interface CrmCredentialCheck {
@@ -493,7 +529,50 @@ export async function verifyCrmCredentials(params: {
   password: string
 }): Promise<CrmCredentialCheck> {
   if (!isCrmIntegrationEnabled()) return { valid: false }
-  return (await postToCrmOrNull<CrmCredentialCheck>('/auth/internal/verify-credentials', params)) || { valid: false }
+  return (await postToCrmOrNull<CrmCredentialCheck>('/active/internal/verify-credentials', params)) || { valid: false }
+}
+
+export async function requestCrmSwitchCode(params: {
+  crmUserId?: string | null
+  email?: string | null
+  activeUserId?: string | null
+  username?: string | null
+}): Promise<string | null> {
+  if (!isCrmIntegrationEnabled()) return null
+  const data = await postToCrmOrNull<{ code?: string }>('/active/internal/switch-token', params)
+  return data?.code || null
+}
+
+/** Issues a single-use, 60-second opaque switch code for CRM -> Active handoff. */
+export async function createActiveSwitchCode(userId: string): Promise<{ code: string; expiresInSeconds: number }> {
+  const now = new Date()
+  await PlatformSwitchToken.destroy({ where: { expiresAt: { [Op.lt]: now } } })
+  const code = crypto.randomBytes(32).toString('hex')
+  await PlatformSwitchToken.create({
+    tokenHash: hashSwitchCode(code),
+    userId,
+    expiresAt: new Date(now.getTime() + SWITCH_CODE_TTL_MS),
+  })
+  return { code, expiresInSeconds: Math.round(SWITCH_CODE_TTL_MS / 1000) }
+}
+
+/** Atomically consumes a single-use Active switch code and returns the userId if valid. */
+export async function consumeActiveSwitchCode(code: string): Promise<string | null> {
+  const trimmed = (code || '').trim()
+  if (!/^[a-f0-9]{64}$/i.test(trimmed)) return null
+  const tokenHash = hashSwitchCode(trimmed)
+  return sequelize.transaction(async (transaction) => {
+    const record = await PlatformSwitchToken.findOne({
+      where: { tokenHash },
+      lock: transaction.LOCK.UPDATE,
+      transaction,
+    })
+    if (!record) return null
+    const { userId, expiresAt } = record
+    await record.destroy({ transaction })
+    if (expiresAt.getTime() <= Date.now()) return null
+    return userId
+  })
 }
 
 /**
@@ -508,7 +587,6 @@ export function computePlatformAccess(params: {
   isCrmUserFlag?: boolean
   crmAccess: CrmAccessInfo
   email?: string | null
-  requestOrigin?: string | undefined
 }): PlatformAccessInfo {
   const crmEnabled = isCrmIntegrationEnabled()
   const hasCrmUserRole = params.activeRoles.some((r) => r.toUpperCase() === CRM_USER_ROLE_CODE)
@@ -525,7 +603,7 @@ export function computePlatformAccess(params: {
   else if (isCrmOnlyUser) targetPlatform = 'CRM'
 
   // Only set when the integration is on; a CRM user without it gets no session and no redirect.
-  const crmRedirectUrl = canAccessCrm && targetPlatform !== 'ACTIVE' ? buildCrmRedirectUrl(params.requestOrigin) : null
+  const crmRedirectUrl = canAccessCrm && targetPlatform !== 'ACTIVE' ? buildCrmRedirectUrl() : null
 
   return {
     crmEnabled,
