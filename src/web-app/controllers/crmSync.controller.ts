@@ -1,8 +1,6 @@
 import type { Request, Response } from 'express'
-import bcrypt from 'bcryptjs'
 import { Op } from 'sequelize'
 import sequelize from '../../config/db/index.js'
-import { HttpError } from '../../middlewares/error/http-error.js'
 import { Department, Property, Role, User, UserDetail, UserLocation } from '../../models/index.js'
 import {
   CRM_USER_ROLE_CODE,
@@ -105,25 +103,17 @@ export async function syncFromCrm(req: Request, res: Response): Promise<void> {
       }
 
       // A super admin's CRM account mirrors Active (pushUserToCrm), never the other way round.
-      const linkState = user ? await getCrmLinkState(user.id, transaction) : null
-      if (user && linkState?.isSuperAdmin) {
+      if (user && (await getCrmLinkState(user.id, transaction)).isSuperAdmin) {
         return user
       }
 
       const { firstName, lastName } = splitFullName(fullName)
       const normalizedStatus = isActive && !isDeleted ? 'ACTIVE' : 'INACTIVE'
-      const effectiveCrmUser = Boolean(isActive && !isDeleted)
 
       if (user) {
         if (user.sourceSystem === 'ACTIVE') {
-          if (!linkState?.isCrmUser) {
-            throw new HttpError(
-              409,
-              'This email belongs to an existing Rely Active staff account and cannot be overwritten from Rely CRM.',
-            )
-          }
-          // Never overwrite Active-native profile fields or password when updating a linked account
-          await user.update({ isCrmUser: effectiveCrmUser, ...crmFields }, { transaction })
+          // Never overwrite Active-native profile fields or password when linking a CRM account
+          await user.update({ isCrmUser: true, ...crmFields }, { transaction })
         } else {
           await user.update(
             {
@@ -134,7 +124,7 @@ export async function syncFromCrm(req: Request, res: Response): Promise<void> {
               status: normalizedStatus,
               isActive: Boolean(isActive),
               isDeleted: Boolean(isDeleted),
-              isCrmUser: effectiveCrmUser,
+              isCrmUser: true,
               ...crmFields,
             },
             { transaction },
@@ -225,10 +215,6 @@ export async function syncFromCrm(req: Request, res: Response): Promise<void> {
       },
     })
   } catch (err: unknown) {
-    if (err instanceof HttpError) {
-      res.status(err.status).json({ success: false, message: err.message })
-      return
-    }
     const message = err instanceof Error ? err.message : 'Failed to sync CRM user'
     res.status(500).json({ success: false, message })
   }
@@ -311,48 +297,26 @@ export async function listEmployeesForCrm(req: Request, res: Response): Promise<
 }
 
 /**
- * POST /api/v1/crm/internal/verify-credentials
- * Verifies a linked Active user's password locally without ever exporting passwordHash over the bridge.
+ * GET /api/v1/crm/internal/employee-credential/:activeUserId
+ * Internal sync helper so CRM onboarding can preserve an Active employee's existing password hash.
  */
-export async function verifyCredentialsForCrm(req: Request, res: Response): Promise<void> {
+export async function getEmployeeCredentialForCrm(req: Request, res: Response): Promise<void> {
   try {
-    const { activeUserId, email, password } = (req.body || {}) as {
-      activeUserId?: string
-      email?: string | null
-      password?: string
-    }
-    if (!activeUserId || typeof activeUserId !== 'string' || !password || typeof password !== 'string') {
-      res.status(200).json({ success: true, data: { valid: false } })
-      return
-    }
-
+    const activeUserId = req.params.activeUserId as string
     const user = await User.findOne({ where: { id: activeUserId, isDeleted: false } })
-    if (!user || !user.passwordHash || !user.isActive || user.status !== 'ACTIVE') {
-      res.status(200).json({ success: true, data: { valid: false } })
+    if (!user) {
+      res.status(404).json({ success: false, message: 'Active user not found' })
       return
     }
-
-    if (email && typeof email === 'string' && email.trim()) {
-      const normalizedEmail = email.trim().toLowerCase()
-      const matchesIdentity =
-        (user.email || '').trim().toLowerCase() === normalizedEmail ||
-        (user.username || '').trim().toLowerCase() === normalizedEmail
-      if (!matchesIdentity) {
-        res.status(200).json({ success: true, data: { valid: false } })
-        return
-      }
-    }
-
-    const linkState = await getCrmLinkState(user.id)
-    if (!linkState.isSuperAdmin && !linkState.isCrmUser) {
-      res.status(200).json({ success: true, data: { valid: false } })
-      return
-    }
-
-    const valid = await bcrypt.compare(password, user.passwordHash)
-    res.status(200).json({ success: true, data: { valid } })
+    res.status(200).json({
+      success: true,
+      data: {
+        activeUserId: user.id,
+        passwordHash: user.passwordHash || null,
+      },
+    })
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Failed to verify employee credentials'
+    const message = err instanceof Error ? err.message : 'Failed to fetch employee credential'
     res.status(500).json({ success: false, message })
   }
 }
@@ -393,16 +357,6 @@ export async function createSwitchTokenForCrm(req: Request, res: Response): Prom
     if (!user || user.status !== 'ACTIVE' || !user.isActive) {
       res.status(404).json({ success: false, message: 'Active user not found or inactive' })
       return
-    }
-
-    if (activeUserId && trimmedEmail) {
-      const matchesEmail =
-        (user.email || '').trim().toLowerCase() === trimmedEmail ||
-        (user.username || '').trim().toLowerCase() === trimmedEmail
-      if (!matchesEmail) {
-        res.status(403).json({ success: false, message: 'Active user identity mismatch' })
-        return
-      }
     }
 
     const authCtx = await AuthorizationService.getUserAuthorizationContext(user.id)

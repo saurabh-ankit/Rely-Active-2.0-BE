@@ -1,20 +1,16 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import type { NextFunction, Request, Response } from 'express'
-import { getInternalSyncApiKey, isCrmIntegrationEnabled } from '../services/crmIntegration.service.js'
+import { getInternalSyncApiKey } from '../services/crmIntegration.service.js'
 
 function digest(value: string): Buffer {
   return createHash('sha256').update(value).digest()
 }
 
 /**
- * Guards the Active <-> CRM internal APIs. The integration must be enabled (ACTIVE_CRM_ENABLED=true)
- * and the request must carry an `x-sync-key` header equal to CRM_BRIDGE_API_KEY from .env.
+ * Guards the Active <-> CRM internal APIs. The only way in is an `x-sync-key` header equal to
+ * CRM_BRIDGE_API_KEY from .env. With no (valid) key configured the APIs stay closed (503).
  */
 export function requireSyncKey(req: Request, res: Response, next: NextFunction): void {
-  if (!isCrmIntegrationEnabled()) {
-    res.status(503).json({ success: false, message: 'Internal sync is disabled' })
-    return
-  }
   const expected = getInternalSyncApiKey()
   if (!expected) {
     res.status(503).json({ success: false, message: 'Internal sync is not configured' })

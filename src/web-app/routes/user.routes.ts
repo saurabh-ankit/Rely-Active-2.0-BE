@@ -19,12 +19,7 @@ import { authenticate } from '../../middlewares/authenticate.js'
 import { authorize } from '../../middlewares/authorize.js'
 import { authorizeResource } from '../../middlewares/authorizeResource.js'
 import { validateBody } from '../../middlewares/validate/index.js'
-import {
-  assignUserRoleSchema,
-  createUserSchema,
-  updateSelfProfileSchema,
-  updateUserSchema,
-} from '../../validations/user.validation.js'
+import { assignUserRoleSchema, createUserSchema, updateUserSchema } from '../../validations/user.validation.js'
 import { upload } from '../../middlewares/upload.js'
 
 const router = Router()
@@ -38,7 +33,7 @@ const uploadUserPhoto = upload.fields([
 router.use(authenticate)
 
 router.get('/profile/me', getSelfProfile)
-router.put('/profile/me', uploadUserPhoto, validateBody(updateSelfProfileSchema), updateSelfProfile)
+router.put('/profile/me', uploadUserPhoto, updateSelfProfile)
 router.get('/accessible-properties', getUserAccessibleProperties)
 router.get('/user-properties', getUserAccessibleProperties)
 router.get('/me/properties', getUserAccessibleProperties)

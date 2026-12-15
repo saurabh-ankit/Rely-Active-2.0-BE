@@ -66,25 +66,6 @@ function sanitizeUuid(id: string | null | undefined): string | null {
   return trimmed
 }
 
-/** Normalizes an optional email and ensures no other non-deleted user holds it. */
-async function normalizeAndEnsureUniqueEmail(rawEmail: unknown, excludeUserId?: string): Promise<string | null> {
-  if (typeof rawEmail !== 'string') return null
-  const normalized = rawEmail.trim().toLowerCase()
-  if (!normalized) return null
-  const conflict = await User.findOne({
-    where: {
-      email: normalized,
-      isDeleted: false,
-      ...(excludeUserId ? { id: { [Op.ne]: excludeUserId } } : {}),
-    },
-    attributes: ['id'],
-  })
-  if (conflict) {
-    throw new HttpError(409, 'Email address is already in use by another user')
-  }
-  return normalized
-}
-
 /** Normalize weekOffDays / week_off_days from request body into a unique weekday array or null. */
 function normalizeWeekOffDays(body: Record<string, unknown>): WeekDay[] | null | undefined {
   const hasCamel = Object.prototype.hasOwnProperty.call(body, 'weekOffDays')
@@ -627,8 +608,6 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
       }
     }
 
-    const normalizedEmail = await normalizeAndEnsureUniqueEmail(email)
-
     const passwordHash = password ? await bcrypt.hash(password, 10) : await bcrypt.hash('Password@123', 10)
     const operatingUserId = (req as AuthenticatedRequest).user?.id || null
 
@@ -668,7 +647,7 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
       const user = await User.create(
         {
           username: uName || undefined,
-          email: normalizedEmail,
+          email: email || undefined,
           phone: phone || undefined,
           passwordHash,
           status: 'ACTIVE',
@@ -1439,9 +1418,7 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
     // Update User main record
     const userUpdatePayload: Record<string, unknown> = { updatedBy: operatingUserId }
     if (uName !== undefined && uName !== null) userUpdatePayload.username = uName
-    if (email !== undefined) {
-      userUpdatePayload.email = await normalizeAndEnsureUniqueEmail(email, user.id)
-    }
+    if (email !== undefined) userUpdatePayload.email = email || null
     if (phone !== undefined) userUpdatePayload.phone = phone || null
     if (password) userUpdatePayload.passwordHash = await bcrypt.hash(password, 10)
     if (defaultLocationId !== undefined) userUpdatePayload.defaultLocationId = sanitizeUuid(defaultLocationId)
@@ -1715,9 +1692,7 @@ export async function updateSelfProfile(req: Request, res: Response): Promise<vo
 
     // Update User core record
     const userPayload: Record<string, unknown> = { updatedBy: userId }
-    if (email !== undefined && email) {
-      userPayload.email = await normalizeAndEnsureUniqueEmail(email, userId)
-    }
+    if (email !== undefined && email) userPayload.email = email
     if (phone !== undefined) userPayload.phone = phone || null
     if (password) userPayload.passwordHash = await bcrypt.hash(password, 10)
 

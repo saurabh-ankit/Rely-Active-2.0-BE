@@ -10,9 +10,6 @@ import { startMonthlyPackageResetCron } from './services/cron/monthlyPackageRese
 import { startTicketAutoAssignExpiryCron } from './services/cron/ticketAutoAssignExpiry.js'
 import { syncResourceCatalog } from './services/resourceCatalog.service.js'
 import { warnIfSyncKeyMisconfigured } from './services/crmIntegration.service.js'
-import { assertJwtSecretConfigured } from './utils/jwt.js'
-
-assertJwtSecretConfigured()
 
 const port = Number(process.env.PORT) || 3002
 const corsOrigins = (process.env.CORS_ORIGINS || 'http://localhost:5173,http://localhost:5174')

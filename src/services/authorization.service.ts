@@ -83,13 +83,7 @@ export class AuthorizationService {
 
     if (authCtx.isSuperAdmin) return true
 
-    // Residents, guardians, CRM-only users, and users without any Active staff role have no Active permissions.
-    const activeStaffRoles = authCtx.roles.filter((r) => r.toUpperCase() !== 'CRM_USER')
-    if (activeStaffRoles.length === 0 || authCtx.scopes.length === 0) {
-      return false
-    }
-
-    if (contextScope) {
+    if (contextScope && authCtx.scopes.length > 0) {
       const scopeMatches = authCtx.scopes.some((sc) => {
         if (sc.companyId && contextScope.companyId && sc.companyId !== contextScope.companyId) return false
         if (sc.locationId && contextScope.locationId && sc.locationId !== contextScope.locationId) return false
@@ -99,7 +93,6 @@ export class AuthorizationService {
       if (!scopeMatches) return false
     }
 
-    void permissionCode
     return true
   }
 }
