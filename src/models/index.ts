@@ -17,6 +17,8 @@ import { PropertyAmenity } from './propertyAmenity.model.js'
 import { AmenitySlotConfig } from './amenitySlotConfig.model.js'
 import { AmenitySlotBooking } from './amenitySlotBooking.model.js'
 import { AmenitySlotBlock } from './amenitySlotBlock.model.js'
+import { StaffAmenityAssignment } from './staffAmenityAssignment.model.js'
+import { AmenityArrivalLog } from './amenityArrivalLog.model.js'
 import { PropertyBlock } from './propertyBlock.model.js'
 import { PropertyEntity } from './propertyEntity.model.js'
 import { PropertyFloor } from './propertyFloor.model.js'
@@ -336,6 +338,25 @@ Resident.hasMany(AmenitySlotBooking, { foreignKey: 'residentId', as: 'amenitySlo
 AmenitySlotBooking.belongsTo(Resident, { foreignKey: 'residentId', as: 'resident' })
 ResidentFamilyMember.hasMany(AmenitySlotBooking, { foreignKey: 'familyMemberId', as: 'amenitySlotBookings' })
 AmenitySlotBooking.belongsTo(ResidentFamilyMember, { foreignKey: 'familyMemberId', as: 'familyMember' })
+AmenitySlotBooking.belongsTo(User, { foreignKey: 'arrivedBy', as: 'arrivedByUser', constraints: false })
+
+// ── Amenities Staff: the amenities each role looks after, and arrival checks ──
+PropertyAmenity.hasMany(StaffAmenityAssignment, { foreignKey: 'propertyAmenityId', as: 'staffAssignments' })
+StaffAmenityAssignment.belongsTo(PropertyAmenity, { foreignKey: 'propertyAmenityId', as: 'propertyAmenity' })
+StaffAmenityAssignment.belongsTo(User, { foreignKey: 'userId', as: 'user', constraints: false })
+StaffAmenityAssignment.belongsTo(UserLocation, { foreignKey: 'userLocationId', as: 'userLocation', constraints: false })
+UserLocation.hasMany(StaffAmenityAssignment, {
+  foreignKey: 'userLocationId',
+  as: 'amenityAssignments',
+  constraints: false,
+})
+AmenityArrivalLog.belongsTo(AmenitySlotBooking, { foreignKey: 'bookingId', as: 'booking', constraints: false })
+AmenityArrivalLog.belongsTo(PropertyAmenity, {
+  foreignKey: 'propertyAmenityId',
+  as: 'propertyAmenity',
+  constraints: false,
+})
+AmenityArrivalLog.belongsTo(User, { foreignKey: 'staffUserId', as: 'staff', constraints: false })
 
 // ── Property → Entity → Block → Floor → Unit ────────────────────────────────
 Property.hasMany(PropertyEntity, { foreignKey: 'propertyId', as: 'entities' })
@@ -1226,6 +1247,8 @@ export {
   AmenitySlotConfig,
   AmenitySlotBooking,
   AmenitySlotBlock,
+  StaffAmenityAssignment,
+  AmenityArrivalLog,
   PropertyBlock,
   PropertyEntity,
   PropertyFloor,

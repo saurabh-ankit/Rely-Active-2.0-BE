@@ -48,6 +48,7 @@ import {
   type ResolvedRole,
   type RoleInput,
 } from '../../services/userRoles.service.js'
+import { amenityAssignmentsInclude } from '../../services/staffAmenity.service.js'
 
 function sanitizeUuid(id: string | null | undefined): string | null {
   if (!id || typeof id !== 'string') return null
@@ -165,6 +166,8 @@ const userLocationInclude = [
   { model: Property, as: 'property' },
   { model: Department, as: 'department' },
   { model: JobCategory, as: 'jobCategory' },
+  // Amenities Staff: the amenities each role looks after (roles[].amenityIds / amenities)
+  amenityAssignmentsInclude,
 ]
 
 const employeeManagerInclude = {

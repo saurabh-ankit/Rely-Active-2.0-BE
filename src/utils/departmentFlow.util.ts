@@ -15,12 +15,13 @@ export const DEPARTMENT_FLOWS = {
   EVT: 'Events',
   ATT: 'Attendance',
   MED: 'Medical',
+  AMN: 'Amenities (booking check-in)',
 } as const
 
 export type DepartmentFlow = keyof typeof DEPARTMENT_FLOWS
 
 /** Flows a new department can use. Medical belongs to the Doctor, Nurse and Caregiver roles. */
-export const CUSTOM_DEPARTMENT_FLOWS: DepartmentFlow[] = ['FNB', 'SEC', 'CON', 'RNM', 'HK', 'EVT', 'ATT']
+export const CUSTOM_DEPARTMENT_FLOWS: DepartmentFlow[] = ['FNB', 'SEC', 'CON', 'RNM', 'HK', 'EVT', 'ATT', 'AMN']
 
 /** Flows whose staff work tickets. */
 export const TICKET_FLOWS: DepartmentFlow[] = ['RNM', 'CON']
@@ -29,7 +30,14 @@ export const isDepartmentFlow = (v: unknown): v is DepartmentFlow =>
   typeof v === 'string' && Object.prototype.hasOwnProperty.call(DEPARTMENT_FLOWS, v)
 
 /** Older codes that mean a standard flow. */
-const CODE_ALIASES: Record<string, DepartmentFlow> = { HOUSEKEEPING: 'HK', EVENT: 'EVT', EVENTS: 'EVT', GNS: 'SEC' }
+const CODE_ALIASES: Record<string, DepartmentFlow> = {
+  HOUSEKEEPING: 'HK',
+  EVENT: 'EVT',
+  EVENTS: 'EVT',
+  GNS: 'SEC',
+  AMENITIES: 'AMN',
+  AMENITY: 'AMN',
+}
 
 type DeptLike = { code?: string | null; flowCode?: string | null; name?: string | null } | null | undefined
 
@@ -54,6 +62,7 @@ export function flowOf(dept: DeptLike): DepartmentFlow | null {
   if (n.includes('GATE') || n.includes('SECURITY')) return 'SEC'
   if (n.includes('ATTENDANCE')) return 'ATT'
   if (n.includes('MEDICAL')) return 'MED'
+  if (n.includes('AMENIT')) return 'AMN'
   return null
 }
 

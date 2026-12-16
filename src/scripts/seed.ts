@@ -119,6 +119,7 @@ export async function seedRbacData() {
     { code: 'SEC', name: 'Gate & Security', description: 'Security guards & entry control' },
     { code: 'HK', name: 'Housekeeping', description: 'Cleaning & facilities upkeep' },
     { code: 'ATT', name: 'Attendance', description: 'Dine-in and event attendance' },
+    { code: 'AMN', name: 'Amenities', description: 'Amenity booking check-in' },
     { code: 'MED', name: 'Medical', description: 'Medical & Healthcare Services' },
   ]
 
@@ -161,6 +162,9 @@ export async function seedRbacData() {
 
     // Attendance (ATT)
     { departmentCode: 'ATT', code: 'ATT_OPS', name: 'Attendance Operations', description: 'Attendance Operations' },
+
+    // Amenities (AMN)
+    { departmentCode: 'AMN', code: 'AMN_OPS', name: 'Amenity Operations', description: 'Amenity booking check-in' },
 
     // Medical (MED)
     { departmentCode: 'MED', code: 'MED_INHOUSE', name: 'Inhouse', description: 'In-house Medical Staff' },
