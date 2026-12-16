@@ -157,6 +157,11 @@ export const RESOURCE_CATALOG = [
     children: [
       { key: 'AMENITIES.BOOKINGS', name: 'Bookings', description: 'Book and cancel slots, booking history' },
       { key: 'AMENITIES.SLOTS', name: 'Slots & blocks', description: 'Slot timings and capacity, blocking slots' },
+      {
+        key: 'AMENITIES.ARRIVALS',
+        name: 'Arrival log',
+        description: 'Residents checked in by Amenities Staff, and refused check-in attempts',
+      },
     ],
   },
   {

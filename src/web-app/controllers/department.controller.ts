@@ -12,7 +12,7 @@ import { CUSTOM_DEPARTMENT_FLOWS, DEPARTMENT_FLOWS, flowOf, isDepartmentFlow } f
  * Runs on every GET /departments, so it only creates or re-enables: it never deletes. The one-time
  * removal of obsolete departments / job categories is migration 20261210120000.
  */
-const STANDARD_DEPARTMENT_CODES = ['RNM', 'CON', 'FNB', 'SEC', 'HK', 'EVT', 'ATT', 'MED']
+const STANDARD_DEPARTMENT_CODES = ['RNM', 'CON', 'FNB', 'SEC', 'HK', 'EVT', 'ATT', 'MED', 'AMN']
 
 /** A department someone created (in one of the flows), not one of the standard ones. */
 const isCustomDepartment = (d: { code?: string | null }) =>
@@ -75,6 +75,13 @@ async function ensureStandardDepartmentsAndJobCategories() {
       name: 'Attendance',
       description: 'Dine-in and event attendance',
       jobCategories: [{ code: 'ATT_OPS', name: 'Attendance Operations', description: 'Attendance Operations' }],
+    },
+    {
+      // Amenities Staff: verify residents' amenity bookings (QR / booking number) and mark arrivals in L3.
+      code: 'AMN',
+      name: 'Amenities',
+      description: 'Amenity booking check-in',
+      jobCategories: [{ code: 'AMN_OPS', name: 'Amenity Operations', description: 'Amenity booking check-in' }],
     },
     {
       code: 'MED',

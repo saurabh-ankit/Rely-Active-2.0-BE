@@ -13,6 +13,7 @@ import { HttpError } from '../middlewares/error/http-error.js'
 import { RETIRED_ROLE_CODES, retiredRoleMessage } from '../utils/reportingAdmin.util.js'
 import { DEPARTMENT_FLOWS, flowOf } from '../utils/departmentFlow.util.js'
 import { businessClock } from '../utils/roster.util.js'
+import { syncStaffAmenities } from './staffAmenity.service.js'
 
 /**
  * A person's roles live in `user_locations`: one row per user × role × property.
@@ -181,6 +182,11 @@ export interface RoleInput {
   originalDepartmentId?: string | null
   jobCategoryId?: string | null
   locIds: string[]
+  /**
+   * Amenities Staff (Amenities flow): the property amenities (property_amenities ids) the role looks
+   * after, at any of its properties. Undefined = keep what the role has.
+   */
+  amenityIds?: string[]
 }
 
 /** A validated role, ready to write. */
@@ -194,6 +200,8 @@ export interface ResolvedRole {
   sourceDepartmentId: string | null
   jobCategoryId: string | null
   locIds: string[]
+  /** See RoleInput.amenityIds. */
+  amenityIds?: string[]
 }
 
 const toLocIds = (raw: unknown): string[] =>
@@ -221,6 +229,7 @@ export function readRolesInput(body: Record<string, unknown>): RoleInput[] | und
         : {}),
       jobCategoryId: sanitizeUuid(o.jobCategoryId ?? o.job_category_id),
       locIds: toLocIds(o.locIds ?? o.loc_ids ?? o.propertyIds ?? o.property_ids),
+      ...(has('amenityIds') || has('amenity_ids') ? { amenityIds: toLocIds(o.amenityIds ?? o.amenity_ids) } : {}),
     }
   })
 }
@@ -305,6 +314,7 @@ export async function resolveRoles(inputs: RoleInput[]): Promise<ResolvedRole[]>
         input.originalDepartmentId !== undefined ? (input.originalDepartmentId ?? null) : check.cleanDeptId,
       jobCategoryId: check.cleanJobCatId,
       locIds: input.locIds,
+      ...(input.amenityIds !== undefined ? { amenityIds: input.amenityIds } : {}),
     })
   }
 
@@ -380,6 +390,9 @@ export interface UserRoleSummary {
   /** locId → the user_locations row id of this role there. */
   userLocationIds: Record<string, string>
   locations: Array<{ locId: string; userLocationId: string; name: string | null }>
+  /** Amenities Staff: the property amenities the role looks after (only when the rows include them). */
+  amenityIds?: string[]
+  amenities?: Array<{ propertyAmenityId: string; locId: string; name: string | null }>
 }
 
 type RowLike = {
@@ -395,6 +408,11 @@ type RowLike = {
   department?: { id: string; code: string; name: string; flowCode?: string | null } | null
   jobCategory?: { id: string; code?: string | null; name: string } | null
   property?: { property_name?: string | null } | null
+  /** Included by the web staff screens (staff_amenity_assignments of this row). */
+  amenityAssignments?: Array<{
+    propertyAmenityId: string
+    propertyAmenity?: { amenity?: { name?: string | null } | null } | null
+  }> | null
 }
 
 /**
@@ -447,6 +465,18 @@ export function groupUserRoles(rows: RowLike[]): UserRoleSummary[] {
           userLocationId: r.id,
           name: r.property?.property_name ?? null,
         })),
+        ...(sorted.some((r) => Array.isArray(r.amenityAssignments))
+          ? (() => {
+              const amenities = sorted.flatMap((r) =>
+                (r.amenityAssignments || []).map((a) => ({
+                  propertyAmenityId: a.propertyAmenityId,
+                  locId: r.locId,
+                  name: a.propertyAmenity?.amenity?.name ?? null,
+                })),
+              )
+              return { amenityIds: amenities.map((a) => a.propertyAmenityId), amenities }
+            })()
+          : {}),
       }
     })
 }
@@ -644,6 +674,9 @@ export async function syncUserRoles(params: {
       await UserLocationPermission.destroy({ where: { userId, locationId: { [Op.in]: lost } }, transaction })
     }
   }
+
+  // Amenities Staff: the amenities each role looks after (cleared with the role or property).
+  await syncStaffAmenities({ userId, roles, operatingUserId, transaction })
 
   await assertRoleRowsConsistent(userId, transaction)
   return { created, updated, deleted: toDelete.length }
