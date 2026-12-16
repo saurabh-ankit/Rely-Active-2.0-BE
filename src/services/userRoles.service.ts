@@ -11,7 +11,7 @@ import {
 } from '../models/index.js'
 import { HttpError } from '../middlewares/error/http-error.js'
 import { RETIRED_ROLE_CODES, retiredRoleMessage } from '../utils/reportingAdmin.util.js'
-import { flowOf } from '../utils/departmentFlow.util.js'
+import { DEPARTMENT_FLOWS, flowOf } from '../utils/departmentFlow.util.js'
 import { businessClock } from '../utils/roster.util.js'
 
 /**
@@ -20,9 +20,9 @@ import { businessClock } from '../utils/roster.util.js'
  * department (its L3 flow), and a department belongs to at most one of a person's roles.
  * Those rows always share roleId, roleName and jobCategoryId; only this service writes them.
  *
- * Operational Staff (EMPLOYEE) can be held several times, once per department (workflow), each
- * with an optional name of its own (roleName, e.g. "Driver") and an optional department name
- * (departmentLabel, e.g. "Night Crew") shown instead of the workflow department's name. An Admin
+ * Operational Staff (EMPLOYEE) can be held several times, once per workflow (flow), each in a
+ * department (a standard one, or one made in Global Settings such as "Night Crew" in Housekeeping)
+ * and with an optional name of its own (roleName, e.g. "Driver"). An Admin
  * (ADMIN rows have no department) can have a name and a free-text department (departmentLabel);
  * a person can hold several Admin roles, each at its own properties. A Doctor or Nurse can also
  * be an Admin, and an Admin can also hold one Doctor or Nurse role. Every other role (super admin, medical) is held on its own.
@@ -33,6 +33,8 @@ export const EMPLOYEE_ROLE_CODE = 'EMPLOYEE'
 export const COMBINABLE_ROLE_CODES = [EMPLOYEE_ROLE_CODE]
 /** Roles that can be given a name of their own. */
 const NAMEABLE_ROLE_CODES = [EMPLOYEE_ROLE_CODE, 'ADMIN']
+/** Roles with a free-text department name (they have no department row). */
+const DEPARTMENT_LABEL_ROLE_CODES = ['ADMIN']
 const ROLE_NAME_MAX = 100
 const DEPARTMENT_LABEL_MAX = 150
 
@@ -133,15 +135,29 @@ export async function validateAndSanitizeRoleDeptJobCat(
       cleanJobCatId = inhouseCat.id
     }
   } else if (cleanDeptId) {
+    const dept = await Department.findByPk(cleanDeptId, { attributes: ['id', 'code', 'flowCode', 'name', 'isActive'] })
+    const fail = (error: string): RoleDeptJobCatValidationResult => ({
+      valid: false,
+      error,
+      cleanDeptId: null,
+      cleanJobCatId: null,
+    })
+    if (!dept) return fail('The chosen department does not exist.')
+    if (dept.isActive === false) return fail(`The department ${dept.name} is no longer active. Choose another one.`)
     // Non-medical roles cannot be in the Medical department.
-    const medDept = await Department.findOne({ where: { code: 'MED' } })
-    if (medDept && cleanDeptId === medDept.id) {
-      return {
-        valid: false,
-        error: 'The Medical department is reserved exclusively for Doctor, Nurse, and Caregiver roles.',
-        cleanDeptId: null,
-        cleanJobCatId: null,
-      }
+    if (flowOf(dept) === 'MED') {
+      return fail('The Medical department is reserved exclusively for Doctor, Nurse, and Caregiver roles.')
+    }
+    if (cleanJobCatId) {
+      const jc = await JobCategory.findByPk(cleanJobCatId, { attributes: ['id', 'departmentId', 'isActive'] })
+      // A custom department uses its workflow's job categories (those of the standard department).
+      const flow = flowOf(dept)
+      const workflowDept =
+        flow && dept.code !== flow ? await Department.findOne({ where: { code: flow }, attributes: ['id'] }) : null
+      const allowed = [dept.id, workflowDept?.id].filter(Boolean)
+      if (!jc || !allowed.includes(jc.departmentId))
+        return fail(`Choose a job category of the ${dept.name} department.`)
+      if (jc.isActive === false) return fail('The chosen job category is no longer active. Choose another one.')
     }
   }
 
@@ -260,10 +276,10 @@ export async function resolveRoles(inputs: RoleInput[]): Promise<ResolvedRole[]>
         seenNames.add(key)
       }
     }
-    // The department's own name for this role: free text for an Admin, or the name an
-    // Operational Staff role's department goes by (its workflow is the department chosen).
+    // Free-text department of an Admin role. Operational Staff pick a department instead
+    // (custom departments are made in Global Settings), so theirs is cleared.
     let departmentLabel: string | null = null
-    if (NAMEABLE_ROLE_CODES.includes(code)) {
+    if (DEPARTMENT_LABEL_ROLE_CODES.includes(code)) {
       departmentLabel = (input.departmentLabel || '').trim().replace(/\s+/g, ' ') || null
       if (departmentLabel && departmentLabel.length > DEPARTMENT_LABEL_MAX) {
         throw bad(`Department names can be at most ${DEPARTMENT_LABEL_MAX} characters.`)
@@ -297,6 +313,25 @@ export async function resolveRoles(inputs: RoleInput[]): Promise<ResolvedRole[]>
     const names = await departmentNames(depts)
     const dup = depts.find((d, i) => depts.indexOf(d) !== i)!
     throw bad(`The ${names.get(dup) || 'same'} department is used by two roles. Each role needs its own department.`)
+  }
+  // One role per workflow: two departments of the same flow would give the same screens twice.
+  if (depts.length > 1) {
+    const rows = await Department.findAll({
+      where: { id: { [Op.in]: depts } },
+      attributes: ['id', 'code', 'flowCode', 'name'],
+    })
+    const seenFlow = new Map<string, string>()
+    for (const d of rows) {
+      const flow = flowOf(d)
+      if (!flow) continue
+      const other = seenFlow.get(flow)
+      if (other !== undefined) {
+        throw bad(
+          `${other} and ${d.name} both use the ${DEPARTMENT_FLOWS[flow]} workflow. A person can have one role per workflow.`,
+        )
+      }
+      seenFlow.set(flow, d.name)
+    }
   }
   // Admin roles have no department: their rows are matched by property instead.
   const sources = resolved.filter((r) => r.roleCode !== ADMIN_ROLE_CODE).map((r) => r.sourceDepartmentId ?? '')
