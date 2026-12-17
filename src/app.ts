@@ -30,11 +30,10 @@ export function createApp() {
         // Allow requests with no origin (like mobile apps, curl, postman)
         if (!origin) return callback(null, true)
 
-        // In development or if explicitly in CORS_ORIGINS, allow the request
+        // Allow configured CORS_ORIGINS, plus explicit localhost origins in non-production
         if (
-          process.env.NODE_ENV !== 'production' ||
           corsOrigins.includes(origin) ||
-          /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)
+          (process.env.NODE_ENV !== 'production' && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin))
         ) {
           return callback(null, true)
         }
