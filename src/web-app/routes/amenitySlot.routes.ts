@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { authenticate } from '../../middlewares/authenticate.js'
 import { validateBody, validateParams, validateQuery } from '../../middlewares/validate/index.js'
 import {
+  amenityArrivalLogQuerySchema,
   amenityBookingHistoryParamsSchema,
   amenityBookingHistoryQuerySchema,
   amenitySlotBlockParamsSchema,
@@ -17,16 +18,41 @@ import {
   cancelAmenitySlotBooking,
   createAmenitySlotBooking,
   getAmenityBookablePeople,
+  getAmenityArrivalLog,
   getAmenityBookingHistory,
   getAmenitySlotConfig,
   getAmenitySlotsForDate,
   unblockAmenitySlot,
   updateAmenitySlotConfig,
 } from '../controllers/amenitySlot.controller.js'
+import { resourceGuard } from '../../middlewares/authorizeResource.js'
 
 const router = Router({ mergeParams: true })
 
 router.use(authenticate)
+// Permissions: bookings, or slot settings and blocks. Slot lists are read by both tabs.
+router.use(
+  resourceGuard(
+    [
+      { match: '/bookings', keys: 'AMENITIES.BOOKINGS' },
+      { match: '/arrivals', keys: 'AMENITIES.ARRIVALS' },
+      { match: /^\/[^/]+\/bookings(\/|$)/, keys: 'AMENITIES.BOOKINGS' },
+      { match: /^\/[^/]+\/bookable-people$/, keys: 'AMENITIES.BOOKINGS' },
+      { match: /^\/[^/]+\/slots$/, keys: ['AMENITIES.BOOKINGS', 'AMENITIES.SLOTS'] },
+      { match: /^\/[^/]+\/slot-config$/, keys: 'AMENITIES.SLOTS', readKeys: 'AMENITIES' },
+      { match: /^\/[^/]+\/blocks(\/|$)/, keys: 'AMENITIES.SLOTS' },
+    ],
+    'AMENITIES',
+  ),
+)
+
+// Amenities Staff check-ins (and refused attempts) at the property.
+router.get(
+  '/arrivals',
+  validateParams(amenityBookingHistoryParamsSchema),
+  validateQuery(amenityArrivalLogQuerySchema),
+  getAmenityArrivalLog,
+)
 
 // Booking history: all amenities at the property, or one.
 router.get(

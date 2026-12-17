@@ -17,6 +17,7 @@ import { bookingCancelBlockedReason } from '../../services/amenityBookingCharge.
 import {
   bookedMessage,
   bookingRangeView,
+  bookingCodesView,
   createAmenityBooking,
   occupyingWhere,
   personName,
@@ -27,7 +28,11 @@ import {
 } from '../../services/amenityBooking.service.js'
 import { HttpError } from '../../middlewares/error/http-error.js'
 import { getAmenityBookingHistory as loadBookingHistory } from '../../services/amenityBookingHistory.service.js'
-import { amenityBookingHistoryQuerySchema } from '../../validations/amenitySlot.validation.js'
+import {
+  amenityArrivalLogQuerySchema,
+  amenityBookingHistoryQuerySchema,
+} from '../../validations/amenitySlot.validation.js'
+import { getAmenityArrivalLog as loadArrivalLog } from '../../services/amenityArrivalLog.service.js'
 import { AmenityBookingUnit } from '../../models/amenitySlotConfig.model.js'
 import { resolveNotificationActor } from '../../services/notifications/notificationAudience.service.js'
 import { publishAmenitySlotBookedNotificationSafe } from '../../services/notifications/amenitySlotNotification.service.js'
@@ -99,7 +104,7 @@ const unitWithFloorInclude = () => ({
 })
 
 /** The resident or family member a booking is for, with the household's flat. */
-const bookingResidentInclude = () => [
+export const bookingResidentInclude = () => [
   {
     model: Resident,
     as: 'resident',
@@ -124,7 +129,7 @@ const bookingResidentInclude = () => [
   },
 ]
 
-const formatBooking = (
+export const formatBooking = (
   booking: AmenitySlotBooking,
   config?: AmenitySlotConfig | null,
 ): ReturnType<typeof bookingRangeView> & {
@@ -167,6 +172,7 @@ const formatBooking = (
     unitNumber,
     status: raw.status,
     ...bookingRangeView(raw, config),
+    ...bookingCodesView(raw),
   }
   if (raw.createdAt) {
     return { ...formatted, createdAt: raw.createdAt }
@@ -736,6 +742,7 @@ export const createAmenitySlotBooking = async (req: AuthenticatedRequest, res: R
           familyMemberId: booking.familyMemberId,
           status: booking.status,
           ...bookingRangeView(booking, config),
+          ...bookingCodesView(booking),
         },
       },
     })
@@ -986,5 +993,27 @@ export const getAmenityBookingHistory = async (req: AuthenticatedRequest, res: R
   } catch (error) {
     console.error('Get Amenity Booking History Error:', error)
     return sendError(res, 'Failed to load booking history', 500)
+  }
+}
+
+/** GET /location/:locationId/amenities/arrivals — Amenities Staff check-ins and refused attempts. */
+export const getAmenityArrivalLog = async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const parsed = amenityArrivalLogQuerySchema.safeParse(req.query)
+    if (!parsed.success) return sendError(res, parsed.error.issues[0]?.message || 'Invalid filters', 400)
+    const q = parsed.data
+    const data = await loadArrivalLog({
+      locationId: req.params.locationId as string,
+      amenityId: q.amenityId ?? null,
+      action: q.action ?? null,
+      from: q.from,
+      to: q.to,
+      page: q.page,
+      pageSize: q.pageSize,
+    })
+    return res.status(200).json({ success: true, data })
+  } catch (error) {
+    console.error('Get Amenity Arrival Log Error:', error)
+    return sendError(res, 'Failed to load the arrival log', 500)
   }
 }

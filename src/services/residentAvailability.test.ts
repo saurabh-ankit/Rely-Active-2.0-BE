@@ -130,6 +130,25 @@ describe('resident availability', () => {
     expect(residentAvailability(ctx, med)).toBeNull()
   })
 
+  it('pauses only the time of day that was chosen', async () => {
+    db.pauses = [pause('MEDICATION', 'm1', { timeOfDay: 'morning' })]
+    const ctx = await load()
+    expect(medicationAvailability(ctx, 'MEDICATION', med, undefined, 'morning')).toMatchObject({
+      status: 'NOT_AVAILABLE',
+    })
+    expect(medicationAvailability(ctx, 'MEDICATION', med, undefined, 'night')).toBeNull()
+    // The medicine as a whole is only held once every one of its times is.
+    expect(medicationAvailability(ctx, 'MEDICATION', med, undefined, ['morning', 'night'])).toBeNull()
+    expect(medicationAvailability(ctx, 'MEDICATION', med)).toBeNull()
+  })
+
+  it('holds a medicine whose every time is paused, and one paused whole for any time', async () => {
+    db.pauses = [pause('MEDICATION', 'm1', { timeOfDay: 'morning' }), pause('MEDICATION', 'm1', { timeOfDay: 'night' })]
+    expect(medicationAvailability(await load(), 'MEDICATION', med, undefined, ['morning', 'night'])).not.toBeNull()
+    db.pauses = [pause('MEDICATION', 'm1')]
+    expect(medicationAvailability(await load(), 'MEDICATION', med, undefined, 'night')).not.toBeNull()
+  })
+
   it('holds a paused appointment even when it was paused after the slot began', async () => {
     db.pauses = [pause('DOCTOR_APPOINTMENT', 'a1')]
     const ctx = await load()

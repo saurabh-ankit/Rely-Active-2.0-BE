@@ -11,11 +11,13 @@ import {
   getResidentUnitChangeImpact,
   getResidentCareTeam,
   assignCareTeamMember,
+  getCareTeamCandidates,
   removeCareTeamMember,
   getResidentClinicalData,
   getResidentLabReports,
   getResidentTimelineData,
   getResidentDocuments,
+  getResidentAssets,
   createResidentDocument,
   updateResidentCondition,
 } from '../controllers/resident.controller.js'
@@ -72,6 +74,7 @@ import {
 } from '../../validations/residentGuardian.validation.js'
 import { upload } from '../../middlewares/upload.js'
 import { authenticate } from '../../middlewares/authenticate.js'
+import { authorizeResource } from '../../middlewares/authorizeResource.js'
 import {
   createHospitalizationRequestSchema,
   hospitalizationRequestParamSchema,
@@ -177,6 +180,7 @@ router.get('/:id/billing', getResidentBillingData)
 
 // ── Care Team routes ───────────────────────────────────────────────────────
 router.get('/:residentId/care-team', getResidentCareTeam)
+router.get('/:residentId/care-team/candidates', getCareTeamCandidates)
 router.post('/:residentId/care-team', assignCareTeamMember)
 router.delete('/:residentId/care-team/:memberId', removeCareTeamMember)
 
@@ -531,6 +535,15 @@ router.get(
   validateParams(residentIdParamSchema),
   validateQuery(residentTimelineQuerySchema),
   getResidentTimelineData,
+)
+
+// ── Resident assets ────────────────────────────────────────────────────────
+router.get(
+  '/:residentId/assets',
+  authenticate,
+  authorizeResource('ASSET.ASSIGNMENTS', 'view'),
+  validateParams(residentIdParamSchema),
+  getResidentAssets,
 )
 
 // ── Resident documents ─────────────────────────────────────────────────────

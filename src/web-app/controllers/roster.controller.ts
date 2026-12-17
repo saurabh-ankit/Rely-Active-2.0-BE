@@ -2143,7 +2143,7 @@ const isCaregiverRole = (r?: string) => /caregiver/i.test(r || '')
 
 const isSameRoleGroup = (roleA?: string, roleB?: string) => {
   if (!roleA || !roleB) return true
-  // Operational Staff and named Other roles are one group (their department is checked separately).
+  // Operational Staff roles, named or not, are one group (their department is checked separately).
   if (isCombinableRoleCode(roleA) && isCombinableRoleCode(roleB)) return true
   if (isDoctorRole(roleA) && isDoctorRole(roleB)) return true
   if (isNurseRole(roleA) && isNurseRole(roleB)) return true
@@ -2991,7 +2991,11 @@ export const swapShiftEmployeeDates = async (req: AuthenticatedRequest, res: Res
 }
 
 // ── Shift resident pool ───────────────────────────────────────────────────────
-const OCCUPIED_STATUSES = [OccupancyStatus.OWNER_OCCUPIED, OccupancyStatus.TENANT_OCCUPIED]
+const OCCUPIED_STATUSES = [
+  OccupancyStatus.OWNER_OCCUPIED,
+  OccupancyStatus.TENANT_OCCUPIED,
+  OccupancyStatus.SHORT_STAY_OCCUPIED,
+]
 
 export const createShiftResidentPool = async (req: AuthenticatedRequest, res: Response) => {
   try {

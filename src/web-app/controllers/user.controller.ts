@@ -7,6 +7,7 @@ import {
   adminLocIdsOf,
   clearReportsAfterAdminChange,
   RETIRED_ROLE_CODES,
+  retiredRoleMessage,
   validateReportingAdmins,
 } from '../../utils/reportingAdmin.util.js'
 import {
@@ -58,6 +59,7 @@ import {
   type ResolvedRole,
   type RoleInput,
 } from '../../services/userRoles.service.js'
+import { amenityAssignmentsInclude } from '../../services/staffAmenity.service.js'
 
 function sanitizeUuid(id: string | null | undefined): string | null {
   if (!id || typeof id !== 'string') return null
@@ -172,7 +174,7 @@ async function isVisitingJobCategory(jobCatId: string | null): Promise<boolean> 
  */
 /**
  * The job category the consultant fee follows: the Doctor role's (a Doctor can also be a
- * Property Admin), else the only role's.
+ * Admin), else the only role's.
  */
 function feeJobCategoryOf(roles: Array<{ roleCode?: string | null; jobCategoryId?: string | null }>): string | null {
   const doctor = roles.find((r) => (r.roleCode || '').toUpperCase() === 'DOCTOR')
@@ -245,6 +247,8 @@ const userLocationInclude = [
   { model: Property, as: 'property' },
   { model: Department, as: 'department' },
   { model: JobCategory, as: 'jobCategory' },
+  // Amenities Staff: the amenities each role looks after (roles[].amenityIds / amenities)
+  amenityAssignmentsInclude,
 ]
 
 const employeeManagerInclude = {
@@ -855,7 +859,7 @@ export async function getUserAccessibleProperties(req: Request, res: Response): 
     })) as (User & { assignedProperties?: Property[] }) | null
 
     let assigned = user?.assignedProperties || []
-    // Admin web works by admin role: a Doctor or Nurse who is also a Property Admin sees only the
+    // Admin web works by admin role: a Doctor or Nurse who is also an Admin sees only the
     // properties they administer.
     const adminRows = await UserLocation.findAll({
       where: { userId, isDeleted: false },
@@ -997,7 +1001,7 @@ export async function assignUserRole(req: Request, res: Response): Promise<void>
       return
     }
     if (RETIRED_ROLE_CODES.includes(targetRole.code)) {
-      res.status(400).json({ success: false, message: 'The Manager role is retired. Use Admin or an employee role.' })
+      res.status(400).json({ success: false, message: retiredRoleMessage(targetRole.code) })
       return
     }
 
@@ -1078,6 +1082,7 @@ export async function assignUserRole(req: Request, res: Response): Promise<void>
         ...roleInputs[0]!,
         roleCode: targetRole.code,
         roleName: null,
+        departmentLabel: null,
         departmentId: departmentId ?? null,
         jobCategoryId: jCategoryId ?? null,
       }
@@ -1234,7 +1239,7 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
       return
     }
     if (requestedRoleCode && RETIRED_ROLE_CODES.includes(requestedRoleCode)) {
-      res.status(400).json({ success: false, message: 'The Manager role is retired. Use Admin or an employee role.' })
+      res.status(400).json({ success: false, message: retiredRoleMessage(requestedRoleCode) })
       return
     }
     if (finalIsSuperAdmin && isCrmIntegrationEnabled() && !(email !== undefined ? email : user.email)) {
@@ -1319,6 +1324,7 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
       const merged: RoleInput = {
         roleCode: targetRoleCode || primary?.roleCode || '',
         roleName: primary?.roleName ?? null,
+        departmentLabel: primary?.departmentLabel ?? null,
         departmentId: departmentId !== undefined ? departmentId : (primary?.departmentId ?? null),
         ...(primary ? { originalDepartmentId: primary.departmentId ?? null } : {}),
         jobCategoryId: jCategoryId !== undefined ? jCategoryId : (primary?.jobCategoryId ?? null),

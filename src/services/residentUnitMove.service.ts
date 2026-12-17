@@ -99,10 +99,12 @@ async function checkTargetFlat(resident: Resident, toUnitId: string): Promise<Un
     throw new UnitChangeError(`Flat ${unit.unit_number} is occupied`)
   }
   if (
-    resident.residentType === ResidentType.TENANT &&
-    !others.some((r) => r.residentType === ResidentType.OWNER && !r.isResiding)
+    resident.residentType !== ResidentType.RIGHT_TO_LIVE &&
+    !others.some((r) => r.residentType === ResidentType.RIGHT_TO_LIVE && !r.isResiding)
   ) {
-    throw new UnitChangeError(`Flat ${unit.unit_number} has no off-site owner to rent from`)
+    throw new UnitChangeError(
+      `Flat ${unit.unit_number} has no off-site RTL resident to ${resident.residentType === ResidentType.RENTAL ? 'rent from' : 'stay with'}`,
+    )
   }
   return unit
 }
@@ -399,10 +401,12 @@ export async function refreshOccupancy(unitId: string, transaction?: Transaction
     transaction: transaction ?? null,
   })
   if (!residing) await unit.update({ occupancyStatus: OccupancyStatus.VACANT }, { transaction: transaction ?? null })
-  else if (residing.residentType === ResidentType.OWNER)
+  else if (residing.residentType === ResidentType.RIGHT_TO_LIVE)
     await unit.update({ occupancyStatus: OccupancyStatus.OWNER_OCCUPIED }, { transaction: transaction ?? null })
-  else if (residing.residentType === ResidentType.TENANT)
+  else if (residing.residentType === ResidentType.RENTAL)
     await unit.update({ occupancyStatus: OccupancyStatus.TENANT_OCCUPIED }, { transaction: transaction ?? null })
+  else if (residing.residentType === ResidentType.SHORT_STAY)
+    await unit.update({ occupancyStatus: OccupancyStatus.SHORT_STAY_OCCUPIED }, { transaction: transaction ?? null })
 }
 
 /**

@@ -28,6 +28,7 @@ import {
   UserDetail,
   UserLocation,
   Role,
+  JobCategory,
   ResidentCareTeam,
   ResidentDocument,
   ResidentConditionLog,
@@ -35,12 +36,12 @@ import {
 import { CareLevel, OwnershipType, ResidentStatus, ResidentType } from '../../enums/resident.enum.js'
 import { SubscriptionStatus } from '../../enums/packageSubscription.enum.js'
 import { FnbSubscriptionStatus } from '../../enums/fnb.enum.js'
-import { OccupancyStatus } from '../../enums/propertyUnit.enum.js'
 import { uploadFileToS3, uploadBase64ToS3 } from '../../middlewares/s3/index.js'
 import { syncPackageTasksForResidents } from './careTaskAssignment.controller.js'
 import { setFamilyCarePackage } from '../../services/familyCarePackage.service.js'
 import { getResidentClinicalChart, listResidentLabReportsForResident } from '../../services/residentClinical.service.js'
 import { formatResidentDocument, listResidentDocumentsForResident } from '../../services/residentDocument.service.js'
+import { listResidentAssets } from '../../services/residentAsset.service.js'
 import { getResidentTimeline } from '../../services/residentTimeline.service.js'
 import { getOutSubjectKeys } from '../../services/residentInOut.service.js'
 import { getLifeRecordStatuses } from '../../services/residentLifeRecord.service.js'
@@ -49,17 +50,28 @@ import type { ResidentTimelineQuery } from '../../validations/residentTimeline.v
 import type { CreateResidentDocumentInput } from '../../validations/residentDocument.validation.js'
 import type { UpdateResidentConditionInput } from '../../validations/residentCondition.validation.js'
 import { verifyToken } from '../../utils/jwt.js'
+import { getPermissionSet } from '../../services/permission.service.js'
+import { isInhouseCategory, resolveResidentCareRole } from '../../utils/residentCareRole.util.js'
 import sequelize from '../../config/db/index.js'
 import {
   applyUnitChange,
   checkUnitChange,
   getFlatHistory,
   getUnitChangeImpact,
+  refreshOccupancy,
   UnitChangeError,
   type UnitChangeChoices,
 } from '../../services/residentUnitMove.service.js'
 import { ADULT_DOB_MESSAGE, isAtLeastAge } from '../../utils/age.util.js'
 import { todayYmdLocal } from '../../utils/roster.util.js'
+import { resolveStayPeriod, toYmd } from '../../utils/stayPeriod.util.js'
+
+/** A short stay's per-day charge from the request: null when blank, undefined when not a valid amount. */
+function parseDailyRate(value: unknown): number | null | undefined {
+  if (value === undefined || value === null || value === '') return null
+  const n = Number(value)
+  return Number.isFinite(n) && n >= 0 ? n : undefined
+}
 
 export async function createResident(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
@@ -82,6 +94,8 @@ export async function createResident(req: AuthenticatedRequest, res: Response): 
       bloodGroup,
       photoUrl,
       moveInDate,
+      moveOutDate,
+      dailyRate,
       rentAmount,
       payRentToCompany,
       careLevel,
@@ -146,15 +160,39 @@ export async function createResident(req: AuthenticatedRequest, res: Response): 
       return
     }
 
+    if (!Object.values(ResidentType).includes(residentType as ResidentType)) {
+      res.status(400).json({
+        success: false,
+        message: `residentType must be one of: ${Object.values(ResidentType).join(', ')}.`,
+      })
+      return
+    }
     const type = residentType as ResidentType
-    const residingFlag = isResiding !== undefined ? Boolean(isResiding) : true
+    // Rentals and short stays always live in the flat; only an RTL holder can be off-site.
+    const residingFlag =
+      type === ResidentType.RIGHT_TO_LIVE ? (isResiding !== undefined ? Boolean(isResiding) : true) : true
 
-    // 1. Mandatory Off-site Owner Validation for Tenant Onboarding
-    if (type === ResidentType.TENANT) {
+    // Planned end of the rental / short stay (stored in moveOutDate).
+    const stayPeriod = resolveStayPeriod(type, moveInDate || todayYmdLocal(), moveOutDate)
+    if (!stayPeriod.ok) {
+      res.status(400).json({ success: false, message: stayPeriod.message })
+      return
+    }
+
+    // Per-day charge of a short stay (blank = complimentary stay).
+    const stayDailyRate = type === ResidentType.SHORT_STAY ? parseDailyRate(dailyRate) : null
+    if (stayDailyRate === undefined) {
+      res.status(400).json({ success: false, message: 'Daily rate must be a non-negative number.' })
+      return
+    }
+
+    // 1. Mandatory Off-site Owner (RTL) Validation for Rental and Short stay Onboarding
+    if (type === ResidentType.RENTAL || type === ResidentType.SHORT_STAY) {
+      const stayWord = type === ResidentType.RENTAL ? 'tenant' : 'short-stay resident'
       const existingOwner = await Resident.findOne({
         where: {
           unitId,
-          residentType: ResidentType.OWNER,
+          residentType: ResidentType.RIGHT_TO_LIVE,
           isDeleted: false,
         },
       })
@@ -162,7 +200,7 @@ export async function createResident(req: AuthenticatedRequest, res: Response): 
       if (!existingOwner) {
         res.status(400).json({
           success: false,
-          message: `Cannot onboard tenant: Flat/Unit "${unit.unit_number}" has no registered Owner. Please register the Owner first.`,
+          message: `Cannot onboard ${stayWord}: Flat/Unit "${unit.unit_number}" has no registered Right To Live (RTL) resident. Please register the RTL resident first.`,
         })
         return
       }
@@ -170,9 +208,28 @@ export async function createResident(req: AuthenticatedRequest, res: Response): 
       if (existingOwner.isResiding) {
         res.status(400).json({
           success: false,
-          message: `Cannot onboard tenant: Owner of Flat/Unit "${unit.unit_number}" is currently marked as Physically Residing. Owner must be an Off-site Landlord to rent out the unit.`,
+          message: `Cannot onboard ${stayWord}: The RTL resident of Flat/Unit "${unit.unit_number}" is currently marked as Physically Residing. The flat must be vacant (RTL resident off-site).`,
         })
         return
+      }
+
+      // A short stay never displaces anyone: the flat must have no one living in it.
+      if (type === ResidentType.SHORT_STAY) {
+        const occupant = await Resident.findOne({
+          where: {
+            unitId,
+            isDeleted: false,
+            isResiding: true,
+            status: { [Op.notIn]: [ResidentStatus.INACTIVE, ResidentStatus.MOVED_OUT] },
+          },
+        })
+        if (occupant) {
+          res.status(400).json({
+            success: false,
+            message: `Cannot onboard short-stay resident: Flat/Unit "${unit.unit_number}" is currently occupied.`,
+          })
+          return
+        }
       }
     }
 
@@ -222,7 +279,7 @@ export async function createResident(req: AuthenticatedRequest, res: Response): 
     }
 
     // 3. Single Residing Constraint: If new resident is residing, flip previous residing status for flat
-    if (residingFlag && (type === ResidentType.OWNER || type === ResidentType.TENANT)) {
+    if (residingFlag && (type === ResidentType.RIGHT_TO_LIVE || type === ResidentType.RENTAL)) {
       await Resident.update(
         { isResiding: false },
         {
@@ -273,8 +330,14 @@ export async function createResident(req: AuthenticatedRequest, res: Response): 
       bloodGroup: bloodGroup || null,
       photoUrl: finalPhotoUrl,
       moveInDate: moveInDate || null,
-      rentAmount: rentAmount !== undefined && rentAmount !== null && rentAmount !== '' ? Number(rentAmount) : null,
-      payRentToCompany: payRentToCompany !== undefined ? Boolean(payRentToCompany) : false,
+      moveOutDate: stayPeriod.moveOutDate,
+      dailyRate: stayDailyRate,
+      rentAmount:
+        type === ResidentType.RENTAL && rentAmount !== undefined && rentAmount !== null && rentAmount !== ''
+          ? Number(rentAmount)
+          : null,
+      payRentToCompany:
+        type === ResidentType.RENTAL && payRentToCompany !== undefined ? Boolean(payRentToCompany) : false,
       careLevel: careLevel ? (careLevel as CareLevel) : CareLevel.STABLE,
       status: ResidentStatus.ACTIVE,
       isActive: true,
@@ -383,13 +446,7 @@ export async function createResident(req: AuthenticatedRequest, res: Response): 
     if (needsPackageTaskSync) await syncPackageTasksForResidents(resident.id, resident.locId, taskSchedules)
 
     // 7. Update PropertyUnit Occupancy Status
-    if (residingFlag) {
-      if (type === ResidentType.OWNER) {
-        await unit.update({ occupancyStatus: OccupancyStatus.OWNER_OCCUPIED })
-      } else if (type === ResidentType.TENANT) {
-        await unit.update({ occupancyStatus: OccupancyStatus.TENANT_OCCUPIED })
-      }
-    }
+    await refreshOccupancy(unitId)
 
     const createdRecord = await Resident.findByPk(resident.id, {
       include: [
@@ -431,7 +488,7 @@ export async function getResidentsByUnit(req: Request, res: Response): Promise<v
     })
 
     const residingOccupant = residents.find((r) => r.isResiding)
-    const owner = residents.find((r) => r.residentType === ResidentType.OWNER)
+    const owner = residents.find((r) => r.residentType === ResidentType.RIGHT_TO_LIVE)
 
     res.status(200).json({
       success: true,
@@ -514,6 +571,7 @@ export async function getAllResidents(req: Request, res: Response): Promise<void
 
     const out = await getOutSubjectKeys(residents.map((r) => r.id))
     const mccd = await getLifeRecordStatuses(residents.map((r) => r.id))
+    const careTeams = await getCareTeamsBySubject(residents.map((r) => r.id))
     res.status(200).json({
       success: true,
       data: residents.map((r) => {
@@ -522,10 +580,12 @@ export async function getAllResidents(req: Request, res: Response): Promise<void
           ...json,
           isOut: out.has(r.id),
           lifeRecordStatus: mccd.get(r.id) ?? null,
+          careTeam: careTeams.get(r.id) ?? [],
           familyMembers: json.familyMembers?.map((m) => ({
             ...m,
             isOut: out.has(subjectKey(r.id, m.id)),
             lifeRecordStatus: mccd.get(subjectKey(r.id, m.id)) ?? null,
+            careTeam: careTeams.get(subjectKey(r.id, m.id)) ?? [],
           })),
         }
       }),
@@ -613,6 +673,7 @@ export async function updateResident(req: Request, res: Response): Promise<void>
       bloodGroup,
       photoUrl,
       moveOutDate,
+      dailyRate,
       rentAmount,
       payRentToCompany,
       careLevel,
@@ -630,6 +691,32 @@ export async function updateResident(req: Request, res: Response): Promise<void>
     if (dob && String(dob).slice(0, 10) !== String(resident.dob || '').slice(0, 10) && !isAtLeastAge(String(dob))) {
       res.status(400).json({ success: false, message: `Resident date of birth: ${ADULT_DOB_MESSAGE}.` })
       return
+    }
+
+    // A rental / short stay's planned end date can't be before it starts (renewals and early
+    // checkouts may change it later, so the onboarding window isn't enforced here).
+    if (moveOutDate && resident.residentType !== ResidentType.RIGHT_TO_LIVE) {
+      const end = toYmd(moveOutDate)
+      const start = toYmd(resident.moveInDate)
+      if (!end) {
+        res.status(400).json({ success: false, message: 'End date must be a valid date (YYYY-MM-DD).' })
+        return
+      }
+      if (start && end < start) {
+        res.status(400).json({ success: false, message: 'End date cannot be before the move-in date.' })
+        return
+      }
+    }
+
+    // A short stay's per-day charge; a change applies to the whole stay and is reconciled on the next monthly bill.
+    let updatedDailyRate = resident.dailyRate
+    if (dailyRate !== undefined && resident.residentType === ResidentType.SHORT_STAY) {
+      const parsed = parseDailyRate(dailyRate)
+      if (parsed === undefined) {
+        res.status(400).json({ success: false, message: 'Daily rate must be a non-negative number.' })
+        return
+      }
+      updatedDailyRate = parsed
     }
 
     // Moving to another flat: check it before changing anything.
@@ -969,6 +1056,7 @@ export async function updateResident(req: Request, res: Response): Promise<void>
       bloodGroup: bloodGroup !== undefined ? bloodGroup : resident.bloodGroup,
       photoUrl: finalPhotoUrl,
       moveOutDate: moveOutDate !== undefined ? moveOutDate : resident.moveOutDate,
+      dailyRate: updatedDailyRate,
       rentAmount:
         rentAmount !== undefined
           ? rentAmount !== null && rentAmount !== ''
@@ -1072,20 +1160,7 @@ export async function updateResident(req: Request, res: Response): Promise<void>
     }
 
     // Re-evaluate PropertyUnit OccupancyStatus
-    const activeResiding = await Resident.findOne({
-      where: { unitId: resident.unitId, isResiding: true, isDeleted: false },
-    })
-
-    const unit = await PropertyUnit.findByPk(resident.unitId)
-    if (unit) {
-      if (!activeResiding) {
-        await unit.update({ occupancyStatus: OccupancyStatus.VACANT })
-      } else if (activeResiding.residentType === ResidentType.OWNER) {
-        await unit.update({ occupancyStatus: OccupancyStatus.OWNER_OCCUPIED })
-      } else if (activeResiding.residentType === ResidentType.TENANT) {
-        await unit.update({ occupancyStatus: OccupancyStatus.TENANT_OCCUPIED })
-      }
-    }
+    await refreshOccupancy(resident.unitId)
 
     const updatedRecord = await Resident.findByPk(resident.id, {
       include: [
@@ -1142,20 +1217,7 @@ export async function deleteResident(req: Request, res: Response): Promise<void>
     await ResidentFamilyMember.update({ isDeleted: true }, { where: { residentId: resident.id } })
 
     // Re-evaluate PropertyUnit OccupancyStatus
-    const activeResiding = await Resident.findOne({
-      where: { unitId: resident.unitId, isResiding: true, isDeleted: false },
-    })
-
-    const unit = await PropertyUnit.findByPk(resident.unitId)
-    if (unit) {
-      if (!activeResiding) {
-        await unit.update({ occupancyStatus: OccupancyStatus.VACANT })
-      } else if (activeResiding.residentType === ResidentType.OWNER) {
-        await unit.update({ occupancyStatus: OccupancyStatus.OWNER_OCCUPIED })
-      } else if (activeResiding.residentType === ResidentType.TENANT) {
-        await unit.update({ occupancyStatus: OccupancyStatus.TENANT_OCCUPIED })
-      }
-    }
+    await refreshOccupancy(resident.unitId)
 
     res.status(200).json({
       success: true,
@@ -1803,6 +1865,27 @@ export async function getResidentDocuments(req: AuthenticatedRequest, res: Respo
 }
 
 /**
+ * GET /residents/:residentId/assets
+ * Assets assigned directly to the resident (active and returned).
+ */
+export async function getResidentAssets(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const residentId = String(req.params.residentId || '').trim()
+    const resident = await Resident.findOne({ where: { id: residentId, isDeleted: false }, attributes: ['id'] })
+    if (!resident) {
+      res.status(404).json({ success: false, message: 'Resident not found' })
+      return
+    }
+
+    const data = await listResidentAssets(residentId)
+    res.status(200).json({ success: true, message: 'Resident assets fetched successfully', data })
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Failed to fetch resident assets'
+    res.status(500).json({ success: false, message })
+  }
+}
+
+/**
  * POST /residents/:residentId/documents
  * Multipart: file (required), name (required), note (optional)
  */
@@ -1888,6 +1971,138 @@ export async function getResidentTimelineData(req: AuthenticatedRequest, res: Re
 
 // ── Care Team ─────────────────────────────────────────────────────────────────
 
+/** A care team member as the resident list shows them. */
+interface CareTeamSummary {
+  id: string
+  userId: string
+  role: CareTeamRole
+  name: string
+  photoUrl: string | null
+}
+
+/**
+ * Active care teams of these households, keyed by clinical subject (resident id, or
+ * `residentId:familyMemberId`), in one query.
+ */
+async function getCareTeamsBySubject(residentIds: string[]): Promise<Map<string, CareTeamSummary[]>> {
+  const bySubject = new Map<string, CareTeamSummary[]>()
+  if (residentIds.length === 0) return bySubject
+  const rows = (await ResidentCareTeam.findAll({
+    where: { residentId: residentIds, isActive: true, isDeleted: false },
+    attributes: ['id', 'residentId', 'familyMemberId', 'userId', 'role'],
+    include: [
+      {
+        model: User,
+        as: 'user',
+        attributes: ['id', 'username'],
+        where: { isDeleted: false },
+        include: [
+          { model: UserDetail, as: 'profile', attributes: ['firstName', 'lastName', 'photoUrl'], required: false },
+        ],
+      },
+    ],
+    order: [['createdAt', 'ASC']],
+  })) as Array<ResidentCareTeam & { user?: User & { profile?: UserDetail | null } }>
+  for (const row of rows) {
+    const key = subjectKey(row.residentId, row.familyMemberId)
+    const profile = row.user?.profile
+    const name = `${profile?.firstName || ''} ${profile?.lastName || ''}`.trim() || row.user?.username || 'Staff'
+    if (!bySubject.has(key)) bySubject.set(key, [])
+    bySubject
+      .get(key)!
+      .push({ id: row.id, userId: row.userId, role: row.role, name, photoUrl: profile?.photoUrl ?? null })
+  }
+  return bySubject
+}
+
+/**
+ * Who may change a resident's care team: Super Admins, and anyone who can update the resident's
+ * Medical tab or the roster at the resident's property (the roster's "Manage residents" edits the
+ * same rows). Sends 403 and returns false otherwise.
+ */
+async function canEditCareTeam(req: AuthenticatedRequest, res: Response, locId: string): Promise<boolean> {
+  const perms = await getPermissionSet(req.user?.id ?? '', locId)
+  if (perms.can('RESIDENT.MEDICAL', 'update') || perms.can('ROSTER', 'update')) return true
+  res.status(403).json({ success: false, message: 'You do not have access to change this care team.' })
+  return false
+}
+
+/**
+ * GET /residents/:residentId/care-team/candidates
+ * Staff of the resident's property who can join the care team: nurses, caregivers and in-house
+ * doctors (visiting doctors have no fixed residents), the same people the roster's
+ * "Manage residents" accepts.
+ */
+export async function getCareTeamCandidates(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const residentId = String(req.params.residentId)
+    const resident = await Resident.findOne({
+      where: { id: residentId, isDeleted: false },
+      attributes: ['id', 'locId'],
+    })
+    if (!resident) {
+      res.status(404).json({ success: false, message: 'Resident not found' })
+      return
+    }
+
+    const rows = (await UserLocation.findAll({
+      where: { locId: resident.locId, isActive: true, isDeleted: false },
+      include: [
+        { model: Role, as: 'role', attributes: ['code'], where: { code: ['NURSE', 'CAREGIVER', 'DOCTOR'] } },
+        { model: JobCategory, as: 'jobCategory', attributes: ['code', 'name'], required: false },
+        {
+          model: User,
+          as: 'user',
+          attributes: ['id', 'username'],
+          where: { isActive: true, isDeleted: false },
+          include: [
+            {
+              model: UserDetail,
+              as: 'profile',
+              attributes: ['firstName', 'lastName', 'photoUrl', 'employeeCode'],
+              required: false,
+            },
+          ],
+        },
+      ],
+    })) as Array<
+      UserLocation & {
+        role?: Role
+        jobCategory?: JobCategory | null
+        user?: User & { profile?: UserDetail | null }
+      }
+    >
+
+    // One entry per person, with the same role order as resolveResidentCareRole.
+    const RANK: Record<string, number> = { NURSE: 0, CAREGIVER: 1, DOCTOR: 2 }
+    const byUser = new Map<
+      string,
+      { userId: string; role: CareTeamRole; name: string; photoUrl: string | null; employeeCode: string | null }
+    >()
+    for (const ul of rows) {
+      const code = ul.role?.code as CareTeamRole | undefined
+      if (!code || !ul.user) continue
+      if (code === 'DOCTOR' && !isInhouseCategory(ul.jobCategory)) continue
+      const prev = byUser.get(ul.userId)
+      if (prev && RANK[prev.role]! <= RANK[code]!) continue
+      const profile = ul.user.profile
+      const name = `${profile?.firstName || ''} ${profile?.lastName || ''}`.trim() || ul.user.username || 'Staff'
+      byUser.set(ul.userId, {
+        userId: ul.userId,
+        role: code,
+        name,
+        photoUrl: profile?.photoUrl ?? null,
+        employeeCode: profile?.employeeCode ?? null,
+      })
+    }
+    const data = [...byUser.values()].sort((a, b) => a.name.localeCompare(b.name))
+    res.status(200).json({ success: true, data })
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Unknown error'
+    res.status(500).json({ success: false, message })
+  }
+}
+
 /**
  * GET /residents/:residentId/care-team
  * Returns the care team (doctors + nurses) assigned to a resident.
@@ -1932,11 +2147,11 @@ export async function getResidentCareTeam(req: Request, res: Response): Promise<
 export async function assignCareTeamMember(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const { residentId } = req.params
-    const { userId, role, locId, note } = req.body
+    const { userId, role, note } = req.body
     const operatingUserId = req.user?.id || null
 
-    if (!userId || !role || !locId) {
-      res.status(400).json({ success: false, message: 'userId, role, and locId are required' })
+    if (!userId || !role) {
+      res.status(400).json({ success: false, message: 'userId and role are required' })
       return
     }
 
@@ -1951,6 +2166,9 @@ export async function assignCareTeamMember(req: AuthenticatedRequest, res: Respo
       res.status(404).json({ success: false, message: 'Resident not found' })
       return
     }
+    // The care team belongs to the resident's own property.
+    const locId = resident.locId
+    if (!(await canEditCareTeam(req, res, locId))) return
 
     const familyMemberId = await resolveFamilyMember(res, residentId as string)
     if (familyMemberId === undefined) return
@@ -1964,26 +2182,20 @@ export async function assignCareTeamMember(req: AuthenticatedRequest, res: Respo
       return
     }
 
-    const user = (await User.findByPk(userId as string, {
-      include: [
-        {
-          model: UserLocation,
-          as: 'userLocations',
-          include: [{ model: Role, as: 'role' }],
-        },
-      ],
-    })) as (User & { userLocations?: Array<UserLocation & { role?: Role }> }) | null
-
+    const user = await User.findOne({ where: { id: userId as string, isDeleted: false }, attributes: ['id'] })
     if (!user) {
       res.status(404).json({ success: false, message: 'User not found' })
       return
     }
 
-    const hasRole = user.userLocations?.some((ul) => ul.role?.code === upperRole)
-    if (!hasRole) {
+    // Same rule as the roster's "Manage residents": a nurse, caregiver or in-house doctor of this property.
+    const careRole = await resolveResidentCareRole(userId as string, locId)
+    if (careRole !== upperRole) {
       res.status(400).json({
         success: false,
-        message: `Selected user does not have the ${upperRole} role`,
+        message: careRole
+          ? `Selected user is a ${careRole.toLowerCase()} at this property, not a ${upperRole.toLowerCase()}`
+          : 'Only nurses, caregivers and in-house doctors of this property can be on the care team',
       })
       return
     }
@@ -1999,7 +2211,7 @@ export async function assignCareTeamMember(req: AuthenticatedRequest, res: Respo
       familyMemberId,
       userId: userId as string,
       role: upperRole as CareTeamRole,
-      locId: locId as string,
+      locId,
       note: (note as string | undefined)?.trim() || null,
       isActive: true,
       isDeleted: false,
@@ -2026,7 +2238,7 @@ export async function assignCareTeamMember(req: AuthenticatedRequest, res: Respo
 
     res.status(201).json({
       success: true,
-      message: `${upperRole === 'DOCTOR' ? 'Doctor' : 'Nurse'} assigned to care team successfully`,
+      message: `${upperRole === 'DOCTOR' ? 'Doctor' : upperRole === 'NURSE' ? 'Nurse' : 'Caregiver'} assigned to care team successfully`,
       data: created,
     })
   } catch (err: unknown) {
@@ -2054,6 +2266,7 @@ export async function removeCareTeamMember(req: AuthenticatedRequest, res: Respo
       res.status(404).json({ success: false, message: 'Care team member not found' })
       return
     }
+    if (!(await canEditCareTeam(req, res, record.locId))) return
 
     await record.update({ isDeleted: true, isActive: false, updatedBy: operatingUserId })
 

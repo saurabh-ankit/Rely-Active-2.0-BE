@@ -54,6 +54,7 @@ import {
   publishTicketNotificationSafe,
   requestTicketFeedbackSafe,
 } from '../../services/notifications/ticketNotification.service.js'
+import { flowOf, sameFlowDepartmentIds } from '../../utils/departmentFlow.util.js'
 
 /** A ticket's amount is billed once it is on a live invoice; after that the amount is locked. */
 const INVOICED_AMOUNT_MESSAGE = 'An invoice has been generated for this ticket, so its amount cannot be changed'
@@ -161,7 +162,7 @@ export async function getPropertyUnitsForLocation(req: Request, res: Response): 
  * Fetch staff that can take this ticket, tagged with how well they match its
  * department / job category so the UI can group them:
  *   JOB_CATEGORY - same department *and* same job category as the ticket
- *   DEPARTMENT   - same department, different job category
+ *   DEPARTMENT   - same department (or one created in its flow), different job category
  *   OTHER        - everyone else at the property
  * The whole roster is still returned so an admin can override the grouping.
  */
@@ -170,6 +171,8 @@ export async function getAssignableEmployees(req: Request, res: Response): Promi
     const locId = (req.query.locId || req.query.locationId || req.params.locationId) as string | undefined
     const departmentId = (req.query.departmentId as string | undefined) || undefined
     const jobCategoryId = (req.query.jobCategoryId as string | undefined) || undefined
+    // Staff of departments created in the ticket department's flow match it too.
+    const flowDepartmentIds = departmentId ? new Set(await sameFlowDepartmentIds(departmentId)) : null
 
     const userLocWhere: Record<string, unknown> = { isDeleted: false }
     if (locId) userLocWhere.locId = locId
@@ -182,7 +185,7 @@ export async function getAssignableEmployees(req: Request, res: Response): Promi
         attributes: ['id', 'email', 'username'],
         include: [{ model: UserDetail, as: 'profile', attributes: ['firstName', 'lastName'], required: false }],
       },
-      { model: Department, as: 'department', attributes: ['id', 'name', 'code'], required: false },
+      { model: Department, as: 'department', attributes: ['id', 'name', 'code', 'flowCode'], required: false },
       { model: JobCategory, as: 'jobCategory', attributes: ['id', 'name'], required: false },
     ]
 
@@ -223,7 +226,7 @@ export async function getAssignableEmployees(req: Request, res: Response): Promi
       const fullName = `${u.profile?.firstName || ''} ${u.profile?.lastName || ''}`.trim()
 
       let matchLevel: MatchLevel = 'OTHER'
-      if (departmentId && department?.id === departmentId) {
+      if (flowDepartmentIds && department?.id && flowDepartmentIds.has(department.id)) {
         matchLevel = jobCategoryId && jobCategory?.id === jobCategoryId ? 'JOB_CATEGORY' : 'DEPARTMENT'
       }
 
@@ -259,7 +262,11 @@ export async function getAssignableEmployees(req: Request, res: Response): Promi
     }
 
     // On duty for this ticket's department (shifts limited to another role don't count).
-    const shiftByEmployee = await getShiftInfoForEmployees(Array.from(userMap.keys()), locId, departmentId || null)
+    const shiftByEmployee = await getShiftInfoForEmployees(
+      Array.from(userMap.keys()),
+      locId,
+      flowDepartmentIds ? [...flowDepartmentIds] : null,
+    )
 
     const employeesWithMetrics = await Promise.all(
       Array.from(userMap.values()).map(async (u) => {
@@ -878,7 +885,7 @@ export async function updateTicketOptions(req: AuthenticatedRequest, res: Respon
       if (department.id !== ticket.departmentId) {
         const previousDepartment = ticket.departmentId ? await Department.findByPk(ticket.departmentId) : null
         updatePayload.departmentId = department.id
-        updatePayload.category = DEPARTMENT_CODE_TO_CATEGORY[(department.code || '').toUpperCase()] || 'OTHER'
+        updatePayload.category = DEPARTMENT_CODE_TO_CATEGORY[flowOf(department) || ''] || 'OTHER'
         // Titles start with the department name ("Repair & Maintenance - Flat ..."); keep it in step.
         if (previousDepartment?.name && ticket.title?.startsWith(previousDepartment.name)) {
           updatePayload.title = department.name + ticket.title.slice(previousDepartment.name.length)

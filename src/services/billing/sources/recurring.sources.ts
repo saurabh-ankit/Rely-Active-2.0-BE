@@ -2,7 +2,7 @@ import { Op } from 'sequelize'
 import { ServiceType } from '../../../enums/billing.enum.js'
 import { FnbSubscriptionStatus } from '../../../enums/fnb.enum.js'
 import { SubscriptionStatus } from '../../../enums/packageSubscription.enum.js'
-import { ResidentType } from '../../../enums/resident.enum.js'
+import { ResidentStatus, ResidentType } from '../../../enums/resident.enum.js'
 import {
   FnbGlobalPackage,
   FnbPropertyPackage,
@@ -62,7 +62,7 @@ export const rentSource: RecurringSource = {
   adjustable: false,
   async load(ctx) {
     return ctx.residents
-      .filter((r) => r.residentType === ResidentType.TENANT && r.payRentToCompany && Number(r.rentAmount) > 0)
+      .filter((r) => r.residentType === ResidentType.RENTAL && r.payRentToCompany && Number(r.rentAmount) > 0)
       .map((r) => ({
         sourceId: r.id,
         residentId: r.id,
@@ -71,6 +71,35 @@ export const rentSource: RecurringSource = {
         activeFrom: toDay(r.moveInDate),
         activeTo: toDay(r.moveOutDate) ?? (r.isResiding ? null : localDay(r.updatedAt)),
       }))
+  },
+}
+
+/**
+ * Short stay: the daily rate for each day of the stay, charged to the resident. A complimentary stay
+ * (no rate) has no line. The stay ends on its planned end date, or the day they were marked moved out
+ * if that came first.
+ */
+export const shortStaySource: RecurringSource = {
+  serviceType: ServiceType.SHORT_STAY,
+  // An early checkout (or a changed rate) is reconciled on the next monthly bill.
+  adjustable: true,
+  async load(ctx) {
+    return ctx.residents
+      .filter((r) => r.residentType === ResidentType.SHORT_STAY && Number(r.dailyRate) > 0)
+      .map((r) => {
+        const planned = toDay(r.moveOutDate)
+        const left = r.status === ResidentStatus.MOVED_OUT ? localDay(r.updatedAt) : null
+        const activeTo = planned && left ? (left < planned ? left : planned) : (planned ?? left)
+        return {
+          sourceId: r.id,
+          residentId: r.id,
+          name: `Short stay – ${residentName(r)}`,
+          monthlyPrice: 0,
+          dailyPrice: Number(r.dailyRate),
+          activeFrom: toDay(r.moveInDate) ?? localDay(r.createdAt),
+          activeTo,
+        }
+      })
   },
 }
 
@@ -146,4 +175,4 @@ export const foodPackageSource: RecurringSource = {
   },
 }
 
-export const RECURRING_SOURCES: RecurringSource[] = [rentSource, carePackageSource, foodPackageSource]
+export const RECURRING_SOURCES: RecurringSource[] = [rentSource, shortStaySource, carePackageSource, foodPackageSource]

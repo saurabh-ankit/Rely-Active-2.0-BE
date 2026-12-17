@@ -26,6 +26,7 @@ import {
 import { gateRaisedByIncludes, raisedByOf } from '../../services/gateApproval.service.js'
 import { AppointmentStatus } from '../../enums/appointment.enum.js'
 import { TicketStatus } from '../../enums/ticket.enum.js'
+import { flowOf, TICKET_FLOWS } from '../../utils/departmentFlow.util.js'
 
 /**
  * Which activity view an employee gets on their profile, derived from their
@@ -33,7 +34,6 @@ import { TicketStatus } from '../../enums/ticket.enum.js'
  */
 export type ActivityKind = 'tickets' | 'gate' | 'fnb' | 'medical-care' | 'medical-doctor' | 'none'
 
-const TICKET_DEPARTMENTS = ['RNM', 'CON']
 // Ticket stages mirror the admin Tickets page tabs:
 //   In Progress — assigned (still OPEN until "Start Work"), started or on hold
 //   Completed   — RESOLVED by staff, waiting for admin verification
@@ -126,7 +126,7 @@ async function resolveKind(userId: string, locId: string | null) {
   const locations = await UserLocation.findAll({
     where: { userId, isDeleted: false },
     include: [
-      { model: Department, as: 'department', attributes: ['id', 'code', 'name'] },
+      { model: Department, as: 'department', attributes: ['id', 'code', 'name', 'flowCode'] },
       { model: Role, as: 'role', attributes: ['id', 'code', 'name'] },
     ],
   })
@@ -136,14 +136,15 @@ async function resolveKind(userId: string, locId: string | null) {
     locations[0]
 
   const departmentCode = primary?.department?.code ?? null
+  const flow = flowOf(primary?.department)
   const roleCodes = locations.map((l) => l.role?.code).filter((c): c is string => !!c)
 
   let kind: ActivityKind = 'none'
   if (roleCodes.includes('DOCTOR')) kind = 'medical-doctor'
-  else if (departmentCode && TICKET_DEPARTMENTS.includes(departmentCode)) kind = 'tickets'
-  else if (departmentCode === 'SEC') kind = 'gate'
-  else if (departmentCode === 'FNB') kind = 'fnb'
-  else if (departmentCode === 'MED') kind = 'medical-care'
+  else if (flow && TICKET_FLOWS.includes(flow)) kind = 'tickets'
+  else if (flow === 'SEC') kind = 'gate'
+  else if (flow === 'FNB') kind = 'fnb'
+  else if (flow === 'MED') kind = 'medical-care'
 
   return { kind, departmentCode, departmentName: primary?.department?.name ?? null }
 }

@@ -17,13 +17,12 @@ export async function seedRbacData() {
       description: 'Platform-level administrator with full system access',
       isSystem: true,
     },
-    { name: 'Property Admin', code: 'ADMIN', description: 'Property-level administrator', isSystem: true },
+    { name: 'Admin', code: 'ADMIN', description: 'Property-level administrator', isSystem: true },
     { name: 'Department Manager', code: 'MANAGER', description: 'Department-level manager', isSystem: true },
     { name: 'Operational Staff', code: 'EMPLOYEE', description: 'Operational staff member', isSystem: true },
     { name: 'Doctor', code: 'DOCTOR', description: 'Medical practitioner', isSystem: true },
     { name: 'Nurse', code: 'NURSE', description: 'Nursing staff member', isSystem: true },
     { name: 'Caregiver', code: 'CAREGIVER', description: 'Assigned resident caregiver', isSystem: true },
-    { name: 'Vendor', code: 'VENDOR', description: 'External contractor', isSystem: true },
   ]
 
   // Remove obsolete Resident role if present
@@ -120,6 +119,7 @@ export async function seedRbacData() {
     { code: 'SEC', name: 'Gate & Security', description: 'Security guards & entry control' },
     { code: 'HK', name: 'Housekeeping', description: 'Cleaning & facilities upkeep' },
     { code: 'ATT', name: 'Attendance', description: 'Dine-in and event attendance' },
+    { code: 'AMN', name: 'Amenities', description: 'Amenity booking check-in' },
     { code: 'MED', name: 'Medical', description: 'Medical & Healthcare Services' },
   ]
 
@@ -162,6 +162,9 @@ export async function seedRbacData() {
 
     // Attendance (ATT)
     { departmentCode: 'ATT', code: 'ATT_OPS', name: 'Attendance Operations', description: 'Attendance Operations' },
+
+    // Amenities (AMN)
+    { departmentCode: 'AMN', code: 'AMN_OPS', name: 'Amenity Operations', description: 'Amenity booking check-in' },
 
     // Medical (MED)
     { departmentCode: 'MED', code: 'MED_INHOUSE', name: 'Inhouse', description: 'In-house Medical Staff' },

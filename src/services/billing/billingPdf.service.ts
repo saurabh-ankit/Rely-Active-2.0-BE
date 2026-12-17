@@ -22,6 +22,7 @@ const SIGNATURE = '__ACCOUNTANT_SIGNATURE__'
 
 const SECTION_LABEL: Record<ServiceType, string> = {
   [ServiceType.RENT]: 'Rent',
+  [ServiceType.SHORT_STAY]: 'Short Stay',
   [ServiceType.CARE_PACKAGE]: 'Care Package',
   [ServiceType.FOOD_PACKAGE]: 'Food Package',
   [ServiceType.FOOD_ORDER]: 'Food Orders',

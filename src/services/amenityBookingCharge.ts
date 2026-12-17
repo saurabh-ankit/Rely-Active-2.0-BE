@@ -14,6 +14,8 @@ export function bookingChargeFor(propertyAmenity: PropertyAmenity): number | nul
  * Returns why it can't be cancelled (the slot has started, or it's already invoiced), or null.
  */
 export async function bookingCancelBlockedReason(booking: AmenitySlotBooking): Promise<string | null> {
+  // Checked in by Amenities Staff: the booking has been used.
+  if (booking.arrivedAt) return 'The resident has already arrived for this booking, so it can no longer be cancelled'
   if (!(Number(booking.chargeAmount) > 0)) return null
   if (isPastSlot(booking.date, booking.startMinutes)) {
     return 'A paid booking can only be cancelled before the slot starts'

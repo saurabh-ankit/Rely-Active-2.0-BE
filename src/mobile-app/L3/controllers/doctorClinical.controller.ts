@@ -117,6 +117,10 @@ async function loadResidentWithUnit(residentId: string): Promise<Resident | null
 /**
  * Allow access if admin, on care team, or has a doctor appointment for this resident.
  */
+/** Times of day a course is taken at; a medicine counts as paused when every one of them is. */
+const selectedTimeOfDays = (timings: Array<{ selected?: boolean; timeOfDay: string }> | null | undefined): string[] =>
+  (timings ?? []).filter((t) => t.selected).map((t) => t.timeOfDay)
+
 export async function assertDoctorClinicalAccess(
   req: AuthenticatedRequest,
   residentId: string,
@@ -250,9 +254,12 @@ export async function getResidentClinical(req: AuthenticatedRequest, res: Respon
         ...chart,
         medications: chart.medications.map((m) => ({
           ...m,
-          availability: medicationAvailability(availability, 'MEDICATION', m),
+          availability: medicationAvailability(availability, 'MEDICATION', m, undefined, selectedTimeOfDays(m.timings)),
         })),
-        insulin: chart.insulin.map((m) => ({ ...m, availability: medicationAvailability(availability, 'INSULIN', m) })),
+        insulin: chart.insulin.map((m) => ({
+          ...m,
+          availability: medicationAvailability(availability, 'INSULIN', m, undefined, selectedTimeOfDays(m.timings)),
+        })),
       },
     })
   } catch (err) {

@@ -9,11 +9,12 @@ import { bookingRangeView, formatTimeLabel } from './amenityBooking.service.js'
  * Amenity booking history for one property: every slot booking across dates, for all
  * amenities or one. Filtering, counting and paging happen in SQL.
  *
- * Status shown = stored status + date: a BOOKED booking whose last day is before today is
- * "COMPLETED", otherwise "UPCOMING"; CANCELLED stays cancelled.
+ * Status shown = stored status + date + arrival: a BOOKED booking Amenities Staff checked in is
+ * "ARRIVED"; otherwise one whose last day is before today is "COMPLETED", else "UPCOMING";
+ * CANCELLED stays cancelled.
  */
 
-export const HISTORY_STATUSES = ['UPCOMING', 'COMPLETED', 'CANCELLED'] as const
+export const HISTORY_STATUSES = ['UPCOMING', 'ARRIVED', 'COMPLETED', 'CANCELLED'] as const
 export type HistoryStatus = (typeof HISTORY_STATUSES)[number]
 
 export interface BookingHistoryParams {
@@ -57,6 +58,12 @@ export interface BookingHistoryRow {
   createdAt: string
   cancelledAt: string | null
   cancelledBy: string | null
+  /** Number the resident reads out at the amenity. */
+  bookingRef: string | null
+  /** Checked in by Amenities Staff. */
+  arrivedAt: string | null
+  arrivedBy: string | null
+  arrivalMethod: 'QR' | 'MANUAL' | null
 }
 
 export interface BookingHistoryResult {
@@ -65,7 +72,14 @@ export interface BookingHistoryResult {
   page: number
   pageSize: number
   /** Counts for the date range, amenity and search (the status filter left out). */
-  summary: { total: number; upcoming: number; completed: number; cancelled: number; charges: number }
+  summary: {
+    total: number
+    upcoming: number
+    arrived: number
+    completed: number
+    cancelled: number
+    charges: number
+  }
 }
 
 type Row = Record<string, any> // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -73,8 +87,9 @@ type Row = Record<string, any> // eslint-disable-line @typescript-eslint/no-expl
 const LAST_DAY = 'COALESCE(b.endDate, b.date)'
 
 const STATUS_SQL: Record<HistoryStatus, string> = {
-  UPCOMING: `b.status = 'BOOKED' AND ${LAST_DAY} >= :today`,
-  COMPLETED: `b.status = 'BOOKED' AND ${LAST_DAY} < :today`,
+  UPCOMING: `b.status = 'BOOKED' AND b.arrivedAt IS NULL AND ${LAST_DAY} >= :today`,
+  ARRIVED: `b.status = 'BOOKED' AND b.arrivedAt IS NOT NULL`,
+  COMPLETED: `b.status = 'BOOKED' AND b.arrivedAt IS NULL AND ${LAST_DAY} < :today`,
   CANCELLED: `b.status = 'CANCELLED'`,
 }
 
@@ -105,7 +120,7 @@ const timeLabelOf = (r: Row, unit: AmenityBookingUnitType): string => {
 }
 
 const statusOf = (r: Row, today: string): HistoryStatus =>
-  r.status === 'CANCELLED' ? 'CANCELLED' : ymd(r.lastDate) < today ? 'COMPLETED' : 'UPCOMING'
+  r.status === 'CANCELLED' ? 'CANCELLED' : r.arrivedAt ? 'ARRIVED' : ymd(r.lastDate) < today ? 'COMPLETED' : 'UPCOMING'
 
 export async function getAmenityBookingHistory(params: BookingHistoryParams): Promise<BookingHistoryResult> {
   const today = todayYmdLocal()
@@ -122,6 +137,7 @@ export async function getAmenityBookingHistory(params: BookingHistoryParams): Pr
       CONCAT_WS(' ', r.firstName, r.lastName) LIKE :search
       OR CONCAT_WS(' ', fm.firstName, fm.lastName) LIKE :search
       OR pu.unit_number LIKE :search
+      OR b.bookingRef LIKE :search
     )`)
   }
   const where = `WHERE ${conditions.join(' AND ')}`
@@ -143,6 +159,7 @@ export async function getAmenityBookingHistory(params: BookingHistoryParams): Pr
     select(
       `SELECT COUNT(*) AS total,
               SUM(${STATUS_SQL.UPCOMING}) AS upcoming,
+              SUM(${STATUS_SQL.ARRIVED}) AS arrived,
               SUM(${STATUS_SQL.COMPLETED}) AS completed,
               SUM(${STATUS_SQL.CANCELLED}) AS cancelled,
               COALESCE(SUM(CASE WHEN b.status = 'BOOKED' THEN b.chargeAmount END), 0) AS charges
@@ -152,7 +169,7 @@ export async function getAmenityBookingHistory(params: BookingHistoryParams): Pr
     select(
       `SELECT b.id, b.date, b.endDate, ${LAST_DAY} AS lastDate, b.startMinutes, b.endMinutes, b.unitCount,
               b.unitPrice, b.chargeAmount, b.notes, b.status, b.createdAt, b.updatedAt, b.createdBy, b.updatedBy,
-              b.familyMemberId,
+              b.familyMemberId, b.bookingRef, b.arrivedAt, b.arrivalMethod,
               c.bookingUnit, c.durationMin, c.checkOutMinutes,
               a.id AS amenityId, a.name AS amenityName,
               r.firstName AS rFirst, r.lastName AS rLast,
@@ -160,12 +177,15 @@ export async function getAmenityBookingHistory(params: BookingHistoryParams): Pr
               pu.unit_number AS unitNumber, pb.block_name AS blockName, pb.is_virtual AS blockVirtual,
               pf.floor_name AS floorName, pf.floor_number AS floorNumber, pf.is_virtual AS floorVirtual,
               cu.firstName AS byFirst, cu.lastName AS byLast, cuu.username AS byUsername,
-              xu.firstName AS xFirst, xu.lastName AS xLast, xuu.username AS xUsername
+              xu.firstName AS xFirst, xu.lastName AS xLast, xuu.username AS xUsername,
+              au.firstName AS aFirst, au.lastName AS aLast, auu.username AS aUsername
        ${FROM_SQL}
        LEFT JOIN user_details cu ON cu.userId = b.createdBy
        LEFT JOIN users cuu ON cuu.id = b.createdBy
        LEFT JOIN user_details xu ON xu.userId = b.updatedBy
        LEFT JOIN users xuu ON xuu.id = b.updatedBy
+       LEFT JOIN user_details au ON au.userId = b.arrivedBy
+       LEFT JOIN users auu ON auu.id = b.arrivedBy
        ${where}${statusWhere}
        ORDER BY b.date DESC, b.startMinutes DESC, b.createdAt DESC
        LIMIT :limit OFFSET :offset`,
@@ -230,6 +250,10 @@ export async function getAmenityBookingHistory(params: BookingHistoryParams): Pr
               ? staff(r.xFirst, r.xLast, r.xUsername) || 'Staff'
               : 'Resident app'
             : null,
+        bookingRef: r.bookingRef || null,
+        arrivedAt: r.arrivedAt ? (r.arrivedAt instanceof Date ? r.arrivedAt.toISOString() : String(r.arrivedAt)) : null,
+        arrivedBy: r.arrivedAt ? staff(r.aFirst, r.aLast, r.aUsername) || 'Staff' : null,
+        arrivalMethod: r.arrivalMethod || null,
       }
     }),
     total: Number(countRows[0]?.total ?? 0),
@@ -238,6 +262,7 @@ export async function getAmenityBookingHistory(params: BookingHistoryParams): Pr
     summary: {
       total: Number(s.total ?? 0),
       upcoming: Number(s.upcoming ?? 0),
+      arrived: Number(s.arrived ?? 0),
       completed: Number(s.completed ?? 0),
       cancelled: Number(s.cancelled ?? 0),
       charges: Number(s.charges ?? 0),

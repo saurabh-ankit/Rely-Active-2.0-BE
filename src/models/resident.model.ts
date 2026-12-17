@@ -35,6 +35,8 @@ export interface ResidentAttributes extends BaseAttributes {
   moveOutDate?: Date | string | null
   rentAmount?: number | null
   payRentToCompany?: boolean
+  /** Per-day charge of a short stay; null or 0 for a complimentary stay. */
+  dailyRate?: number | null
   careLevel?: CareLevel | null
   status: ResidentStatus
   /** True from the moment a hospitalization note is submitted until the resident returns. */
@@ -66,6 +68,7 @@ export type ResidentCreationAttributes = Optional<
   | 'moveOutDate'
   | 'rentAmount'
   | 'payRentToCompany'
+  | 'dailyRate'
   | 'careLevel'
   | 'status'
   | 'isHospitalized'
@@ -109,6 +112,7 @@ export class Resident extends BaseModel<ResidentAttributes, ResidentCreationAttr
   declare moveOutDate: Date | string | null
   declare rentAmount: number | null
   declare payRentToCompany: boolean
+  declare dailyRate: number | null
   declare careLevel: CareLevel | null
   declare status: ResidentStatus
   declare isHospitalized: boolean
@@ -140,7 +144,7 @@ Resident.init(
       comment: 'FK -> packages.id',
     },
     residentType: {
-      type: DataTypes.ENUM('OWNER', 'TENANT'),
+      type: DataTypes.ENUM('RIGHT_TO_LIVE', 'RENTAL', 'SHORT_STAY'),
       allowNull: false,
     },
     ownershipType: {
@@ -214,6 +218,10 @@ Resident.init(
       type: DataTypes.BOOLEAN,
       allowNull: false,
       defaultValue: false,
+    },
+    dailyRate: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
     },
     careLevel: {
       type: DataTypes.ENUM('STABLE', 'MODERATE', 'CRITICAL'),

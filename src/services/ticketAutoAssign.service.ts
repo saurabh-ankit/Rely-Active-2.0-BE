@@ -24,6 +24,7 @@ import {
   publishTicketNotificationSafe,
 } from './notifications/ticketNotification.service.js'
 import type { NotificationActorInput } from './notifications/notificationAudience.service.js'
+import { sameFlowDepartmentIds } from '../utils/departmentFlow.util.js'
 
 /**
  * Ticket auto-assign (docs/ticket-auto-assign.md).
@@ -151,16 +152,17 @@ export interface AutoAssignCandidate {
 
 /**
  * Staff who can take the ticket now, best first:
- * Operational Staff or an Other role at the property, in the ticket's department (its job category first), on shift
+ * Operational Staff at the property, in the ticket's department or one created in its flow (its job category first), on shift
  * now; ordered by TAT load, then open tickets, then whoever was assigned least recently.
  */
 export async function rankCandidates(ticket: Ticket, excludeUserIds: string[] = []): Promise<AutoAssignCandidate[]> {
   if (!ticket.departmentId) return []
+  const departmentIds = await sameFlowDepartmentIds(ticket.departmentId)
 
   const postings = await UserLocation.findAll({
-    where: { locId: ticket.locId, departmentId: ticket.departmentId, isActive: true, isDeleted: false },
+    where: { locId: ticket.locId, departmentId: { [Op.in]: departmentIds }, isActive: true, isDeleted: false },
     attributes: ['userId', 'jobCategoryId'],
-    // Operational Staff and named Other roles (e.g. a Driver in Concierge).
+    // Operational Staff, named or not (e.g. a Driver in Concierge).
     include: [
       {
         model: Role,
@@ -183,7 +185,7 @@ export async function rankCandidates(ticket: Ticket, excludeUserIds: string[] = 
   // The job category's staff when there are any on shift, otherwise the whole department.
   const pools = inJobCategory.size > 0 ? [inJobCategory, inDepartment] : [inDepartment]
 
-  const shifts = await getShiftInfoForEmployees([...inDepartment], ticket.locId, ticket.departmentId)
+  const shifts = await getShiftInfoForEmployees([...inDepartment], ticket.locId, departmentIds)
 
   for (const pool of pools) {
     const onShift = [...pool].filter((id) => shifts[id]?.isOnShift)

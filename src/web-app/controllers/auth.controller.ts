@@ -17,6 +17,7 @@ import {
 } from '../../services/crmIntegration.service.js'
 import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
 import type { LoginInput } from '../../validations/login.validation.js'
+import { flowOf } from '../../utils/departmentFlow.util.js'
 
 const USER_AUTH_INCLUDE = [
   { model: UserDetail, as: 'profile' },
@@ -123,6 +124,7 @@ async function buildUserAuthData(
             id: primaryDept.id,
             name: primaryDept.name,
             code: primaryDept.code,
+            flowCode: flowOf(primaryDept),
           }
         : null,
       role: primaryRole

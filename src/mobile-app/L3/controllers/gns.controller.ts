@@ -504,7 +504,7 @@ export const getPropertyUnits = async (req: Request, res: Response) => {
               as: 'units',
               where: {
                 isDeleted: false,
-                occupancyStatus: { [Op.in]: ['OWNER_OCCUPIED', 'TENANT_OCCUPIED'] },
+                occupancyStatus: { [Op.in]: ['OWNER_OCCUPIED', 'TENANT_OCCUPIED', 'SHORT_STAY_OCCUPIED'] },
               },
               required: false,
             },

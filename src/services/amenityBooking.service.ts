@@ -1,4 +1,4 @@
-import { Op, type Transaction, type WhereOptions } from 'sequelize'
+import { Op, UniqueConstraintError, type Transaction, type WhereOptions } from 'sequelize'
 import { HttpError } from '../middlewares/error/http-error.js'
 import {
   AmenitySlotBlock,
@@ -19,6 +19,7 @@ import {
 } from '../utils/amenitySlot.util.js'
 import { addDaysYmd, parseTimeToMinutes } from '../utils/roster.util.js'
 import { bookingChargeFor } from './amenityBookingCharge.js'
+import { newBookingRef, newQrToken, qrPayloadOf } from '../utils/amenityBookingCode.util.js'
 
 const MINUTES_PER_DAY = 24 * 60
 /** Longest day / stay booking, in days or nights. */
@@ -290,25 +291,42 @@ export async function createAmenityBooking(params: {
   await assertRangeAvailable(config, range, holder, transaction)
 
   const unitPrice = bookingChargeFor(propertyAmenity)
-  return AmenitySlotBooking.create(
-    {
-      slotConfigId: config.id,
-      date: range.date,
-      endDate: range.endDate,
-      startMinutes: range.startMinutes,
-      endMinutes: range.endMinutes,
-      unitCount: range.unitCount,
-      unitPrice,
-      chargeAmount: unitPrice === null ? null : Math.round(unitPrice * range.unitCount * 100) / 100,
-      residentId: holder.familyMemberId ? null : holder.residentId,
-      familyMemberId: holder.familyMemberId,
-      status: AmenityBookingStatus.BOOKED,
-      notes: notes?.trim() || null,
-      createdBy: userId,
-      updatedBy: userId,
-    },
-    { transaction },
-  )
+  // Each booking gets a number to read out and a QR code (amenityBookingCode.util). Numbers are short,
+  // so a clash is possible but rare: try again with a new one.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await insertBooking(newBookingRef())
+    } catch (err) {
+      const clash =
+        err instanceof UniqueConstraintError &&
+        err.errors.some((e) => e.path === 'bookingRef' || String(e.message).includes('booking_ref'))
+      if (!clash || attempt >= 5) throw err
+    }
+  }
+
+  async function insertBooking(bookingRef: string): Promise<AmenitySlotBooking> {
+    return AmenitySlotBooking.create(
+      {
+        bookingRef,
+        qrToken: newQrToken(),
+        slotConfigId: config.id,
+        date: range.date,
+        endDate: range.endDate,
+        startMinutes: range.startMinutes,
+        endMinutes: range.endMinutes,
+        unitCount: range.unitCount,
+        unitPrice,
+        chargeAmount: unitPrice === null ? null : Math.round(unitPrice * range.unitCount * 100) / 100,
+        residentId: holder.familyMemberId ? null : holder.residentId,
+        familyMemberId: holder.familyMemberId,
+        status: AmenityBookingStatus.BOOKED,
+        notes: notes?.trim() || null,
+        createdBy: userId,
+        updatedBy: userId,
+      },
+      { transaction },
+    )
+  }
 }
 
 /** Booking fields shared by the web and mobile booking responses. */
@@ -333,6 +351,18 @@ export const bookingRangeView = (
     chargeAmount: booking.chargeAmount != null ? Number(booking.chargeAmount) : null,
   }
 }
+
+/** A booking's number, QR code and arrival, for every booking response (resident app, web, staff app). */
+export const bookingCodesView = (
+  booking: Pick<AmenitySlotBookingAttributes, 'bookingRef' | 'qrToken' | 'arrivedAt' | 'arrivalMethod'>,
+) => ({
+  bookingRef: booking.bookingRef ?? null,
+  /** Text to encode in the booking's QR code. */
+  qrCode: qrPayloadOf(booking.qrToken),
+  arrived: !!booking.arrivedAt,
+  arrivedAt: booking.arrivedAt ?? null,
+  arrivalMethod: booking.arrivalMethod ?? null,
+})
 
 // ── Setup from the property's amenity settings ──────────────────────────────
 

@@ -40,6 +40,8 @@ export enum BillingMode {
 
 export enum ServiceType {
   RENT = 'RENT',
+  /** A short-stay resident's per-day charge for the stay itself. */
+  SHORT_STAY = 'SHORT_STAY',
   CARE_PACKAGE = 'CARE_PACKAGE',
   FOOD_PACKAGE = 'FOOD_PACKAGE',
   FOOD_ORDER = 'FOOD_ORDER',
@@ -59,7 +61,12 @@ export enum ServiceType {
 }
 
 /** Billed per period (in advance for MONTHLY, prorated for CUSTOM). */
-export const RECURRING_SERVICE_TYPES = [ServiceType.RENT, ServiceType.CARE_PACKAGE, ServiceType.FOOD_PACKAGE] as const
+export const RECURRING_SERVICE_TYPES = [
+  ServiceType.RENT,
+  ServiceType.SHORT_STAY,
+  ServiceType.CARE_PACKAGE,
+  ServiceType.FOOD_PACKAGE,
+] as const
 
 /** Billed once per source record, by service date. */
 export const USAGE_SERVICE_TYPES = [

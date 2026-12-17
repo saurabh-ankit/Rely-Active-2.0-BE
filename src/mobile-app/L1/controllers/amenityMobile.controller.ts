@@ -30,6 +30,7 @@ import {
   bookedMessage,
   type BookingHolder,
   bookingRangeView,
+  bookingCodesView,
   createAmenityBooking,
   familyMemberIdsOf,
   formatTimeLabel,
@@ -498,6 +499,7 @@ export const createResidentAmenityBooking = async (req: AuthenticatedRequest, re
           familyMemberId: booking.familyMemberId,
           notes: booking.notes,
           ...bookingRangeView(booking, config),
+          ...bookingCodesView(booking),
         },
       },
     })
@@ -702,6 +704,7 @@ export const listResidentAmenityBookings = async (req: AuthenticatedRequest, res
         status: booking.status,
         notes: booking.notes,
         ...bookingRangeView(booking, config),
+        ...bookingCodesView(booking),
         endMinutes,
         endLabel: formatTimeLabel(endMinutes),
         createdAt: booking.createdAt,

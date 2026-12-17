@@ -9,6 +9,7 @@ import notificationRouter from '../../../web-app/routes/notification.routes.js'
 import feedbackStaffRouter, { advertisementStaffRouter } from './feedbackStaff.routes.js'
 import housekeepingRouter from './housekeeping.routes.js'
 import eventsRouter from './events.routes.js'
+import amenityStaffRouter from './amenityStaff.routes.js'
 
 export const l3MobileRouter = Router()
 
@@ -38,6 +39,9 @@ l3MobileRouter.use('/gate', gnsRouter)
 
 // ── Event staff: the active property's events (/api/v1/mobile/l3/events) ──
 l3MobileRouter.use('/events', eventsRouter)
+
+// ── Amenities staff: assigned amenities and booking check-in (/api/v1/mobile/l3/amenities) ──
+l3MobileRouter.use('/amenities', amenityStaffRouter)
 
 // Medical / Nurse Care Tasks (/api/v1/mobile/l3/medical)
 l3MobileRouter.use('/medical', medicalRouter)

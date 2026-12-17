@@ -6,13 +6,15 @@ export interface DepartmentAttributes extends BaseAttributes {
   locationId?: string | null
   name: string
   code: string
+  /** The flow (L3 screens, web module) this department works in, e.g. HK or RNM. */
+  flowCode?: string | null
   description?: string | null
   isActive?: boolean
 }
 
 export type DepartmentCreationAttributes = Optional<
   DepartmentAttributes,
-  'id' | 'locationId' | 'description' | 'isActive' | 'createdBy' | 'updatedBy' | 'createdAt' | 'updatedAt'
+  'id' | 'locationId' | 'flowCode' | 'description' | 'isActive' | 'createdBy' | 'updatedBy' | 'createdAt' | 'updatedAt'
 >
 
 export class Department
@@ -22,6 +24,7 @@ export class Department
   declare locationId: string | null
   declare name: string
   declare code: string
+  declare flowCode: string | null
   declare description: string | null
   declare isActive: boolean
 }
@@ -40,6 +43,10 @@ Department.init(
     code: {
       type: DataTypes.STRING(50),
       allowNull: false,
+    },
+    flowCode: {
+      type: DataTypes.STRING(20),
+      allowNull: true,
     },
     description: {
       type: DataTypes.STRING(500),

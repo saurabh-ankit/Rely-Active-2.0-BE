@@ -7,6 +7,14 @@ export const AmenityBookingStatus = {
   CANCELLED: 'CANCELLED',
 } as const
 
+/** How an arrival was confirmed: scanning the booking's QR code, or typing its number. */
+export const AmenityArrivalMethod = {
+  QR: 'QR',
+  MANUAL: 'MANUAL',
+} as const
+
+export type AmenityArrivalMethodType = (typeof AmenityArrivalMethod)[keyof typeof AmenityArrivalMethod]
+
 export type AmenityBookingStatusType = (typeof AmenityBookingStatus)[keyof typeof AmenityBookingStatus]
 
 export interface AmenitySlotBookingAttributes extends BaseAttributes {
@@ -25,6 +33,14 @@ export interface AmenitySlotBookingAttributes extends BaseAttributes {
   /** The family member it was booked for; null when booked for the resident. Exactly one is set. */
   familyMemberId?: string | null
   status: AmenityBookingStatusType
+  /** Number the resident reads out at the amenity, e.g. AMN-261216-4K7Q. */
+  bookingRef?: string | null
+  /** Secret in the booking's QR code. */
+  qrToken?: string | null
+  /** Set when Amenities Staff confirm the resident arrived (status stays BOOKED). */
+  arrivedAt?: Date | null
+  arrivedBy?: string | null
+  arrivalMethod?: AmenityArrivalMethodType | null
   /** The amenity's price when booked (null or 0 when free); billed on the flat's invoice. */
   chargeAmount?: number | null
   notes?: string | null
@@ -41,6 +57,11 @@ export type AmenitySlotBookingCreationAttributes = Optional<
   | 'unitPrice'
   | 'familyMemberId'
   | 'status'
+  | 'bookingRef'
+  | 'qrToken'
+  | 'arrivedAt'
+  | 'arrivedBy'
+  | 'arrivalMethod'
   | 'chargeAmount'
   | 'notes'
   | 'isActive'
@@ -65,6 +86,11 @@ export class AmenitySlotBooking
   declare residentId: string | null
   declare familyMemberId: string | null
   declare status: AmenityBookingStatusType
+  declare bookingRef: string | null
+  declare qrToken: string | null
+  declare arrivedAt: Date | null
+  declare arrivedBy: string | null
+  declare arrivalMethod: AmenityArrivalMethodType | null
   declare chargeAmount: number | null
   declare notes: string | null
   declare isActive: boolean
@@ -114,6 +140,28 @@ AmenitySlotBooking.init(
       type: DataTypes.ENUM(...Object.values(AmenityBookingStatus)),
       allowNull: false,
       defaultValue: AmenityBookingStatus.BOOKED,
+    },
+    bookingRef: {
+      type: DataTypes.STRING(20),
+      allowNull: true,
+      unique: 'amenity_slot_bookings_booking_ref_unique',
+    },
+    qrToken: {
+      type: DataTypes.STRING(64),
+      allowNull: true,
+      unique: 'amenity_slot_bookings_qr_token_unique',
+    },
+    arrivedAt: {
+      type: DataTypes.DATE,
+      allowNull: true,
+    },
+    arrivedBy: {
+      type: DataTypes.UUID,
+      allowNull: true,
+    },
+    arrivalMethod: {
+      type: DataTypes.ENUM(...Object.values(AmenityArrivalMethod)),
+      allowNull: true,
     },
     chargeAmount: {
       type: DataTypes.DECIMAL(10, 2),

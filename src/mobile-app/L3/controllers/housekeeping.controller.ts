@@ -39,8 +39,7 @@ import type {
   HousekeepingTasksQuery,
 } from '../../../validations/housekeeping.validation.js'
 import { activePropertyOf } from '../../../utils/staffLocation.util.js'
-
-export const HK_DEPARTMENT_CODES = ['HK', 'HOUSEKEEPING'] as const
+import { flowOf, flowWhere } from '../../../utils/departmentFlow.util.js'
 
 const WEEK_DAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'] as const
 
@@ -132,15 +131,8 @@ export async function requireHousekeepingStaff(req: Request, res: Response, next
         {
           model: Department,
           as: 'department',
-          where: {
-            [Op.or]: [
-              { code: { [Op.in]: [...HK_DEPARTMENT_CODES] } },
-              { name: { [Op.like]: '%housekeeping%' } },
-              { name: { [Op.like]: '%Housekeeping%' } },
-              { name: { [Op.like]: '%cleaning%' } },
-              { name: { [Op.like]: '%Cleaning%' } },
-            ],
-          },
+          // Housekeeping and every department created in the Housekeeping flow.
+          where: flowWhere('HK'),
           required: true,
         },
         {
@@ -208,7 +200,7 @@ function assignmentInclude() {
       as: 'userLocation',
       attributes: ['id', 'departmentId'],
       required: false,
-      include: [{ model: Department, as: 'department', attributes: ['code', 'name'] }],
+      include: [{ model: Department, as: 'department', attributes: ['code', 'name', 'flowCode'] }],
     },
     {
       model: ShiftArea,
@@ -519,15 +511,15 @@ async function ensureEmployeeShiftDates(
 /** A shift for all of the person's roles, or one limited to a Housekeeping role. */
 function isHousekeepingShift(assignment: unknown): boolean {
   const a = assignment as
-    | { userLocationId?: string | null; userLocation?: { department?: { code?: string; name?: string } | null } | null }
+    | {
+        userLocationId?: string | null
+        userLocation?: { department?: { code?: string; name?: string; flowCode?: string | null } | null } | null
+      }
     | null
     | undefined
   if (!a?.userLocationId) return true
   const dept = a.userLocation?.department
-  return (
-    HK_DEPARTMENT_CODES.includes((dept?.code || '').toUpperCase() as (typeof HK_DEPARTMENT_CODES)[number]) ||
-    /housekeeping|cleaning/i.test(dept?.name || '')
-  )
+  return flowOf(dept) === 'HK'
 }
 
 async function loadTasksForRange(

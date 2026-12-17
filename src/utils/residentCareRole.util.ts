@@ -3,7 +3,8 @@ import { JobCategory, Role, UserLocation } from '../models/index.js'
 /** Care role of staff who look after a fixed set of residents (their care team). */
 export type ResidentCareRole = 'NURSE' | 'DOCTOR' | 'CAREGIVER'
 
-const isInhouseCategory = (jc?: { code?: string | null; name?: string | null } | null) => {
+/** An in-house doctor's job category (MED_INHOUSE, or a name like "In-house"). */
+export const isInhouseCategory = (jc?: { code?: string | null; name?: string | null } | null) => {
   const code = (jc?.code || '').toUpperCase()
   const name = (jc?.name || '').toLowerCase()
   return code === 'MED_INHOUSE' || name.includes('inhouse') || name.includes('in-house') || name.includes('in house')
