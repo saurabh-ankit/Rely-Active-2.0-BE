@@ -36,6 +36,7 @@ import feedbackFormRouter from './feedback.routes.js'
 import notificationRouter from './notification.routes.js'
 import amenityRouter from './amenity.routes.js'
 import amenitySlotRouter from './amenitySlot.routes.js'
+import medicalTicketRouter from './medicalTicket.routes.js'
 import activityCalendarRouter from './activityCalendar.routes.js'
 
 export const apiRouter = Router()
@@ -55,6 +56,7 @@ apiRouter.use('/vital-settings', vitalSettingRouter)
 apiRouter.use('/lab-test-settings', labTestSettingRouter)
 apiRouter.use('/amenities', amenityRouter)
 apiRouter.use('/location/:locationId/amenities', amenitySlotRouter)
+apiRouter.use('/location/:locationId/medical-tickets', medicalTicketRouter)
 apiRouter.use('/company', companyRouter)
 apiRouter.use('/property', propertyRouter)
 apiRouter.use('/properties', propertyRouter)
