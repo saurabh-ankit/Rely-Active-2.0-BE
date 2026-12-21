@@ -6,13 +6,18 @@ export interface UserLocationAttributes extends BaseAttributes {
   userId: string
   locId: string
   roleId?: string | null
-  /** Custom name of an Operational Staff or Admin role (e.g. "Driver"); null = the role's own name. */
+  /**
+   * Name an Operational Staff or Admin role is shown by: its designation's name (kept in step with
+   * designations.name); null = the role's own name.
+   */
   roleName?: string | null
   /**
-   * Name the role's department goes by: free text for an Admin (no departmentId), or the name of
-   * an Operational Staff role's department (its departmentId is the workflow).
+   * An Admin role's department name: the name of its designation's department (Admin rows have no
+   * departmentId, so no workflow). Older rows may hold free text.
    */
   departmentLabel?: string | null
+  /** The role's designation (job title) in its department. Required for Operational Staff and Admin. */
+  designationId?: string | null
   companyId?: string | null
   departmentId?: string | null
   jobCategoryId?: string | null
@@ -30,6 +35,7 @@ export type UserLocationCreationAttributes = Optional<
   | 'companyId'
   | 'departmentId'
   | 'jobCategoryId'
+  | 'designationId'
   | 'assignedBy'
   | 'isActive'
   | 'isDeleted'
@@ -44,6 +50,7 @@ import type { User } from './user.model.js'
 import type { Property } from './property.model.js'
 import type { Department } from './department.model.js'
 import type { JobCategory } from './jobCategory.model.js'
+import type { Designation } from './designation.model.js'
 
 export class UserLocation
   extends BaseModel<UserLocationAttributes, UserLocationCreationAttributes>
@@ -57,6 +64,7 @@ export class UserLocation
   declare companyId: string | null
   declare departmentId: string | null
   declare jobCategoryId: string | null
+  declare designationId: string | null
   declare assignedBy: string | null
   declare isActive: boolean
   declare isDeleted: boolean
@@ -66,6 +74,7 @@ export class UserLocation
   declare property?: Property | null
   declare department?: Department | null
   declare jobCategory?: JobCategory | null
+  declare designation?: Designation | null
 }
 
 UserLocation.init(
@@ -100,6 +109,10 @@ UserLocation.init(
       allowNull: true,
     },
     jobCategoryId: {
+      type: DataTypes.UUID,
+      allowNull: true,
+    },
+    designationId: {
       type: DataTypes.UUID,
       allowNull: true,
     },

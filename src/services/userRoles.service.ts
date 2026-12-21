@@ -1,6 +1,7 @@
 import { Op, type Transaction } from 'sequelize'
 import {
   Department,
+  Designation,
   JobCategory,
   Property,
   Role,
@@ -23,18 +24,19 @@ import { syncStaffAmenities } from './staffAmenity.service.js'
  *
  * Operational Staff (EMPLOYEE) can be held several times, once per workflow (flow), each in a
  * department (a standard one, or one made in Global Settings such as "Night Crew" in Housekeeping)
- * and with an optional name of its own (roleName, e.g. "Driver"). An Admin
- * (ADMIN rows have no department) can have a name and a free-text department (departmentLabel);
- * a person can hold several Admin roles, each at its own properties. A Doctor or Nurse can also
+ * and with a designation of that department (designationId; its name is copied to roleName, e.g.
+ * "Driver"). An Admin (ADMIN rows have no departmentId, so no workflow) holds a designation of any
+ * department; that department's name is copied to departmentLabel. A person can hold several Admin
+ * roles, each at its own properties. A Doctor or Nurse can also
  * be an Admin, and an Admin can also hold one Doctor or Nurse role. Every other role (super admin, medical) is held on its own.
  */
 
 export const EMPLOYEE_ROLE_CODE = 'EMPLOYEE'
 /** Roles a person can hold together. */
 export const COMBINABLE_ROLE_CODES = [EMPLOYEE_ROLE_CODE]
-/** Roles that can be given a name of their own. */
-const NAMEABLE_ROLE_CODES = [EMPLOYEE_ROLE_CODE, 'ADMIN']
-/** Roles with a free-text department name (they have no department row). */
+/** Roles that hold a designation (named by it). */
+export const DESIGNATION_ROLE_CODES = [EMPLOYEE_ROLE_CODE, 'ADMIN']
+/** Roles whose department name is kept in departmentLabel (they have no department row). */
 const DEPARTMENT_LABEL_ROLE_CODES = ['ADMIN']
 const ROLE_NAME_MAX = 100
 const DEPARTMENT_LABEL_MAX = 150
@@ -181,6 +183,13 @@ export interface RoleInput {
    */
   originalDepartmentId?: string | null
   jobCategoryId?: string | null
+  /** The role's designation: Operational Staff and Admin. */
+  designationId?: string | null
+  /**
+   * A role the form sends back unchanged because it can't be edited there (held at other properties,
+   * on a property's screen): it may stay without a designation until edited where it is shown.
+   */
+  keepDesignation?: boolean
   locIds: string[]
   /**
    * Amenities Staff (Amenities flow): the property amenities (property_amenities ids) the role looks
@@ -199,6 +208,7 @@ export interface ResolvedRole {
   /** Rows of this department (null = no department) are this role's existing rows. */
   sourceDepartmentId: string | null
   jobCategoryId: string | null
+  designationId: string | null
   locIds: string[]
   /** See RoleInput.amenityIds. */
   amenityIds?: string[]
@@ -228,6 +238,8 @@ export function readRolesInput(body: Record<string, unknown>): RoleInput[] | und
         ? { originalDepartmentId: sanitizeUuid(o.originalDepartmentId ?? o.original_department_id) }
         : {}),
       jobCategoryId: sanitizeUuid(o.jobCategoryId ?? o.job_category_id),
+      designationId: sanitizeUuid(o.designationId ?? o.designation_id),
+      ...(o.keepDesignation === true || o.keep_designation === true ? { keepDesignation: true } : {}),
       locIds: toLocIds(o.locIds ?? o.loc_ids ?? o.propertyIds ?? o.property_ids),
       ...(has('amenityIds') || has('amenity_ids') ? { amenityIds: toLocIds(o.amenityIds ?? o.amenity_ids) } : {}),
     }
@@ -238,11 +250,33 @@ export function readRolesInput(body: Record<string, unknown>): RoleInput[] | und
 
 const bad = (message: string) => new HttpError(400, message)
 
+export interface ResolveRolesOptions {
+  /**
+   * Every Operational Staff and Admin role must have a designation. Set when the roles come from the
+   * user form; left off when the server re-saves roles it read back (older rows may have none yet).
+   */
+  requireDesignation?: boolean
+  /** Designations the person holds now: these stay allowed after being deactivated. */
+  currentDesignationIds?: Iterable<string>
+}
+
 /**
- * Checks a person's full set of roles and resolves role ids, departments and job categories.
- * Throws HttpError(400) on the first problem.
+ * Checks a person's full set of roles and resolves role ids, departments, job categories and
+ * designations. Throws HttpError(400) on the first problem.
  */
-export async function resolveRoles(inputs: RoleInput[]): Promise<ResolvedRole[]> {
+export async function resolveRoles(inputs: RoleInput[], options: ResolveRolesOptions = {}): Promise<ResolvedRole[]> {
+  const kept = new Set(options.currentDesignationIds || [])
+  const designationIds = inputs.map((r) => r.designationId).filter((d): d is string => !!d)
+  const designations = designationIds.length
+    ? await Designation.findAll({
+        where: { id: { [Op.in]: designationIds } },
+        include: [{ model: Department, as: 'department', attributes: ['id', 'name', 'isActive'] }],
+      })
+    : []
+  const designationById = new Map(
+    designations.map((d) => [d.id, d as Designation & { department?: Department | null }]),
+  )
+
   if (inputs.length === 0) throw bad('Add at least one role.')
 
   const codes = Array.from(new Set(inputs.map((r) => r.roleCode.toUpperCase())))
@@ -273,30 +307,59 @@ export async function resolveRoles(inputs: RoleInput[]): Promise<ResolvedRole[]>
     const role = roleByCode.get(code)
     if (!role) throw bad(`Unknown role: ${input.roleCode}`)
 
+    // Role and department names: copied from the designation (and, for an Admin, its department).
+    // Without a designation (older rows re-saved by the server) the names already stored stay.
     let roleName: string | null = null
-    if (NAMEABLE_ROLE_CODES.includes(code)) {
-      roleName = (input.roleName || '').trim().replace(/\s+/g, ' ') || null
-      if (roleName && roleName.length > ROLE_NAME_MAX) {
-        throw bad(`Role names can be at most ${ROLE_NAME_MAX} characters.`)
-      }
-      if (roleName) {
-        const key = roleName.toLowerCase()
-        if (seenNames.has(key)) throw bad(`The role name "${roleName}" is used twice.`)
-        seenNames.add(key)
-      }
-    }
-    // Free-text department of an Admin role. Operational Staff pick a department instead
-    // (custom departments are made in Global Settings), so theirs is cleared.
     let departmentLabel: string | null = null
-    if (DEPARTMENT_LABEL_ROLE_CODES.includes(code)) {
-      departmentLabel = (input.departmentLabel || '').trim().replace(/\s+/g, ' ') || null
-      if (departmentLabel && departmentLabel.length > DEPARTMENT_LABEL_MAX) {
-        throw bad(`Department names can be at most ${DEPARTMENT_LABEL_MAX} characters.`)
+    let designationId: string | null = null
+    if (DESIGNATION_ROLE_CODES.includes(code)) {
+      roleName = (input.roleName || '').trim().replace(/\s+/g, ' ').slice(0, ROLE_NAME_MAX) || null
+      if (DEPARTMENT_LABEL_ROLE_CODES.includes(code)) {
+        departmentLabel =
+          (input.departmentLabel || '').trim().replace(/\s+/g, ' ').slice(0, DEPARTMENT_LABEL_MAX) || null
       }
     }
 
     const check = await validateAndSanitizeRoleDeptJobCat(code, input.departmentId, input.jobCategoryId)
     if (!check.valid) throw bad(check.error || 'Invalid department or job category.')
+
+    if (DESIGNATION_ROLE_CODES.includes(code)) {
+      const what = code === ADMIN_ROLE_CODE ? 'Admin role' : `role in ${role.name}`
+      if (input.designationId) {
+        const d = designationById.get(input.designationId)
+        if (!d) throw bad('The chosen designation does not exist.')
+        // Roles the server re-saves as they are keep their designation even if it was switched off.
+        const isKept = kept.has(d.id) || !options.requireDesignation
+        if (!isKept && d.isActive === false)
+          throw bad(`The designation ${d.name} is no longer used. Choose another one.`)
+        if (!isKept && d.department?.isActive === false) {
+          throw bad(`The department ${d.department.name} is no longer active. Choose another one.`)
+        }
+        if (code === ADMIN_ROLE_CODE) {
+          departmentLabel = d.department?.name || departmentLabel
+        } else if (d.departmentId !== check.cleanDeptId) {
+          throw bad(`${d.name} is not a designation of the chosen department. Choose one of its designations.`)
+        }
+        designationId = d.id
+        roleName = d.name
+      } else if (options.requireDesignation && !input.keepDesignation) {
+        throw bad(
+          code === ADMIN_ROLE_CODE
+            ? 'Choose a department and designation for each Admin role.'
+            : `Choose a designation for each ${what}.`,
+        )
+      }
+      if (code === ADMIN_ROLE_CODE) {
+        // Two Admin roles with the same designation would read as one role.
+        const key = `${(departmentLabel || '').toLowerCase()}|${(roleName || '').toLowerCase()}`
+        if (seenNames.has(key)) {
+          throw bad(
+            `Two Admin roles have the designation "${roleName || 'Admin'}". Combine their properties into one role.`,
+          )
+        }
+        seenNames.add(key)
+      }
+    }
     if (isCombinableRoleCode(code) && !check.cleanDeptId && inputs.length > 1) {
       throw bad(`Choose a department for the role "${roleName || role.name}".`)
     }
@@ -313,6 +376,7 @@ export async function resolveRoles(inputs: RoleInput[]): Promise<ResolvedRole[]>
       sourceDepartmentId:
         input.originalDepartmentId !== undefined ? (input.originalDepartmentId ?? null) : check.cleanDeptId,
       jobCategoryId: check.cleanJobCatId,
+      designationId,
       locIds: input.locIds,
       ...(input.amenityIds !== undefined ? { amenityIds: input.amenityIds } : {}),
     })
@@ -386,6 +450,9 @@ export interface UserRoleSummary {
   department: { id: string; code: string; name: string; flowCode: string | null } | null
   jobCategoryId: string | null
   jobCategory: { id: string; code: string | null; name: string } | null
+  designationId: string | null
+  /** The designation and its department (an Admin's department is the designation's). */
+  designation: { id: string; name: string; departmentId: string; isActive: boolean } | null
   locIds: string[]
   /** locId → the user_locations row id of this role there. */
   userLocationIds: Record<string, string>
@@ -403,10 +470,12 @@ type RowLike = {
   departmentLabel?: string | null
   departmentId?: string | null
   jobCategoryId?: string | null
+  designationId?: string | null
   createdAt?: Date | string | null
   role?: { code?: string | null; name?: string | null } | null
   department?: { id: string; code: string; name: string; flowCode?: string | null } | null
   jobCategory?: { id: string; code?: string | null; name: string } | null
+  designation?: { id: string; name: string; departmentId: string; isActive?: boolean | null } | null
   property?: { property_name?: string | null } | null
   /** Included by the web staff screens (staff_amenity_assignments of this row). */
   amenityAssignments?: Array<{
@@ -458,6 +527,15 @@ export function groupUserRoles(rows: RowLike[]): UserRoleSummary[] {
         jobCategory: head.jobCategory
           ? { id: head.jobCategory.id, code: head.jobCategory.code ?? null, name: head.jobCategory.name }
           : null,
+        designationId: head.designationId ?? null,
+        designation: head.designation
+          ? {
+              id: head.designation.id,
+              name: head.designation.name,
+              departmentId: head.designation.departmentId,
+              isActive: head.designation.isActive !== false,
+            }
+          : null,
         locIds: sorted.map((r) => r.locId),
         userLocationIds: Object.fromEntries(sorted.map((r) => [r.locId, r.id])),
         locations: sorted.map((r) => ({
@@ -495,8 +573,19 @@ export async function currentRoleInputs(userId: string, transaction?: Transactio
     departmentId: r.departmentId,
     originalDepartmentId: r.departmentId,
     jobCategoryId: r.jobCategoryId,
+    designationId: r.designationId,
     locIds: r.locIds,
   }))
+}
+
+/** Designations a person holds now (kept allowed even after being deactivated). */
+export async function currentDesignationIds(userId: string, transaction?: Transaction): Promise<string[]> {
+  const rows = await UserLocation.findAll({
+    where: { userId, isDeleted: false, designationId: { [Op.ne]: null } },
+    attributes: ['designationId'],
+    ...(transaction ? { transaction } : {}),
+  })
+  return [...new Set(rows.map((r) => r.designationId!))]
 }
 
 /* ------------------------------------------------------------------ writing */
@@ -634,6 +723,7 @@ export async function syncUserRoles(params: {
       departmentLabel: role.departmentLabel,
       departmentId: role.departmentId,
       jobCategoryId: role.jobCategoryId,
+      designationId: role.designationId,
       isActive: true,
       isDeleted: false,
     }
@@ -645,6 +735,7 @@ export async function syncUserRoles(params: {
         (row.departmentId ?? null) !== values.departmentId ||
         moving.some((m) => m.row === row) ||
         (row.jobCategoryId ?? null) !== values.jobCategoryId ||
+        (row.designationId ?? null) !== values.designationId ||
         !row.isActive ||
         row.isDeleted ||
         (companyId !== null && row.companyId !== companyId)
@@ -695,7 +786,7 @@ export async function assertRoleRowsConsistent(userId: string, transaction?: Tra
   const byDept = new Map<string, string>()
   for (const r of rows as Array<UserLocation & { role?: Role | null }>) {
     if (!r.departmentId) continue
-    const sig = `${r.roleId}|${r.roleName ?? ''}|${r.jobCategoryId ?? ''}`
+    const sig = `${r.roleId}|${r.roleName ?? ''}|${r.jobCategoryId ?? ''}|${r.designationId ?? ''}`
     const prev = byDept.get(r.departmentId)
     if (prev !== undefined && prev !== sig) {
       throw new Error(`Inconsistent role rows for user ${userId} in department ${r.departmentId}`)

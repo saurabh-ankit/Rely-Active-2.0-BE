@@ -6,12 +6,14 @@ import { checkUsernameAvailability } from '../../utils/usernameValidation.js'
 import {
   adminLocIdsOf,
   clearReportsAfterAdminChange,
+  managerLocIdsOf,
   RETIRED_ROLE_CODES,
   retiredRoleMessage,
   validateReportingAdmins,
 } from '../../utils/reportingAdmin.util.js'
 import {
   Department,
+  Designation,
   EmployeeManager,
   JobCategory,
   Property,
@@ -40,6 +42,7 @@ import {
 } from '../../services/superAdmin.service.js'
 import type { WeekDay } from '../../enums/roster.enum.js'
 import {
+  currentDesignationIds,
   currentRoleInputs,
   groupUserRoles,
   readRolesInput,
@@ -166,6 +169,7 @@ const userLocationInclude = [
   { model: Property, as: 'property' },
   { model: Department, as: 'department' },
   { model: JobCategory, as: 'jobCategory' },
+  { model: Designation, as: 'designation', attributes: ['id', 'name', 'departmentId', 'isActive'] },
   // Amenities Staff: the amenities each role looks after (roles[].amenityIds / amenities)
   amenityAssignmentsInclude,
 ]
@@ -441,7 +445,7 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
     }
 
     // Checked before anything is written, so a bad role never leaves a half-made user behind.
-    const resolvedRoles: ResolvedRole[] = await resolveRoles(roleInputs)
+    const resolvedRoles: ResolvedRole[] = await resolveRoles(roleInputs, { requireDesignation: true })
     const allLocIds = Array.from(new Set(resolvedRoles.flatMap((r) => r.locIds)))
     // Consultant fee follows the Doctor role's job category (Visiting needs a fee).
     const feeJobCatId = feeJobCategoryOf(resolvedRoles)
@@ -460,21 +464,28 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
     const propMgrMap = (req.body.propertyManagers || req.body.property_managers || {}) as Record<string, unknown>
     const cleanMgrId = sanitizeUuid(mgrId)
     const managerFor = (pId: string): string | null => {
+      // Super Admins report to no one.
+      if (isSuperAdminTarget) return null
       if (!hasPropMgrMap) return cleanMgrId
       const raw = propMgrMap[pId]
       return typeof raw === 'string' && raw.trim() !== '' ? sanitizeUuid(raw) : null
     }
     {
-      // Reports to: an admin of each property, checked before the user is created.
+      // Reports to, checked before the user is created: an admin of each property (an Admin can
+      // also report to a Super Admin there). Super Admins report to no one.
       const reportMap: Record<string, string | null> = {}
-      if (hasPropMgrMap) {
+      if (isSuperAdminTarget) {
+        // nothing to check
+      } else if (hasPropMgrMap) {
         for (const [l, m] of Object.entries(propMgrMap)) {
           reportMap[l] = typeof m === 'string' && m.trim() ? m.trim() : null
         }
       } else if (mgrId) {
         for (const l of allLocIds) reportMap[l] = String(mgrId)
       }
-      const reportError = await validateReportingAdmins(reportMap)
+      const reportError = await validateReportingAdmins(reportMap, {
+        adminLocIds: resolvedRoles.filter((r) => r.roleCode === 'ADMIN').flatMap((r) => r.locIds),
+      })
       if (reportError) {
         res.status(400).json({ success: false, message: reportError })
         return
@@ -770,6 +781,7 @@ export async function updateUserProperties(req: AuthenticatedRequest, res: Respo
     }
 
     const adminLocsBefore = await adminLocIdsOf(userId)
+    const managerLocsBefore = await managerLocIdsOf(userId)
     const rawPIds = propertyIds !== undefined ? propertyIds : locIds !== undefined ? locIds : undefined
     let pIdsArray: string[] = []
     if (Array.isArray(rawPIds)) {
@@ -823,7 +835,7 @@ export async function updateUserProperties(req: AuthenticatedRequest, res: Respo
       ],
     })
 
-    await clearReportsAfterAdminChange(userId, adminLocsBefore)
+    await clearReportsAfterAdminChange(userId, adminLocsBefore, managerLocsBefore)
 
     res.status(200).json({
       success: true,
@@ -847,6 +859,8 @@ export async function assignUserRole(req: Request, res: Response): Promise<void>
     const userId = req.params.id as string
     const { roleId, roleCode, companyId, locationId, locId, departmentId, jobCategoryId, job_category_id } = req.body
     const operatingUserId = (req as AuthenticatedRequest).user?.id || null
+    const adminLocsBefore = await adminLocIdsOf(userId)
+    const managerLocsBefore = await managerLocIdsOf(userId)
 
     let targetRole = null
     if (roleId) targetRole = await Role.findByPk(roleId)
@@ -895,6 +909,7 @@ export async function assignUserRole(req: Request, res: Response): Promise<void>
         roleCode: targetRole.code,
         roleName: null,
         departmentLabel: null,
+        designationId: null,
         departmentId: departmentId ?? null,
         jobCategoryId: jCategoryId ?? null,
       }
@@ -930,6 +945,9 @@ export async function assignUserRole(req: Request, res: Response): Promise<void>
       await transaction.rollback()
       throw tErr
     }
+
+    // Reporting that no longer fits the new role goes ("Not reporting").
+    await clearReportsAfterAdminChange(userId, adminLocsBefore, managerLocsBefore)
 
     res.status(200).json({
       success: true,
@@ -997,6 +1015,7 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
     // Super admin role changes: only super admins may make them, and the last / seeded / own
     // super admin role cannot be removed.
     const adminLocsBefore = await adminLocIdsOf(user.id)
+    const managerLocsBefore = await managerLocIdsOf(user.id)
     let requestedRoleCode: string | null = roleCode ? String(roleCode).toUpperCase() : null
     if (!requestedRoleCode && roleId) {
       const requestedRole = await Role.findByPk(sanitizeUuid(roleId) || undefined)
@@ -1113,6 +1132,12 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
         roleCode: targetRoleCode || primary?.roleCode || '',
         roleName: primary?.roleName ?? null,
         departmentLabel: primary?.departmentLabel ?? null,
+        // A changed department or role drops the designation (it belongs to the old one).
+        designationId:
+          (departmentId === undefined || departmentId === primary?.departmentId) &&
+          (!targetRoleCode || targetRoleCode.toUpperCase() === (primary?.roleCode || '').toUpperCase())
+            ? (primary?.designationId ?? null)
+            : null,
         departmentId: departmentId !== undefined ? departmentId : (primary?.departmentId ?? null),
         ...(primary ? { originalDepartmentId: primary.departmentId ?? null } : {}),
         jobCategoryId: jCategoryId !== undefined ? jCategoryId : (primary?.jobCategoryId ?? null),
@@ -1127,7 +1152,13 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
     if (finalIsSuperAdmin) roleInputs = null
 
     // Validate before writing anything.
-    const resolvedRoles = roleInputs ? await resolveRoles(roleInputs) : null
+    // Roles from the form must each have a designation; the single-role fields keep what is stored.
+    const resolvedRoles = roleInputs
+      ? await resolveRoles(
+          roleInputs,
+          rolesInput ? { requireDesignation: true, currentDesignationIds: await currentDesignationIds(user.id) } : {},
+        )
+      : null
     const allLocIds = resolvedRoles ? Array.from(new Set(resolvedRoles.flatMap((r) => r.locIds))) : null
 
     // Consultant fee follows the Doctor role's job category (Visiting needs a fee).
@@ -1193,7 +1224,15 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
         const currentLocIds = Array.from(new Set(currentRoles.flatMap((r) => r.locIds)))
         for (const l of allLocIds ?? currentLocIds) reportMap[l] = cleanMgrId
       }
-      const reportError = await validateReportingAdmins(reportMap)
+      // Super Admins report to no one (nothing is written for them below).
+      const reportError = finalIsSuperAdmin
+        ? null
+        : await validateReportingAdmins(reportMap, {
+            userId: user.id,
+            adminLocIds: resolvedRoles
+              ? resolvedRoles.filter((r) => r.roleCode === 'ADMIN').flatMap((r) => r.locIds)
+              : await adminLocIdsOf(user.id),
+          })
       if (reportError) {
         res.status(400).json({ success: false, message: reportError })
         return
@@ -1375,7 +1414,7 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
     })
 
     // Stopped being admin somewhere: whoever reported to them there becomes "Not reporting".
-    await clearReportsAfterAdminChange(user.id, adminLocsBefore)
+    await clearReportsAfterAdminChange(user.id, adminLocsBefore, managerLocsBefore)
 
     res.status(200).json({
       success: true,

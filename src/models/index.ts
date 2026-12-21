@@ -29,6 +29,7 @@ import { User } from './user.model.js'
 import { UserDetail } from './userDetail.model.js'
 import { Department } from './department.model.js'
 import { JobCategory } from './jobCategory.model.js'
+import { Designation } from './designation.model.js'
 import { Role } from './role.model.js'
 import { UserLocation } from './userLocation.model.js'
 import { Resource } from './resource.model.js'
@@ -543,6 +544,8 @@ UserDetail.belongsTo(User, { foreignKey: 'userId', as: 'user' })
 // ── Department & JobCategory ────────────────────────────────────────────────
 Department.hasMany(JobCategory, { foreignKey: 'departmentId', as: 'jobCategories' })
 JobCategory.belongsTo(Department, { foreignKey: 'departmentId', as: 'department' })
+Department.hasMany(Designation, { foreignKey: 'departmentId', as: 'designations' })
+Designation.belongsTo(Department, { foreignKey: 'departmentId', as: 'department' })
 
 // ── User <-> UserLocation <-> Property / Role ───────────────────────────────
 User.hasMany(UserLocation, { foreignKey: 'userId', as: 'userLocations' })
@@ -562,6 +565,9 @@ UserLocation.belongsTo(Department, { foreignKey: 'departmentId', as: 'department
 
 JobCategory.hasMany(UserLocation, { foreignKey: 'jobCategoryId', as: 'userLocations' })
 UserLocation.belongsTo(JobCategory, { foreignKey: 'jobCategoryId', as: 'jobCategory' })
+
+Designation.hasMany(UserLocation, { foreignKey: 'designationId', as: 'userLocations' })
+UserLocation.belongsTo(Designation, { foreignKey: 'designationId', as: 'designation' })
 
 User.belongsToMany(Role, {
   through: { model: UserLocation, unique: false },
@@ -1269,6 +1275,7 @@ export {
   UserDetail,
   Department,
   JobCategory,
+  Designation,
   Role,
   UserLocation,
   Resource,

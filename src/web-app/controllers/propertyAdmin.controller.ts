@@ -1,11 +1,14 @@
 import type { Response } from 'express'
 import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
-import { Property, User, UserDetail } from '../../models/index.js'
-import { locationAdminIds } from '../../utils/reportingAdmin.util.js'
+import { Property, Role, User, UserDetail, UserLocation } from '../../models/index.js'
+import { ADMIN_MANAGER_ROLE_CODES, locationManagerIds } from '../../utils/reportingAdmin.util.js'
 
 /**
  * GET /properties/:id/admins
- * The property's active admins: who its employees can report to.
+ * Who someone at the property can report to:
+ * - default: its active Admins (for Operational Staff);
+ * - ?for=admin: its active Admins and Super Admins (for an Admin), without ?exclude=<userId>.
+ * Each entry says whether the person is a Super Admin.
  */
 export async function getPropertyAdmins(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
@@ -15,7 +18,17 @@ export async function getPropertyAdmins(req: AuthenticatedRequest, res: Response
       res.status(404).json({ success: false, message: 'Property not found' })
       return
     }
-    const ids = await locationAdminIds(locId)
+    const forAdmin = String(req.query.for || '').toLowerCase() === 'admin'
+    const exclude = typeof req.query.exclude === 'string' && req.query.exclude ? [req.query.exclude] : []
+    const ids = await locationManagerIds(locId, forAdmin ? ADMIN_MANAGER_ROLE_CODES : ['ADMIN'], exclude)
+    const superRows = forAdmin
+      ? await UserLocation.findAll({
+          where: { locId, userId: ids, isDeleted: false },
+          attributes: ['userId'],
+          include: [{ model: Role, as: 'role', attributes: ['code'], where: { code: 'SUPER_ADMIN' }, required: true }],
+        })
+      : []
+    const superIds = new Set(superRows.map((r) => r.userId))
     const users = ids.length
       ? await User.findAll({
           where: { id: ids },
@@ -34,6 +47,7 @@ export async function getPropertyAdmins(req: AuthenticatedRequest, res: Response
             id,
             name: name || u?.username || u?.email || 'Admin',
             employeeCode: u?.profile?.employeeCode ?? null,
+            isSuperAdmin: superIds.has(id),
           }
         }),
       },
