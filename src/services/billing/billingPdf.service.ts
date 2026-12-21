@@ -36,6 +36,9 @@ const SECTION_LABEL: Record<ServiceType, string> = {
   [ServiceType.MAINTENANCE]: 'Maintenance',
   [ServiceType.MISCELLANEOUS_AS_SERVICE]: 'Miscellaneous',
   [ServiceType.MISCELLANEOUS_AT_BILLING]: 'Miscellaneous',
+  [ServiceType.RESIDENT_PETTY_CASH]: 'Resident Petty Cash',
+  [ServiceType.LOCATION_PETTY_CASH]: 'Petty Cash',
+  [ServiceType.VENDOR_EXPENSE]: 'Vendor Expenses',
   [ServiceType.CARRY_FORWARD]: 'Previous Pending Invoices',
   [ServiceType.CREDIT_FORWARD]: 'Credit from Earlier Bills',
 }

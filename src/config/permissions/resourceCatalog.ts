@@ -36,6 +36,11 @@ export const RESOURCE_CATALOG = [
     children: [
       { key: 'RESIDENT.DIRECTORY', name: 'Directory & profile', description: 'Resident list and the Profile tab' },
       { key: 'RESIDENT.MEDICAL', name: 'Medical', description: 'Medical tab: care tasks, care team, clinical care' },
+      {
+        key: 'RESIDENT.PETTY_CASH',
+        name: 'Petty cash',
+        description: "Petty cash tab: the resident's own money, what is added and what is spent",
+      },
     ],
   },
   {
@@ -161,6 +166,23 @@ export const RESOURCE_CATALOG = [
         key: 'AMENITIES.ARRIVALS',
         name: 'Arrival log',
         description: 'Residents checked in by Amenities Staff, and refused check-in attempts',
+      },
+    ],
+  },
+  {
+    key: 'EXPENSES',
+    name: 'Department Budget & Expense',
+    description: 'Petty cash, department budgets and expenses',
+    children: [
+      {
+        key: 'EXPENSES.PETTY_CASH',
+        name: 'Petty Cash',
+        description: 'Petty cash ledger, categories and the petty cash log',
+      },
+      {
+        key: 'EXPENSES.VENDOR_PAYMENTS',
+        name: 'Vendor Payments & Expenses',
+        description: 'Register of vendor bills and payments, with documents and export',
       },
     ],
   },

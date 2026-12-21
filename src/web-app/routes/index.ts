@@ -37,6 +37,8 @@ import notificationRouter from './notification.routes.js'
 import amenityRouter from './amenity.routes.js'
 import amenitySlotRouter from './amenitySlot.routes.js'
 import activityCalendarRouter from './activityCalendar.routes.js'
+import pettyCashRouter from './pettyCash.routes.js'
+import vendorPaymentRouter from './vendorPayment.routes.js'
 
 export const apiRouter = Router()
 
@@ -98,6 +100,10 @@ apiRouter.use('/dashboard', dashboardRouter)
 apiRouter.use('/location/:locationId/dashboard', dashboardRouter)
 apiRouter.use('/location/:locationId/activity-calendar', activityCalendarRouter)
 apiRouter.use('/location/:locationId/reports', reportRouter)
+
+// Department Budget & Expense: petty cash
+apiRouter.use('/location/:locationId/petty-cash', pettyCashRouter)
+apiRouter.use('/location/:locationId/vendor-payments', vendorPaymentRouter)
 
 // Feedback & Advertisements
 apiRouter.use('/location/:locationId/advertisements', advertisementRouter)
