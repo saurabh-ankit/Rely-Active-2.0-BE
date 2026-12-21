@@ -16,6 +16,7 @@ import billingMobileRouter from './billingMobile.routes.js'
 import notificationRouter from '../../../web-app/routes/notification.routes.js'
 import amenityMobileRouter from './amenityMobile.routes.js'
 import guardianMobileRouter from './guardianMobile.routes.js'
+import medicalTicketMobileRouter from './medicalTicketMobile.routes.js'
 import { blockStoppedResidentWrites } from '../../../middlewares/blockStoppedResidentWrites.js'
 
 export const l1MobileRouter = Router()
@@ -80,6 +81,9 @@ l1MobileRouter.use('/medical/medications', medicationMobileRouter)
 
 // ── Care team (/api/v1/mobile/l1/medical/care-team) ──
 l1MobileRouter.use('/medical/care-team', careTeamMobileRouter)
+
+// ── Medical emergencies (/api/v1/mobile/l1/medical-tickets) ──
+l1MobileRouter.use('/medical-tickets', medicalTicketMobileRouter)
 
 // ── Amenities (/api/v1/mobile/l1/amenities) ──
 l1MobileRouter.use('/amenities', amenityMobileRouter)

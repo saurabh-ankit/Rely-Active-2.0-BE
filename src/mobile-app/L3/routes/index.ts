@@ -10,6 +10,7 @@ import feedbackStaffRouter, { advertisementStaffRouter } from './feedbackStaff.r
 import housekeepingRouter from './housekeeping.routes.js'
 import eventsRouter from './events.routes.js'
 import amenityStaffRouter from './amenityStaff.routes.js'
+import medicalTicketStaffRouter from './medicalTicketStaff.routes.js'
 
 export const l3MobileRouter = Router()
 
@@ -44,6 +45,8 @@ l3MobileRouter.use('/events', eventsRouter)
 l3MobileRouter.use('/amenities', amenityStaffRouter)
 
 // Medical / Nurse Care Tasks (/api/v1/mobile/l3/medical)
+// ── Medical emergencies assigned to a doctor or nurse (/api/v1/mobile/l3/medical-tickets) ──
+l3MobileRouter.use('/medical-tickets', medicalTicketStaffRouter)
 l3MobileRouter.use('/medical', medicalRouter)
 
 // ── Housekeeping staff tasks & roster (/api/v1/mobile/l3/housekeeping) ──

@@ -8,6 +8,7 @@ import { logger } from './config/logger.js'
 import './models/index.js'
 import { startMonthlyPackageResetCron } from './services/cron/monthlyPackageReset.js'
 import { startTicketAutoAssignExpiryCron } from './services/cron/ticketAutoAssignExpiry.js'
+import { startMedicalTicketReminderCron } from './services/cron/medicalTicketReminders.js'
 import { syncResourceCatalog } from './services/resourceCatalog.service.js'
 
 const port = Number(process.env.PORT) || 3002
@@ -39,6 +40,8 @@ async function startServer() {
     startMonthlyPackageResetCron()
     // Ticket auto-assign: move unanswered offers on (every minute)
     startTicketAutoAssignExpiryCron()
+    // Medical emergencies: remind admins / assignees while a ticket waits (every minute)
+    startMedicalTicketReminderCron()
   } catch (error) {
     console.error('⚠️ Database connection or sync failed:', error)
     logger.warn({ error }, 'Database connection or sync deferred/failed')

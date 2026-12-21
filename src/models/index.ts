@@ -19,6 +19,8 @@ import { AmenitySlotBooking } from './amenitySlotBooking.model.js'
 import { AmenitySlotBlock } from './amenitySlotBlock.model.js'
 import { StaffAmenityAssignment } from './staffAmenityAssignment.model.js'
 import { AmenityArrivalLog } from './amenityArrivalLog.model.js'
+import { MedicalTicket } from './medicalTicket.model.js'
+import { MedicalTicketLog } from './medicalTicketLog.model.js'
 import { PropertyBlock } from './propertyBlock.model.js'
 import { PropertyEntity } from './propertyEntity.model.js'
 import { PropertyFloor } from './propertyFloor.model.js'
@@ -357,6 +359,14 @@ AmenityArrivalLog.belongsTo(PropertyAmenity, {
   constraints: false,
 })
 AmenityArrivalLog.belongsTo(User, { foreignKey: 'staffUserId', as: 'staff', constraints: false })
+
+// Medical emergency tickets
+MedicalTicket.belongsTo(Resident, { foreignKey: 'residentId', as: 'resident', constraints: false })
+MedicalTicket.belongsTo(ResidentFamilyMember, { foreignKey: 'familyMemberId', as: 'familyMember', constraints: false })
+MedicalTicket.belongsTo(PropertyUnit, { foreignKey: 'unitId', as: 'unit', constraints: false })
+MedicalTicket.belongsTo(User, { foreignKey: 'assignedToUserId', as: 'assignee', constraints: false })
+MedicalTicket.hasMany(MedicalTicketLog, { foreignKey: 'ticketId', as: 'logs', constraints: false })
+MedicalTicketLog.belongsTo(MedicalTicket, { foreignKey: 'ticketId', as: 'ticket', constraints: false })
 
 // ── Property → Entity → Block → Floor → Unit ────────────────────────────────
 Property.hasMany(PropertyEntity, { foreignKey: 'propertyId', as: 'entities' })
@@ -1249,6 +1259,8 @@ export {
   AmenitySlotBlock,
   StaffAmenityAssignment,
   AmenityArrivalLog,
+  MedicalTicket,
+  MedicalTicketLog,
   PropertyBlock,
   PropertyEntity,
   PropertyFloor,
