@@ -100,6 +100,13 @@ const validateCreateServiceLog = (req: Request, res: Response, next: NextFunctio
   }
 
   req.body.performedBy = String(performedBy).trim()
+
+  // A scrap log has no vendor; every other service is done (and later paid) by one.
+  const { serviceType, vendorId } = req.body
+  if (serviceType !== 'scrap' && (!vendorId || !String(vendorId).trim())) {
+    return res.status(400).json(errorResponse('Service Vendor is required'))
+  }
+  if (vendorId) req.body.vendorId = String(vendorId).trim()
   return next()
 }
 

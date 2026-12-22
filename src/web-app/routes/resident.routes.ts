@@ -139,6 +139,7 @@ import {
 import { residentTimelineQuerySchema } from '../../validations/residentTimeline.validation.js'
 import { createResidentDocumentSchema } from '../../validations/residentDocument.validation.js'
 import { updateResidentConditionSchema } from '../../validations/residentCondition.validation.js'
+import residentPettyCashRouter from './residentPettyCash.routes.js'
 
 const router = Router()
 
@@ -574,6 +575,9 @@ router.put(
   updateResidentGuardian,
 )
 router.delete('/:residentId/guardians/:id', validateParams(residentClinicalItemParamSchema), deleteResidentGuardian)
+
+// ── Resident petty cash (the resident's own money) ──────────────────────────
+router.use('/:residentId/petty-cash', residentPettyCashRouter)
 
 // Resident Onboarding & Operations
 router.post('/', uploadResidentPhoto, createResident)

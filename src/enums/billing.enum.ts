@@ -58,6 +58,12 @@ export enum ServiceType {
   CARRY_FORWARD = 'CARRY_FORWARD',
   /** Credit left over from an earlier bill whose refunds exceeded its charges. */
   CREDIT_FORWARD = 'CREDIT_FORWARD',
+  /** Money added to a resident's petty cash: the facility holds it for them and bills it to the flat. */
+  RESIDENT_PETTY_CASH = 'RESIDENT_PETTY_CASH',
+  /** A property petty cash spend tied to a resident: billed to them at the price entered (else the cost). */
+  LOCATION_PETTY_CASH = 'LOCATION_PETTY_CASH',
+  /** The charge entered for a resident on a vendor expense. */
+  VENDOR_EXPENSE = 'VENDOR_EXPENSE',
 }
 
 /** Billed per period (in advance for MONTHLY, prorated for CUSTOM). */
@@ -80,6 +86,9 @@ export const USAGE_SERVICE_TYPES = [
   ServiceType.AMENITY_BOOKING,
   ServiceType.MAINTENANCE,
   ServiceType.MISCELLANEOUS_AS_SERVICE,
+  ServiceType.RESIDENT_PETTY_CASH,
+  ServiceType.LOCATION_PETTY_CASH,
+  ServiceType.VENDOR_EXPENSE,
 ] as const
 
 export enum PaymentMethod {
