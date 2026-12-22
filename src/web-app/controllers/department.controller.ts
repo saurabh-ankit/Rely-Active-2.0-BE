@@ -2,6 +2,7 @@ import type { Request, Response } from 'express'
 import { Op, QueryTypes, type Transaction } from 'sequelize'
 import sequelize from '../../config/db/index.js'
 import { Department, Designation, JobCategory, UserLocation } from '../../models/index.js'
+import { getCrmDepartment } from '../../services/crmIntegration.service.js'
 import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
 import { HttpError } from '../../middlewares/error/http-error.js'
 import { AuthorizationService } from '../../services/authorization.service.js'
@@ -129,6 +130,9 @@ async function ensureStandardDepartmentsAndJobCategories() {
       }
     }
   }
+
+  // Ensure the CRM department exists. Its job categories are not stored in Active: they come live from Rely CRM.
+  await getCrmDepartment()
 }
 
 /** Active designations of a department loaded with its `designations`, in order. */

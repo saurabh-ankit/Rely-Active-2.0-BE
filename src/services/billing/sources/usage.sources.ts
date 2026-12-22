@@ -21,10 +21,13 @@ import {
   LabTestSetting,
   PropertyAmenity,
   ResidentLabReport,
+  PettyCash,
+  ResidentPettyCash,
   Ticket,
   UnitMiscellaneousItem,
   User,
   UserDetail,
+  VendorPayment,
 } from '../../../models/index.js'
 import {
   InventoryIssueAllocation,
@@ -43,11 +46,14 @@ import {
   localDay,
   localDayBounds,
   overlapRange,
+  parseDay,
   roundMoney,
   startOfMonth,
   toDay,
 } from '../../../utils/billing/dates.js'
 import { clipRanges, fullPausedDays, isDayHeld, isMomentHeld, momentOn, pausesOf } from '../pauses.js'
+import { PettyCashType } from '../../../models/pettyCash.model.js'
+import { VendorPaymentSourceType } from '../../../models/vendorPayment.model.js'
 import { chargeResidentId, flatFamilyMemberId, isMovedAway } from '../context.js'
 import { usageLine, type ServiceLine, type UsageSource, type UnitBillingContext } from '../types.js'
 
@@ -585,6 +591,118 @@ export const miscellaneousItemSource: UsageSource = {
   },
 }
 
+/**
+ * Money added to a resident's petty cash. The facility holds it for them, so it is billed to the
+ * flat on the day it was added; spending it (a DEDUCT) is drawn from that money and is not billed.
+ */
+export const residentPettyCashSource: UsageSource = {
+  serviceType: ServiceType.RESIDENT_PETTY_CASH,
+  async load(ctx, from, to) {
+    if (!ctx.residentIds.length) return []
+    const entries = await ResidentPettyCash.findAll({
+      where: {
+        residentId: ctx.residentIds,
+        type: PettyCashType.ADD,
+        isDeleted: false,
+        date: { [Op.between]: [from, to] },
+      },
+      order: [['date', 'ASC']],
+    })
+    return entries
+      .filter((entry) => !isMovedAway(ctx, entry.residentId, null))
+      .map((entry) => {
+        const day = toDay(entry.date) as string
+        const amount = roundMoney(Number(entry.amount))
+        return usageLine(ServiceType.RESIDENT_PETTY_CASH, {
+          sourceId: entry.id,
+          residentId: entry.residentId,
+          name: `Resident Petty Cash – ${entry.category}`,
+          description: `${entry.description} (added on ${day})`,
+          quantity: 1,
+          price: amount,
+          total: amount,
+          serviceDate: day,
+        })
+      })
+  },
+}
+
+/**
+ * A spend from the property's petty cash that was tied to a resident. It is billed on the day it
+ * was spent, at the price entered for the resident (e.g. cost ₹100, billed ₹120) or, with none, at cost.
+ */
+export const locationPettyCashSource: UsageSource = {
+  serviceType: ServiceType.LOCATION_PETTY_CASH,
+  async load(ctx, from, to) {
+    if (!ctx.residentIds.length) return []
+    const entries = await PettyCash.findAll({
+      where: {
+        residentId: ctx.residentIds,
+        type: PettyCashType.DEDUCT,
+        isDeleted: false,
+        // The entry's date is a calendar day stored as UTC midnight.
+        date: { [Op.between]: [parseDay(from), new Date(parseDay(to).getTime() + 86_400_000 - 1)] },
+      },
+      order: [['date', 'ASC']],
+    })
+    return entries
+      .filter((entry) => entry.residentId && !isMovedAway(ctx, entry.residentId, null))
+      .map((entry) => {
+        const day = toDay(entry.date) as string
+        const price = roundMoney(Number(entry.priceToResident ?? entry.amount))
+        return usageLine(ServiceType.LOCATION_PETTY_CASH, {
+          sourceId: entry.id,
+          residentId: entry.residentId as string,
+          name: `Petty Cash – ${entry.category}`,
+          description: `${entry.description} (on ${day})`,
+          quantity: 1,
+          price,
+          total: price,
+          serviceDate: day,
+        })
+      })
+  },
+}
+
+/**
+ * The charge entered for a resident on a vendor expense, billed on the day of the expense. The expense
+ * record is the one place it is billed from: the petty cash rows a vendor expense writes carry no resident,
+ * and expenses mirrored from a petty cash entry are billed through that entry instead.
+ */
+export const vendorExpenseSource: UsageSource = {
+  serviceType: ServiceType.VENDOR_EXPENSE,
+  async load(ctx, from, to) {
+    if (!ctx.residentIds.length) return []
+    const records = await VendorPayment.findAll({
+      where: {
+        residentId: ctx.residentIds,
+        residentCharge: { [Op.gt]: 0 },
+        sourceType: VendorPaymentSourceType.MANUAL,
+        isDeleted: false,
+        // The expense date is a calendar day stored as UTC midnight.
+        expenseDate: { [Op.between]: [parseDay(from), new Date(parseDay(to).getTime() + 86_400_000 - 1)] },
+      },
+      order: [['expenseDate', 'ASC']],
+    })
+    return records
+      .filter((record) => record.residentId && !isMovedAway(ctx, record.residentId, null))
+      .map((record) => {
+        const day = toDay(record.expenseDate) as string
+        const charge = roundMoney(Number(record.residentCharge))
+        return usageLine(ServiceType.VENDOR_EXPENSE, {
+          sourceId: record.id,
+          residentId: record.residentId as string,
+          name: `Vendor Expense – ${record.vendorName}`,
+          description: `${record.particulars} (on ${day})`,
+          quantity: 1,
+          price: charge,
+          total: charge,
+          serviceDate: day,
+        })
+      })
+  },
+}
+
 export const USAGE_SOURCES: UsageSource[] = [
   foodOrderSource,
   additionalTaskSource,
@@ -596,4 +714,7 @@ export const USAGE_SOURCES: UsageSource[] = [
   amenityBookingSource,
   maintenanceSource,
   miscellaneousItemSource,
+  residentPettyCashSource,
+  locationPettyCashSource,
+  vendorExpenseSource,
 ]

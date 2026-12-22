@@ -2,6 +2,7 @@ import centerInventoryRouter from './center-inventory.routes.js'
 import inventoryRouter from './inventory.routes.js'
 import { Router } from 'express'
 import authRouter from './auth.routes.js'
+import crmRouter from './crm.routes.js'
 import companyRouter from './company.routes.js'
 import propertyRouter from './property.routes.js'
 import userRouter from './user.routes.js'
@@ -38,6 +39,8 @@ import amenityRouter from './amenity.routes.js'
 import amenitySlotRouter from './amenitySlot.routes.js'
 import medicalTicketRouter from './medicalTicket.routes.js'
 import activityCalendarRouter from './activityCalendar.routes.js'
+import pettyCashRouter from './pettyCash.routes.js'
+import vendorPaymentRouter from './vendorPayment.routes.js'
 
 export const apiRouter = Router()
 
@@ -46,6 +49,7 @@ apiRouter.get('/', (_request, response) =>
 )
 
 apiRouter.use('/auth', authRouter)
+apiRouter.use('/crm', crmRouter)
 apiRouter.use('/users', userRouter)
 apiRouter.use('/roles', roleRouter)
 apiRouter.use('/permissions', permissionRouter)
@@ -100,6 +104,10 @@ apiRouter.use('/dashboard', dashboardRouter)
 apiRouter.use('/location/:locationId/dashboard', dashboardRouter)
 apiRouter.use('/location/:locationId/activity-calendar', activityCalendarRouter)
 apiRouter.use('/location/:locationId/reports', reportRouter)
+
+// Department Budget & Expense: petty cash
+apiRouter.use('/location/:locationId/petty-cash', pettyCashRouter)
+apiRouter.use('/location/:locationId/vendor-payments', vendorPaymentRouter)
 
 // Feedback & Advertisements
 apiRouter.use('/location/:locationId/advertisements', advertisementRouter)

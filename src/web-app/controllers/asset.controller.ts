@@ -30,6 +30,7 @@ import {
   AssetItemRequestAsset,
   AssetServiceLogAsset,
   AssetStatusLog,
+  VendorPayment,
 } from '../../models/index.js'
 import { AppError } from '../../utils/appError.js'
 import { errorResponse, successResponse } from '../../utils/response/index.js'
@@ -49,6 +50,7 @@ import { generateAssetQrImage, buildAssetPublicUrl } from '../../services/assetQ
 import { enrichPublicAssetContext } from '../../services/assetPublicDetails.service.js'
 import { enrichAssignmentsWithAssigneeDetails } from '../../services/assetAssignmentEnrichment.service.js'
 import { enrichServiceLogs, resolveServiceLogAssetIds } from '../../services/serviceLogEnrichment.service.js'
+import { paidAgainstService, syncServiceToVendorPayment } from '../../services/assetServicePayment.service.js'
 import type { AssetTimelineQuery } from '../../validations/assetTimeline.validation.js'
 import {
   AssetCondition,
@@ -3643,6 +3645,26 @@ export const updateServiceLog = async (req: AuthenticatedRequest, res: Response)
       throw new AppError('Service log not found', 404)
     }
 
+    // Every service except scrap needs a vendor, and what is already paid to one keeps it in place.
+    const finalType = serviceType || serviceLog.serviceType
+    const finalVendorId = vendorId !== undefined ? vendorId || null : serviceLog.vendorId
+    if (finalType !== 'scrap' && !finalVendorId) {
+      throw new AppError('Service Vendor is required', 400)
+    }
+    if (vendorId !== undefined && finalVendorId) {
+      const vendor = await AssetVendor.findByPk(finalVendorId)
+      if (!vendor) throw new AppError('Vendor not found', 404)
+    }
+    const alreadyPaid = await paidAgainstService(serviceLog.id)
+    if (alreadyPaid > 0) {
+      if (finalVendorId !== serviceLog.vendorId) {
+        throw new AppError('The vendor cannot be changed once a payment has been recorded for this service', 400)
+      }
+      if (cost !== undefined && Number(cost ?? 0) < alreadyPaid - 0.01) {
+        throw new AppError(`The service cost cannot be lower than the ₹${alreadyPaid.toFixed(2)} already paid`, 400)
+      }
+    }
+
     await serviceLog.update({
       ...(serviceDate && { serviceDate }),
       ...(serviceType && { serviceType }),
@@ -3653,6 +3675,13 @@ export const updateServiceLog = async (req: AuthenticatedRequest, res: Response)
       ...(nextServiceDate !== undefined && { nextServiceDate }),
       updatedBy: req.user?.id || null,
     })
+
+    // The vendor payment register follows the service's vendor and cost; it must not block the edit.
+    try {
+      await syncServiceToVendorPayment(serviceLog.id, { userId: req.user?.id || null })
+    } catch (syncError) {
+      console.error('Error syncing service log to vendor payments:', syncError)
+    }
 
     const updatedLog = await AssetServiceLog.findByPk(id, {
       include: [
@@ -3694,7 +3723,17 @@ export const deleteServiceLog = async (req: AuthenticatedRequest, res: Response)
       throw new AppError('Service log not found', 404)
     }
 
+    if ((await paidAgainstService(serviceLog.id)) > 0) {
+      throw new AppError('This service has payments recorded against it. Void them before deleting the service.', 400)
+    }
+
     await serviceLog.destroy()
+
+    // Its record in the vendor payment register goes with it.
+    await VendorPayment.update(
+      { isDeleted: true, deletionReason: 'Service log deleted', updatedBy: req.user?.id || null },
+      { where: { serviceLogId: id, isDeleted: false } },
+    )
 
     return res.status(200).json(successResponse('Service log deleted successfully', null))
   } catch (error) {
@@ -3773,6 +3812,13 @@ export const completeServiceLog = async (req: AuthenticatedRequest, res: Respons
           })
         }
       }
+    }
+
+    // The service is now payable: put it in the vendor payment register straight away.
+    try {
+      await syncServiceToVendorPayment(serviceLog.id, { userId: req.user?.id || null })
+    } catch (syncError) {
+      console.error('Error syncing completed service log to vendor payments:', syncError)
     }
 
     const completedLog = await AssetServiceLog.findByPk(id, {

@@ -24,6 +24,7 @@ import {
   CareTask,
   InventoryStockTransaction,
   InventoryStockTransactionLine,
+  PettyCash,
   User,
   UserDetail,
   UserLocation,
@@ -34,6 +35,7 @@ import {
   ResidentConditionLog,
 } from '../../models/index.js'
 import { CareLevel, OwnershipType, ResidentStatus, ResidentType } from '../../enums/resident.enum.js'
+import { PettyCashType } from '../../models/pettyCash.model.js'
 import { SubscriptionStatus } from '../../enums/packageSubscription.enum.js'
 import { FnbSubscriptionStatus } from '../../enums/fnb.enum.js'
 import { uploadFileToS3, uploadBase64ToS3 } from '../../middlewares/s3/index.js'
@@ -1667,6 +1669,41 @@ export async function getResidentBillingData(req: Request, res: Response): Promi
           formattedDate,
         })
       }
+    }
+
+    // 4. Property petty cash spends tied to this resident: billed at the price entered for them, else at cost.
+    // The entry's date is a calendar day stored as UTC midnight.
+    const pettyCashSpends = await PettyCash.findAll({
+      where: {
+        residentId: resident.id,
+        type: PettyCashType.DEDUCT,
+        isDeleted: false,
+        date: { [Op.between]: [new Date(`${monthStartStr}T00:00:00.000Z`), new Date(`${monthEndStr}T23:59:59.999Z`)] },
+      },
+      order: [['date', 'DESC']],
+    })
+
+    for (const entry of pettyCashSpends) {
+      const entryDateStr = new Date(entry.date).toISOString().slice(0, 10)
+      const price = Math.round(Number(entry.priceToResident ?? entry.amount) * 100) / 100
+      services.push({
+        id: `petty-cash-${entry.id}`,
+        name: `Petty Cash – ${entry.category}`,
+        category: 'Petty Cash',
+        description: entry.description,
+        quantity: 1,
+        price,
+        total: price,
+        type: 'PETTY_CASH',
+        isEditable: false,
+        date: entryDateStr,
+        formattedDate: new Date(entry.date).toLocaleDateString('en-IN', {
+          day: 'numeric',
+          month: 'short',
+          year: 'numeric',
+          timeZone: 'UTC',
+        }),
+      })
     }
 
     const refundTotal = services

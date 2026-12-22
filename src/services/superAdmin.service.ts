@@ -32,24 +32,28 @@ export async function assertCallerIsSuperAdmin(callerId?: string | null): Promis
 export async function assertCanDemoteSuperAdmin(
   target: { id: string; username?: string | null; email?: string | null },
   callerId?: string | null,
+  transaction?: Transaction,
 ): Promise<void> {
+  const tx = transaction ? { transaction } : {}
   if (isSeededSuperAdmin(target)) {
     throw new HttpError(400, 'The default Super Admin account cannot be changed to another role.')
   }
   if (callerId && target.id === callerId) {
     throw new HttpError(400, 'You cannot remove the Super Admin role from your own account.')
   }
-  const role = await Role.findOne({ where: { code: SUPER_ADMIN_ROLE_CODE } })
+  const role = await Role.findOne({ where: { code: SUPER_ADMIN_ROLE_CODE }, ...tx })
   const others = role
     ? await UserLocation.findAll({
         where: { roleId: role.id, isActive: true, isDeleted: false },
         attributes: ['userId'],
         include: [{ model: User, as: 'user', attributes: [], where: { isActive: true, isDeleted: false } }],
+        ...tx,
       })
     : []
   const seeded = await User.findOne({
     where: { username: SEEDED_SUPER_ADMIN_USERNAME, isActive: true, isDeleted: false },
     attributes: ['id'],
+    ...tx,
   })
   const remaining = new Set(others.map((ul) => ul.userId))
   if (seeded) remaining.add(seeded.id)

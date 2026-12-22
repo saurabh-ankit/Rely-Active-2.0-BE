@@ -19,6 +19,16 @@ import { AmenitySlotBooking } from './amenitySlotBooking.model.js'
 import { AmenitySlotBlock } from './amenitySlotBlock.model.js'
 import { StaffAmenityAssignment } from './staffAmenityAssignment.model.js'
 import { AmenityArrivalLog } from './amenityArrivalLog.model.js'
+import { PettyCash } from './pettyCash.model.js'
+import { PettyCashCategory } from './pettyCashCategory.model.js'
+import { PettyCashPoAllocation } from './pettyCashPoAllocation.model.js'
+import { PoPayment } from './poPayment.model.js'
+import { AssetServicePayment } from './assetServicePayment.model.js'
+import { PettyCashServiceAllocation } from './pettyCashServiceAllocation.model.js'
+import { ResidentPettyCash } from './residentPettyCash.model.js'
+import { VendorPayment } from './vendorPayment.model.js'
+import { VendorPaymentLineItem } from './vendorPaymentLineItem.model.js'
+import { VendorPaymentDocument } from './vendorPaymentDocument.model.js'
 import { MedicalTicket } from './medicalTicket.model.js'
 import { MedicalTicketLog } from './medicalTicketLog.model.js'
 import { PropertyBlock } from './propertyBlock.model.js'
@@ -26,6 +36,7 @@ import { PropertyEntity } from './propertyEntity.model.js'
 import { PropertyFloor } from './propertyFloor.model.js'
 import { PropertyUnit } from './propertyUnit.model.js'
 import { User } from './user.model.js'
+import { PlatformSwitchToken } from './platformSwitchToken.model.js'
 import { UserDetail } from './userDetail.model.js'
 import { Department } from './department.model.js'
 import { JobCategory } from './jobCategory.model.js'
@@ -596,6 +607,9 @@ Property.belongsToMany(User, {
 
 // Reports to, per property: who the person reports to there.
 UserLocation.belongsTo(User, { foreignKey: 'reportingToId', as: 'reportingTo', constraints: false })
+
+User.hasMany(PlatformSwitchToken, { foreignKey: 'userId', as: 'platformSwitchTokens', onDelete: 'CASCADE' })
+PlatformSwitchToken.belongsTo(User, { foreignKey: 'userId', as: 'user' })
 
 // ── Asset Management associations ──────────────────────────────────────────
 AssetCategory.hasMany(AssetCategoryLocation, { foreignKey: 'categoryId', as: 'categoryLocations' })
@@ -1268,6 +1282,7 @@ export {
   PropertyFloor,
   PropertyUnit,
   User,
+  PlatformSwitchToken,
   UserDetail,
   Department,
   JobCategory,
@@ -1527,6 +1542,111 @@ FeedbackAnswer.belongsTo(FeedbackFormRecipient, { foreignKey: 'recipientId', as:
 FeedbackAnswer.belongsTo(FeedbackQuestion, { foreignKey: 'questionId', as: 'question' })
 
 export { Advertisement, FeedbackForm, FeedbackQuestion, FeedbackFormRecipient, FeedbackAnswer }
+
+// ── Petty cash (Department Budget & Expense) ─────────────────────────────────
+Property.hasMany(PettyCashCategory, { foreignKey: 'locationId', as: 'pettyCashCategories' })
+PettyCashCategory.belongsTo(Property, { foreignKey: 'locationId', as: 'location' })
+Property.hasMany(PettyCash, { foreignKey: 'locationId', as: 'pettyCashEntries' })
+PettyCash.belongsTo(Property, { foreignKey: 'locationId', as: 'location' })
+PettyCashCategory.hasMany(PettyCash, { foreignKey: 'categoryId', as: 'entries' })
+PettyCash.belongsTo(PettyCashCategory, { foreignKey: 'categoryId', as: 'categoryMaster' })
+Department.hasMany(PettyCashCategory, { foreignKey: 'departmentId', as: 'pettyCashCategories' })
+PettyCashCategory.belongsTo(Department, { foreignKey: 'departmentId', as: 'department' })
+Department.hasMany(PettyCash, { foreignKey: 'departmentId', as: 'pettyCashEntries' })
+PettyCash.belongsTo(Department, { foreignKey: 'departmentId', as: 'department' })
+PettyCash.belongsTo(InventoryVendor, { foreignKey: 'supplierId', as: 'supplier', constraints: false })
+PettyCash.belongsTo(InventoryPurchaseOrder, { foreignKey: 'poId', as: 'purchaseOrder', constraints: false })
+PettyCash.belongsTo(Resident, { foreignKey: 'residentId', as: 'resident', constraints: false })
+PettyCash.belongsTo(User, { foreignKey: 'createdBy', as: 'createdByUser', constraints: false })
+PettyCash.belongsTo(User, { foreignKey: 'deletedBy', as: 'deletedByUser', constraints: false })
+
+export { PettyCash, PettyCashCategory }
+
+// Purchase order payments
+PoPayment.belongsTo(Property, { foreignKey: 'locationId', as: 'location' })
+PoPayment.belongsTo(InventoryPurchaseOrder, { foreignKey: 'poId', as: 'purchaseOrder', constraints: false })
+InventoryPurchaseOrder.hasMany(PoPayment, { foreignKey: 'poId', as: 'payments', constraints: false })
+PoPayment.belongsTo(PettyCash, { foreignKey: 'pettyCashId', as: 'pettyCashEntry', constraints: false })
+PoPayment.belongsTo(User, { foreignKey: 'createdBy', as: 'createdByUser', constraints: false })
+PoPayment.hasMany(PettyCashPoAllocation, { foreignKey: 'poPaymentId', as: 'allocations', constraints: false })
+PettyCashPoAllocation.belongsTo(PoPayment, { foreignKey: 'poPaymentId', as: 'poPayment', constraints: false })
+PettyCashPoAllocation.belongsTo(PettyCash, { foreignKey: 'pettyCashId', as: 'pettyCashEntry', constraints: false })
+PettyCash.hasMany(PettyCashPoAllocation, { foreignKey: 'pettyCashId', as: 'poAllocations', constraints: false })
+PettyCashPoAllocation.belongsTo(InventoryPurchaseOrder, { foreignKey: 'poId', as: 'purchaseOrder', constraints: false })
+PettyCashPoAllocation.belongsTo(PettyCashCategory, { foreignKey: 'categoryId', as: 'category', constraints: false })
+InventoryPurchaseOrder.hasMany(PettyCashPoAllocation, {
+  foreignKey: 'poId',
+  as: 'pettyCashAllocations',
+  constraints: false,
+})
+export { PoPayment, PettyCashPoAllocation }
+
+// Asset service payments
+AssetServicePayment.belongsTo(Property, { foreignKey: 'locationId', as: 'location' })
+AssetServicePayment.belongsTo(AssetServiceLog, { foreignKey: 'serviceLogId', as: 'serviceLog', constraints: false })
+AssetServiceLog.hasMany(AssetServicePayment, { foreignKey: 'serviceLogId', as: 'payments', constraints: false })
+AssetServicePayment.belongsTo(PettyCash, { foreignKey: 'pettyCashId', as: 'pettyCashEntry', constraints: false })
+AssetServicePayment.belongsTo(User, { foreignKey: 'createdBy', as: 'createdByUser', constraints: false })
+AssetServicePayment.hasMany(PettyCashServiceAllocation, {
+  foreignKey: 'servicePaymentId',
+  as: 'allocations',
+  constraints: false,
+})
+PettyCashServiceAllocation.belongsTo(AssetServicePayment, {
+  foreignKey: 'servicePaymentId',
+  as: 'servicePayment',
+  constraints: false,
+})
+PettyCashServiceAllocation.belongsTo(PettyCash, { foreignKey: 'pettyCashId', as: 'pettyCashEntry', constraints: false })
+PettyCash.hasMany(PettyCashServiceAllocation, {
+  foreignKey: 'pettyCashId',
+  as: 'serviceAllocations',
+  constraints: false,
+})
+PettyCashServiceAllocation.belongsTo(AssetServiceLog, {
+  foreignKey: 'serviceLogId',
+  as: 'serviceLog',
+  constraints: false,
+})
+PettyCashServiceAllocation.belongsTo(PettyCashCategory, {
+  foreignKey: 'categoryId',
+  as: 'category',
+  constraints: false,
+})
+export { AssetServicePayment, PettyCashServiceAllocation }
+
+// Resident petty cash
+ResidentPettyCash.belongsTo(Resident, { foreignKey: 'residentId', as: 'resident', constraints: false })
+Resident.hasMany(ResidentPettyCash, { foreignKey: 'residentId', as: 'pettyCashEntries', constraints: false })
+ResidentPettyCash.belongsTo(Property, { foreignKey: 'locationId', as: 'location' })
+ResidentPettyCash.belongsTo(User, { foreignKey: 'createdBy', as: 'createdByUser', constraints: false })
+ResidentPettyCash.belongsTo(User, { foreignKey: 'deletedBy', as: 'deletedByUser', constraints: false })
+export { ResidentPettyCash }
+
+// ── Vendor payments (Department Budget & Expense) ────────────────────────────
+Property.hasMany(VendorPayment, { foreignKey: 'locationId', as: 'vendorPayments' })
+VendorPayment.belongsTo(Property, { foreignKey: 'locationId', as: 'location' })
+VendorPayment.belongsTo(PettyCashCategory, { foreignKey: 'categoryId', as: 'categoryMaster', constraints: false })
+VendorPayment.belongsTo(InventoryVendor, { foreignKey: 'supplierId', as: 'supplier', constraints: false })
+VendorPayment.belongsTo(InventoryPurchaseOrder, { foreignKey: 'poId', as: 'purchaseOrder', constraints: false })
+VendorPayment.belongsTo(Resident, { foreignKey: 'residentId', as: 'resident', constraints: false })
+VendorPayment.belongsTo(PettyCash, { foreignKey: 'pettyCashId', as: 'pettyCashEntry', constraints: false })
+VendorPayment.belongsTo(PoPayment, { foreignKey: 'poPaymentId', as: 'poPayment', constraints: false })
+VendorPayment.belongsTo(AssetVendor, { foreignKey: 'assetVendorId', as: 'assetVendor', constraints: false })
+VendorPayment.belongsTo(AssetServiceLog, { foreignKey: 'serviceLogId', as: 'serviceLog', constraints: false })
+VendorPayment.belongsTo(AssetServicePayment, {
+  foreignKey: 'servicePaymentId',
+  as: 'servicePayment',
+  constraints: false,
+})
+VendorPayment.belongsTo(User, { foreignKey: 'createdBy', as: 'createdByUser', constraints: false })
+VendorPayment.belongsTo(User, { foreignKey: 'deletedBy', as: 'deletedByUser', constraints: false })
+VendorPayment.hasMany(VendorPaymentLineItem, { foreignKey: 'vendorPaymentId', as: 'lineItems' })
+VendorPaymentLineItem.belongsTo(VendorPayment, { foreignKey: 'vendorPaymentId', as: 'vendorPayment' })
+VendorPayment.hasMany(VendorPaymentDocument, { foreignKey: 'vendorPaymentId', as: 'documents' })
+VendorPaymentDocument.belongsTo(VendorPayment, { foreignKey: 'vendorPaymentId', as: 'vendorPayment' })
+
+export { VendorPayment, VendorPaymentLineItem, VendorPaymentDocument }
 
 // ── Resident life record (MCCD) ────────────────────────────────────────────
 ResidentLifeRecord.belongsTo(Resident, { foreignKey: 'residentId', as: 'resident' })
