@@ -54,6 +54,7 @@ export const assignMedicalTicketSchema = z.object({
     .uuid({ error: 'Choose a doctor or nurse to assign.' }),
   /** The assignee is off shift and the admin confirmed. */
   confirmOffShift: z.boolean({ error: 'confirmOffShift must be true or false.' }).optional().default(false),
+  instruction: optionalText(1000, 'Instruction'),
 })
 
 /**
