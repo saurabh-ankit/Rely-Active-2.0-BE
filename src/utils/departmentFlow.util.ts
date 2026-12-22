@@ -41,9 +41,13 @@ const CODE_ALIASES: Record<string, DepartmentFlow> = {
 
 type DeptLike = { code?: string | null; flowCode?: string | null; name?: string | null } | null | undefined
 
+/** Departments created in Global Settings have codes like D_NIGHT_CREW. */
+export const CUSTOM_DEPARTMENT_CODE_PREFIX = 'D_'
+
 /**
- * The flow of a department: its flowCode; else its code when that is a standard one. Departments
- * without either are matched on their name, as before flows existed.
+ * The flow of a department: its flowCode; else its code when that is a standard one. Older departments
+ * without either are matched on their name, as before flows existed. A department created in Global
+ * Settings without a workflow has none: it is for Admins only (see isAdminOnlyDepartment).
  */
 export function flowOf(dept: DeptLike): DepartmentFlow | null {
   if (!dept) return null
@@ -52,6 +56,7 @@ export function flowOf(dept: DeptLike): DepartmentFlow | null {
   if (dept.flowCode) return null
   const code = (dept.code || '').toUpperCase()
   if (isDepartmentFlow(code)) return code
+  if (code.startsWith(CUSTOM_DEPARTMENT_CODE_PREFIX)) return null
   if (CODE_ALIASES[code]) return CODE_ALIASES[code]!
   const n = (dept.name || '').toUpperCase()
   if (n.includes('REPAIR') || n.includes('MAINTENANCE') || n.includes('R&M')) return 'RNM'
@@ -65,6 +70,9 @@ export function flowOf(dept: DeptLike): DepartmentFlow | null {
   if (n.includes('AMENIT')) return 'AMN'
   return null
 }
+
+/** A department with no workflow: only Admins can hold its designations, never Operational Staff. */
+export const isAdminOnlyDepartment = (dept: DeptLike): boolean => !!dept && flowOf(dept) === null
 
 /** `where` for departments of one or more flows. */
 export function flowWhere(flows: DepartmentFlow | DepartmentFlow[]) {

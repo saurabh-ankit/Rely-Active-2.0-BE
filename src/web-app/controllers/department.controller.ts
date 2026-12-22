@@ -1,7 +1,7 @@
 import type { Request, Response } from 'express'
 import { Op, QueryTypes, type Transaction } from 'sequelize'
 import sequelize from '../../config/db/index.js'
-import { Department, JobCategory } from '../../models/index.js'
+import { Department, Designation, JobCategory, UserLocation } from '../../models/index.js'
 import { getCrmDepartment } from '../../services/crmIntegration.service.js'
 import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
 import { HttpError } from '../../middlewares/error/http-error.js'
@@ -135,6 +135,11 @@ async function ensureStandardDepartmentsAndJobCategories() {
   await getCrmDepartment()
 }
 
+/** Active designations of a department loaded with its `designations`, in order. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const designationsOf = (d: any): Array<{ id: string; name: string }> =>
+  ((d.designations || []) as Designation[]).map((x) => ({ id: x.id, name: x.name }))
+
 export async function getAllDepartments(req: Request, res: Response): Promise<void> {
   try {
     // Ensure standard operational departments and job categories exist
@@ -159,8 +164,19 @@ export async function getAllDepartments(req: Request, res: Response): Promise<vo
           where: { isActive: true },
           required: false,
         },
+        {
+          model: Designation,
+          as: 'designations',
+          where: { isActive: true },
+          required: false,
+          attributes: ['id', 'name', 'sortOrder'],
+        },
       ],
-      order: [['name', 'ASC']],
+      order: [
+        ['name', 'ASC'],
+        [{ model: Designation, as: 'designations' }, 'sortOrder', 'ASC'],
+        [{ model: Designation, as: 'designations' }, 'name', 'ASC'],
+      ],
     })
 
     const RNM_CATS = ['Electrical', 'Carpentry', 'Plumbing', 'Miscellaneous']
@@ -190,6 +206,7 @@ export async function getAllDepartments(req: Request, res: Response): Promise<vo
           code: d.code,
           flowCode: flowOf(d),
           isCustom: isCustomDepartment(d),
+          designations: designationsOf(d),
           name: d.name,
           description: d.description,
           jobCategories: filteredJobCats,
@@ -210,6 +227,7 @@ export async function getAllDepartments(req: Request, res: Response): Promise<vo
           code: d.code,
           flowCode: flowOf(d),
           isCustom: isCustomDepartment(d),
+          designations: designationsOf(d),
           name: d.name,
           description: d.description,
           jobCategories: [
@@ -229,6 +247,7 @@ export async function getAllDepartments(req: Request, res: Response): Promise<vo
         code: d.code,
         flowCode: flowOf(d),
         isCustom: isCustomDepartment(d),
+        designations: designationsOf(d),
         name: d.name,
         description: d.description,
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -329,22 +348,51 @@ const jobCategoryJson = (j: JobCategory) => ({ id: j.id, code: j.code, name: j.n
 
 async function departmentJson(dept: Department, transaction?: Transaction) {
   const flow = flowOf(dept)
+  const designations = await Designation.findAll({
+    where: { departmentId: dept.id, isActive: true },
+    order: [
+      ['sortOrder', 'ASC'],
+      ['name', 'ASC'],
+    ],
+    ...(transaction ? { transaction } : {}),
+  })
   return {
     id: dept.id,
     code: dept.code,
     flowCode: flow,
-    isCustom: true,
+    isCustom: isCustomDepartment(dept),
     isActive: dept.isActive !== false,
     name: dept.name,
     description: dept.description,
     jobCategories: (await workflowJobCategories(flow, transaction)).map(jobCategoryJson),
+    designations: designations.map((x) => ({ id: x.id, name: x.name })),
   }
 }
 
 /**
- * POST /departments: a new department in one of the flows. Body: { name, flowCode }.
- * Its staff then work in that flow (L3 screens, tickets, roster, ...) under the department's own name,
- * with the flow's job categories (a custom department has none of its own). Super Admins and Admins only.
+ * A flowCode from a request: one of the flows a custom department can use, or null (empty) for a
+ * department without a workflow, which is for Admins only.
+ */
+function readFlowCode(raw: unknown): string | null {
+  const flowCode = String(raw ?? '')
+    .trim()
+    .toUpperCase()
+  if (!flowCode || flowCode === 'NONE') return null
+  if (!isDepartmentFlow(flowCode) || !CUSTOM_DEPARTMENT_FLOWS.includes(flowCode)) {
+    throw new HttpError(400, 'Choose a workflow from the list, or none for an Admins-only department.')
+  }
+  return flowCode
+}
+
+const describe = (name: string, flowCode: string | null) =>
+  flowCode && isDepartmentFlow(flowCode) ? `${name} (${DEPARTMENT_FLOWS[flowCode]})` : `${name} (Admins only)`
+
+/**
+ * POST /departments: a new department. Body: { name, flowCode? }.
+ * With a flowCode its staff work in that flow (L3 screens, tickets, roster, ...) under the department's
+ * own name, with the flow's job categories (a custom department has none of its own). Without one it is
+ * for Admins only: Operational Staff can't be put in it. Admins of any department hold one of its
+ * designations (no workflow for them). Super Admins and Admins only.
  */
 export async function createDepartment(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
@@ -352,12 +400,9 @@ export async function createDepartment(req: AuthenticatedRequest, res: Response)
 
     const body = (req.body || {}) as Record<string, unknown>
     const name = cleanName(body.name)
-    const flowCode = String(body.flowCode ?? body.flow_code ?? '').toUpperCase()
+    const flowCode = readFlowCode(body.flowCode ?? body.flow_code)
     if (!name) throw new HttpError(400, 'Enter a department name.')
     if (name.length > NAME_MAX) throw new HttpError(400, `Department names can be at most ${NAME_MAX} characters.`)
-    if (!isDepartmentFlow(flowCode) || !CUSTOM_DEPARTMENT_FLOWS.includes(flowCode)) {
-      throw new HttpError(400, 'Choose the flow this department works in.')
-    }
 
     await assertNameFree(name)
 
@@ -374,7 +419,7 @@ export async function createDepartment(req: AuthenticatedRequest, res: Response)
           name,
           // Company-wide: a department applies at every property.
           locationId: null,
-          description: `${name} (${DEPARTMENT_FLOWS[flowCode]})`,
+          description: describe(name, flowCode),
           isActive: true,
           createdBy: callerId ?? null,
         },
@@ -397,6 +442,10 @@ export async function createDepartment(req: AuthenticatedRequest, res: Response)
 async function staffCounts(transaction?: Transaction): Promise<{
   byDepartment: Map<string, number>
   byDepartmentCategory: Map<string, number>
+  /** People holding each designation (any role). */
+  byDesignation: Map<string, number>
+  /** Admins whose designation is in each department (Admin rows have no departmentId). */
+  adminsByDepartment: Map<string, number>
 }> {
   const opts = { type: QueryTypes.SELECT, ...(transaction ? { transaction } : {}) } as const
   const people = await sequelize.query<{ departmentId: string; n: number }>(
@@ -415,9 +464,29 @@ async function staffCounts(transaction?: Transaction): Promise<{
       GROUP BY ul.departmentId, ul.jobCategoryId`,
     opts,
   )
+  const titles = await sequelize.query<{ designationId: string; n: number }>(
+    `SELECT ul.designationId, COUNT(DISTINCT ul.userId) AS n
+       FROM user_locations ul
+       JOIN users u ON u.id = ul.userId AND u.isDeleted = 0
+      WHERE ul.isDeleted = 0 AND ul.isActive = 1 AND ul.designationId IS NOT NULL
+      GROUP BY ul.designationId`,
+    opts,
+  )
+  const admins = await sequelize.query<{ departmentId: string; n: number }>(
+    `SELECT ds.departmentId, COUNT(DISTINCT ul.userId) AS n
+       FROM user_locations ul
+       JOIN users u ON u.id = ul.userId AND u.isDeleted = 0
+       JOIN roles r ON r.id = ul.roleId AND r.code = 'ADMIN'
+       JOIN designations ds ON ds.id = ul.designationId
+      WHERE ul.isDeleted = 0 AND ul.isActive = 1
+      GROUP BY ds.departmentId`,
+    opts,
+  )
   return {
     byDepartment: new Map(people.map((r) => [r.departmentId, Number(r.n)])),
     byDepartmentCategory: new Map(cats.map((r) => [`${r.departmentId}|${r.jobCategoryId}`, Number(r.n)])),
+    byDesignation: new Map(titles.map((r) => [r.designationId, Number(r.n)])),
+    adminsByDepartment: new Map(admins.map((r) => [r.departmentId, Number(r.n)])),
   }
 }
 
@@ -431,10 +500,15 @@ export async function getManagedDepartments(req: AuthenticatedRequest, res: Resp
     await requireDepartmentAdmin(req, 'Only a Super Admin or an Admin can manage departments.')
     await ensureStandardDepartmentsAndJobCategories()
     const departments = await Department.findAll({
-      include: [{ model: JobCategory, as: 'jobCategories', required: false, where: { isActive: true } }],
+      include: [
+        { model: JobCategory, as: 'jobCategories', required: false, where: { isActive: true } },
+        { model: Designation, as: 'designations', required: false },
+      ],
       order: [
         ['name', 'ASC'],
         [{ model: JobCategory, as: 'jobCategories' }, 'name', 'ASC'],
+        [{ model: Designation, as: 'designations' }, 'sortOrder', 'ASC'],
+        [{ model: Designation, as: 'designations' }, 'name', 'ASC'],
       ],
     })
     const counts = await staffCounts()
@@ -456,6 +530,13 @@ export async function getManagedDepartments(req: AuthenticatedRequest, res: Resp
           isCustom: custom,
           isActive: d.isActive !== false,
           staffCount: counts.byDepartment.get(d.id) || 0,
+          adminCount: counts.adminsByDepartment.get(d.id) || 0,
+          designations: ((d as Department & { designations?: Designation[] }).designations || []).map((x) => ({
+            id: x.id,
+            name: x.name,
+            isActive: x.isActive !== false,
+            staffCount: counts.byDesignation.get(x.id) || 0,
+          })),
           jobCategories: (source ? catsOf(source) : []).map((j) => ({
             ...jobCategoryJson(j),
             isActive: true,
@@ -472,7 +553,7 @@ export async function getManagedDepartments(req: AuthenticatedRequest, res: Resp
 /**
  * PATCH /departments/:id: change a custom department. Body (all optional): { name, flowCode, isActive }.
  * - flowCode can change only while nobody works in the department (their L3 screens and job
- *   categories would change).
+ *   categories would change). An empty flowCode makes it Admins only.
  * - isActive false (deactivate) only while nobody works in it.
  * Standard departments can't be changed. Job categories come from the workflow.
  */
@@ -487,6 +568,17 @@ export async function updateDepartment(req: AuthenticatedRequest, res: Response)
   } catch (err: unknown) {
     sendError(res, err)
   }
+}
+
+/** Admin rows whose designation is in this department show its new name. */
+async function syncAdminDepartmentLabels(departmentId: string, name: string, transaction: Transaction) {
+  await sequelize.query(
+    `UPDATE user_locations ul
+       JOIN designations ds ON ds.id = ul.designationId AND ds.departmentId = :departmentId
+       JOIN roles r ON r.id = ul.roleId AND r.code = 'ADMIN'
+        SET ul.departmentLabel = :name`,
+    { replacements: { departmentId, name }, transaction },
+  )
 }
 
 /** DELETE /departments/:id: deactivate a custom department nobody works in. */
@@ -512,7 +604,9 @@ async function applyDepartmentChange(
   if (!dept) throw new HttpError(404, 'Department not found.')
   if (!isCustomDepartment(dept)) throw new HttpError(400, "Standard departments can't be changed.")
 
-  const staff = (await staffCounts(transaction)).byDepartment.get(dept.id) || 0
+  const counts = await staffCounts(transaction)
+  const staff = counts.byDepartment.get(dept.id) || 0
+  const admins = counts.adminsByDepartment.get(dept.id) || 0
   const inUse = (what: string) =>
     new HttpError(
       409,
@@ -531,29 +625,164 @@ async function applyDepartmentChange(
   }
   if (wantActive && (name !== dept.name || dept.isActive === false)) await assertNameFree(name, dept.id, transaction)
 
-  let flowCode = flowOf(dept)
+  let flowCode: string | null = flowOf(dept)
   if (has('flowCode') || has('flow_code')) {
-    const next = String(body.flowCode ?? body.flow_code ?? '').toUpperCase()
-    if (!isDepartmentFlow(next) || !CUSTOM_DEPARTMENT_FLOWS.includes(next)) {
-      throw new HttpError(400, 'Choose the flow this department works in.')
-    }
-    if (next !== flowCode && staff > 0) throw inUse('change its flow')
+    const next = readFlowCode(body.flowCode ?? body.flow_code)
+    if (next !== flowCode && staff > 0) throw inUse('change its workflow')
     flowCode = next
   }
   if (!wantActive && dept.isActive !== false && staff > 0) throw inUse('deactivate it')
+  if (!wantActive && dept.isActive !== false && admins > 0) {
+    throw new HttpError(
+      409,
+      `${admins} ${admins === 1 ? 'admin has' : 'admins have'} a designation in ${dept.name}. Give them another designation before you deactivate it.`,
+      { adminCount: admins },
+    )
+  }
 
+  const renamed = name !== dept.name
   await dept.update(
     {
       name,
       flowCode,
       locationId: null,
-      description: flowCode ? `${name} (${DEPARTMENT_FLOWS[flowCode]})` : dept.description,
+      description: describe(name, flowCode),
       isActive: wantActive,
       updatedBy: callerId,
     },
     { transaction },
   )
+  // Admin rows show their designation's department by name: keep it in step.
+  if (renamed) await syncAdminDepartmentLabels(dept.id, name, transaction)
   return departmentJson(dept, transaction)
+}
+
+/* ------------------------------------------------------------------ designations */
+
+const DESIGNATION_MAX = 100
+
+/** Only Super Admins manage designations. Returns the caller's id. */
+async function requireSuperAdmin(req: AuthenticatedRequest, message: string): Promise<string | null> {
+  const callerId = req.user?.id
+  const ctx = callerId ? await AuthorizationService.getUserAuthorizationContext(callerId) : null
+  if (!ctx?.isSuperAdmin) throw new HttpError(403, message)
+  return callerId ?? null
+}
+
+function readDesignationName(raw: unknown): string {
+  const name = cleanName(raw)
+  if (!name) throw new HttpError(400, 'Enter a designation name.')
+  if (name.length > DESIGNATION_MAX) {
+    throw new HttpError(400, `Designation names can be at most ${DESIGNATION_MAX} characters.`)
+  }
+  return name
+}
+
+/** No other active designation of the department has this name (case ignored). */
+async function assertDesignationNameFree(
+  departmentId: string,
+  name: string,
+  exceptId: string | undefined,
+  transaction: Transaction,
+): Promise<void> {
+  const clash = await Designation.findOne({
+    where: {
+      departmentId,
+      isActive: true,
+      ...(exceptId ? { id: { [Op.ne]: exceptId } } : {}),
+      [Op.and]: [sequelize.where(sequelize.fn('LOWER', sequelize.col('name')), name.toLowerCase())],
+    },
+    attributes: ['id'],
+    transaction,
+  })
+  if (clash) throw new HttpError(409, `This department already has a designation called "${name}".`)
+}
+
+const designationJson = (d: Designation, staffCount = 0) => ({
+  id: d.id,
+  departmentId: d.departmentId,
+  name: d.name,
+  isActive: d.isActive !== false,
+  staffCount,
+})
+
+/**
+ * POST /departments/:id/designations: a new designation in a department (standard or custom).
+ * Body: { name }. Super Admins only. A deactivated one of the same name is switched back on.
+ */
+export async function createDesignation(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const callerId = await requireSuperAdmin(req, 'Only a Super Admin can add designations.')
+    const name = readDesignationName((req.body || {}).name)
+    const result = await sequelize.transaction(async (transaction) => {
+      const dept = await Department.findByPk(String(req.params.id), { transaction })
+      if (!dept) throw new HttpError(404, 'Department not found.')
+      if (dept.isActive === false) throw new HttpError(400, `${dept.name} is no longer active.`)
+      await assertDesignationNameFree(dept.id, name, undefined, transaction)
+      const off = await Designation.findOne({
+        where: {
+          departmentId: dept.id,
+          isActive: false,
+          [Op.and]: [sequelize.where(sequelize.fn('LOWER', sequelize.col('name')), name.toLowerCase())],
+        },
+        transaction,
+      })
+      if (off) {
+        await off.update({ name, isActive: true, updatedBy: callerId }, { transaction })
+        await UserLocation.update({ roleName: name }, { where: { designationId: off.id }, transaction })
+        return off
+      }
+      const max = (await Designation.max('sortOrder', { where: { departmentId: dept.id }, transaction })) as
+        number | null
+      return Designation.create(
+        {
+          departmentId: dept.id,
+          name,
+          sortOrder: (max ?? 0) + 1,
+          isActive: true,
+          createdBy: callerId,
+          updatedBy: callerId,
+        },
+        { transaction },
+      )
+    })
+    res.status(201).json({ success: true, message: 'Designation added', data: designationJson(result) })
+  } catch (err: unknown) {
+    sendError(res, err)
+  }
+}
+
+/**
+ * PATCH /departments/designations/:designationId: rename or (de)activate a designation.
+ * Body (optional): { name, isActive }. A rename shows on everyone holding it. Deactivating keeps it
+ * on the people who hold it, but it can't be chosen for anyone else. Super Admins only.
+ */
+export async function updateDesignation(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const callerId = await requireSuperAdmin(req, 'Only a Super Admin can change designations.')
+    const body = (req.body || {}) as Record<string, unknown>
+    const has = (k: string) => Object.prototype.hasOwnProperty.call(body, k)
+    const result = await sequelize.transaction(async (transaction) => {
+      const d = await Designation.findByPk(String(req.params.designationId), {
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      })
+      if (!d) throw new HttpError(404, 'Designation not found.')
+      const name = has('name') ? readDesignationName(body.name) : d.name
+      const isActive = has('isActive') ? body.isActive !== false : d.isActive !== false
+      if (isActive && (name !== d.name || d.isActive === false)) {
+        await assertDesignationNameFree(d.departmentId, name, d.id, transaction)
+      }
+      const renamed = name !== d.name
+      await d.update({ name, isActive, updatedBy: callerId }, { transaction })
+      if (renamed) await UserLocation.update({ roleName: name }, { where: { designationId: d.id }, transaction })
+      const holders = (await staffCounts(transaction)).byDesignation.get(d.id) || 0
+      return designationJson(d, holders)
+    })
+    res.status(200).json({ success: true, message: 'Designation saved', data: result })
+  } catch (err: unknown) {
+    sendError(res, err)
+  }
 }
 
 function sendError(res: Response, err: unknown): void {

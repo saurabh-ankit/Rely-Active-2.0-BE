@@ -22,7 +22,6 @@ const mockState = {
   syncSuperAdminLocations: vi.fn(async () => undefined),
   assertCanDemoteSuperAdmin: vi.fn(async () => undefined),
   userLocationDestroy: vi.fn(async () => 1),
-  employeeManagerDestroy: vi.fn(async () => 0),
 }
 
 vi.mock('../../config/db/index.js', () => ({
@@ -75,6 +74,10 @@ vi.mock('../../services/userRoles.service.js', () => ({
 
 vi.mock('../../utils/reportingAdmin.util.js', () => ({
   adminLocIdsOf: vi.fn(async () => []),
+  managerLocIdsOf: vi.fn(async () => []),
+  setReportsTo: vi.fn(async () => undefined),
+  setRoleReportsTo: vi.fn(async () => undefined),
+  validateRoleReportsTo: vi.fn(async () => null),
   clearReportsAfterAdminChange: vi.fn(async () => undefined),
   RETIRED_ROLE_CODES: ['MANAGER'],
   validateReportingAdmins: vi.fn(async () => null),
@@ -103,6 +106,10 @@ vi.mock('../../services/authorization.service.js', () => ({
 }))
 
 vi.mock('../../models/index.js', () => ({
+  StaffAmenityAssignment: {},
+  Amenity: {},
+  PropertyAmenity: {},
+  Designation: {},
   Department: {},
   JobCategory: {},
   Property: {},
@@ -112,9 +119,6 @@ vi.mock('../../models/index.js', () => ({
       id: `role-${where.code}`,
       code: where.code,
     })),
-  },
-  EmployeeManager: {
-    destroy: mockState.employeeManagerDestroy,
   },
   UserLocation: {
     findOne: vi.fn(async () => null),

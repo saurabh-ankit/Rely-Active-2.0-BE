@@ -40,11 +40,11 @@ import { PlatformSwitchToken } from './platformSwitchToken.model.js'
 import { UserDetail } from './userDetail.model.js'
 import { Department } from './department.model.js'
 import { JobCategory } from './jobCategory.model.js'
+import { Designation } from './designation.model.js'
 import { Role } from './role.model.js'
 import { UserLocation } from './userLocation.model.js'
 import { Resource } from './resource.model.js'
 import { UserLocationPermission } from './userLocationPermission.model.js'
-import { EmployeeManager } from './employeeManager.model.js'
 import { Resident } from './resident.model.js'
 import { ResidentFamilyMember } from './residentFamilyMember.model.js'
 import { AssetCategory } from './assetCategory.model.js'
@@ -554,6 +554,8 @@ UserDetail.belongsTo(User, { foreignKey: 'userId', as: 'user' })
 // ── Department & JobCategory ────────────────────────────────────────────────
 Department.hasMany(JobCategory, { foreignKey: 'departmentId', as: 'jobCategories' })
 JobCategory.belongsTo(Department, { foreignKey: 'departmentId', as: 'department' })
+Department.hasMany(Designation, { foreignKey: 'departmentId', as: 'designations' })
+Designation.belongsTo(Department, { foreignKey: 'departmentId', as: 'department' })
 
 // ── User <-> UserLocation <-> Property / Role ───────────────────────────────
 User.hasMany(UserLocation, { foreignKey: 'userId', as: 'userLocations' })
@@ -573,6 +575,9 @@ UserLocation.belongsTo(Department, { foreignKey: 'departmentId', as: 'department
 
 JobCategory.hasMany(UserLocation, { foreignKey: 'jobCategoryId', as: 'userLocations' })
 UserLocation.belongsTo(JobCategory, { foreignKey: 'jobCategoryId', as: 'jobCategory' })
+
+Designation.hasMany(UserLocation, { foreignKey: 'designationId', as: 'userLocations' })
+UserLocation.belongsTo(Designation, { foreignKey: 'designationId', as: 'designation' })
 
 User.belongsToMany(Role, {
   through: { model: UserLocation, unique: false },
@@ -600,11 +605,8 @@ Property.belongsToMany(User, {
   as: 'assignedUsers',
 })
 
-// ── EmployeeManager associations ───────────────────────────────────────────
-User.hasMany(EmployeeManager, { foreignKey: 'userId', as: 'employeeManagers' })
-EmployeeManager.belongsTo(User, { foreignKey: 'userId', as: 'employee' })
-EmployeeManager.belongsTo(User, { foreignKey: 'managerId', as: 'manager' })
-EmployeeManager.belongsTo(Property, { foreignKey: 'locId', as: 'property' })
+// Reports to, per property: who the person reports to there.
+UserLocation.belongsTo(User, { foreignKey: 'reportingToId', as: 'reportingTo', constraints: false })
 
 User.hasMany(PlatformSwitchToken, { foreignKey: 'userId', as: 'platformSwitchTokens', onDelete: 'CASCADE' })
 PlatformSwitchToken.belongsTo(User, { foreignKey: 'userId', as: 'user' })
@@ -1284,11 +1286,11 @@ export {
   UserDetail,
   Department,
   JobCategory,
+  Designation,
   Role,
   UserLocation,
   Resource,
   UserLocationPermission,
-  EmployeeManager,
   Resident,
   ResidentFamilyMember,
   AssetCategory,

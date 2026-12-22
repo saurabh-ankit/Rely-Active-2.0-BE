@@ -126,6 +126,17 @@ const roleEntrySchema = z
 
 const rolesField = z.array(roleEntrySchema).min(1, 'Add at least one role').optional()
 
+/** Reports to per role at a property: departmentId null = the Admin role. */
+const reportsToField = z
+  .array(
+    z.object({
+      locId: z.string(),
+      departmentId: z.string().nullable().optional(),
+      managerId: z.string().nullable().optional(),
+    }),
+  )
+  .optional()
+
 export const createUserSchema = z
   .object({
     firstName: optionalNameField,
@@ -174,6 +185,7 @@ export const createUserSchema = z
     primarySpecializationId: z.string().nullable().optional(),
     managerId: z.string().nullable().optional(),
     manager_id: z.string().nullable().optional(),
+    reportsTo: reportsToField,
     // CRM users: Rely CRM job category code + reporting manager email (validated live against the CRM).
     crmJobCategoryCode: z.string().trim().max(50).nullable().optional(),
     crm_job_category_code: z.string().trim().max(50).nullable().optional(),
@@ -293,6 +305,7 @@ export const updateUserSchema = z
     crm_reporting_to_email: z.string().trim().max(255).nullable().optional(),
     propertyManagers: z.record(z.string(), z.string().nullable().optional()).optional(),
     property_managers: z.record(z.string(), z.string().nullable().optional()).optional(),
+    reportsTo: reportsToField,
     roles: rolesField,
     ...profileFields,
   })

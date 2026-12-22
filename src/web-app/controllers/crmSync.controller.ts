@@ -4,7 +4,7 @@ import bcrypt from 'bcryptjs'
 import { Op, type Transaction } from 'sequelize'
 import sequelize from '../../config/db/index.js'
 import { HttpError } from '../../middlewares/error/http-error.js'
-import { Department, EmployeeManager, Property, Role, User, UserDetail, UserLocation } from '../../models/index.js'
+import { Department, Property, Role, User, UserDetail, UserLocation } from '../../models/index.js'
 import {
   CRM_USER_ROLE_CODE,
   createActiveSwitchCode,
@@ -270,7 +270,6 @@ export async function syncFromCrm(req: Request, res: Response): Promise<void> {
       } else {
         if (linkState?.isSuperAdmin) {
           await UserLocation.destroy({ where: { userId: user.id }, force: true, transaction })
-          await EmployeeManager.destroy({ where: { userId: user.id }, force: true, transaction })
         }
         // A CRM user holds no property: users.isCrmUser marks them. Drop any CRM_USER rows left from before.
         const crmUserRole = await Role.findOne({ where: { code: CRM_USER_ROLE_CODE }, transaction })
