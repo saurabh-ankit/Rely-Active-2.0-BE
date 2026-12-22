@@ -21,6 +21,10 @@ export interface SendPushToTokensInput {
   androidChannelId?: string
   /** res/raw sound the app ships (Android 7 and older; newer versions use the channel's sound). */
   androidSound?: string
+  /** iOS sound file in the app bundle (default: the system sound). */
+  iosSound?: string
+  /** iOS: break through Focus / notification summary (medical emergencies). */
+  iosTimeSensitive?: boolean
   /** Drop the push if it can't be delivered within this time (e.g. a gate approval). */
   ttlSeconds?: number
 }
@@ -146,7 +150,8 @@ export async function sendPushToTokens(input: SendPushToTokensInput): Promise<Se
         apns: {
           payload: {
             aps: {
-              sound: 'default',
+              sound: input.iosSound || 'default',
+              ...(input.iosTimeSensitive ? { 'interruption-level': 'time-sensitive' } : {}),
             },
           },
         },

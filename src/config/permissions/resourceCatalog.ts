@@ -120,6 +120,11 @@ export const RESOURCE_CATALOG = [
       { key: 'MEDICAL.CARE_TASKS', name: 'Care tasks', description: 'Care tasks and assignments' },
       { key: 'MEDICAL.CARE_PACKAGES', name: 'Care packages', description: 'Care packages' },
       { key: 'MEDICAL.SUBSCRIPTIONS', name: 'Subscriptions', description: 'Package subscriptions' },
+      {
+        key: 'MEDICAL.EMERGENCY_TICKETS',
+        name: 'Emergency tickets',
+        description: "Residents' medical emergencies: assign a doctor or nurse, follow up",
+      },
     ],
   },
   {

@@ -86,10 +86,15 @@ export const ANDROID_CHANNELS = {
   TICKETS: 'tickets_v2',
   GATE_APPROVALS: 'gate_approvals_v2',
   GATE_UPDATES: 'gate_updates_v2',
+  /** Medical emergencies: their own, more urgent sound (the apps create this channel). */
+  MEDICAL_EMERGENCY: 'medical_emergency_v1',
 } as const
 
 /** The apps' notification sound (android/app/src/main/res/raw/rely_alert.mp3). */
 export const ANDROID_NOTIFICATION_SOUND = 'rely_alert'
+
+/** The medical emergency sound (Android res/raw/rely_medical_alert.mp3, iOS rely_medical_alert.wav). */
+export const MEDICAL_NOTIFICATION_SOUND = 'rely_medical_alert'
 
 /** Gate approval requests (and their "already decided" follow-ups) are handled by the app itself. */
 const DATA_ONLY_EVENTS = new Set(['GATE_VISITOR_APPROVAL_REQUESTED', 'GATE_VISITOR_DECIDED'])
@@ -98,6 +103,18 @@ const DATA_ONLY_EVENTS = new Set(['GATE_VISITOR_APPROVAL_REQUESTED', 'GATE_VISIT
 const GATE_APPROVAL_TTL_SECONDS = 10 * 60
 
 function pushOptions(event: NotificationEvent) {
+  if (event.module === 'MEDICAL_EMERGENCY') {
+    // Only the urgent steps (raised, assigned, reminders) get the alarm; updates use the normal sound.
+    const urgent = event.severity === 'CRITICAL'
+    return urgent
+      ? {
+          androidChannelId: ANDROID_CHANNELS.MEDICAL_EMERGENCY,
+          androidSound: MEDICAL_NOTIFICATION_SOUND,
+          iosSound: `${MEDICAL_NOTIFICATION_SOUND}.wav`,
+          iosTimeSensitive: true,
+        }
+      : { androidChannelId: ANDROID_CHANNELS.TICKETS, androidSound: ANDROID_NOTIFICATION_SOUND }
+  }
   if (event.module === 'GATE') {
     const dataOnly = DATA_ONLY_EVENTS.has(event.eventCode)
     return {
