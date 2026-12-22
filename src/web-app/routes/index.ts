@@ -2,6 +2,7 @@ import centerInventoryRouter from './center-inventory.routes.js'
 import inventoryRouter from './inventory.routes.js'
 import { Router } from 'express'
 import authRouter from './auth.routes.js'
+import crmRouter from './crm.routes.js'
 import companyRouter from './company.routes.js'
 import propertyRouter from './property.routes.js'
 import userRouter from './user.routes.js'
@@ -46,6 +47,7 @@ apiRouter.get('/', (_request, response) =>
 )
 
 apiRouter.use('/auth', authRouter)
+apiRouter.use('/crm', crmRouter)
 apiRouter.use('/users', userRouter)
 apiRouter.use('/roles', roleRouter)
 apiRouter.use('/permissions', permissionRouter)

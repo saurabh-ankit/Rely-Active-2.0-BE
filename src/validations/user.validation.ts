@@ -158,10 +158,10 @@ export const createUserSchema = z
       'Emergency contact number must start with a digit between 6-9 and be exactly 10 digits',
     ),
     roleCode: z.string().optional(),
-    companyId: z.string().optional(),
-    defaultLocationId: z.string().optional(),
-    departmentId: z.string().optional(),
-    jobCategoryId: z.string().optional(),
+    companyId: z.string().nullable().optional(),
+    defaultLocationId: z.string().nullable().optional(),
+    departmentId: z.string().nullable().optional(),
+    jobCategoryId: z.string().nullable().optional(),
     dateOfJoining: optionalDateOfJoining,
     date_of_joining: optionalDateOfJoining,
     propertyIds: z.array(z.string()).optional(),
@@ -171,9 +171,14 @@ export const createUserSchema = z
     locationIds: z.array(z.string()).optional(),
     // Doctors only: specializations assigned with the user.
     specializationIds: z.union([z.array(z.string()), z.string()]).optional(),
-    primarySpecializationId: z.string().optional(),
-    managerId: z.string().optional(),
-    manager_id: z.string().optional(),
+    primarySpecializationId: z.string().nullable().optional(),
+    managerId: z.string().nullable().optional(),
+    manager_id: z.string().nullable().optional(),
+    // CRM users: Rely CRM job category code + reporting manager email (validated live against the CRM).
+    crmJobCategoryCode: z.string().trim().max(50).nullable().optional(),
+    crm_job_category_code: z.string().trim().max(50).nullable().optional(),
+    crmReportingToEmail: z.string().trim().max(255).nullable().optional(),
+    crm_reporting_to_email: z.string().trim().max(255).nullable().optional(),
     roles: rolesField,
     ...profileFields,
   })
@@ -281,6 +286,11 @@ export const updateUserSchema = z
     location_id: z.string().nullable().optional(),
     managerId: z.string().nullable().optional(),
     manager_id: z.string().nullable().optional(),
+    // CRM users: Rely CRM job category code + reporting manager email (validated live against the CRM).
+    crmJobCategoryCode: z.string().trim().max(50).nullable().optional(),
+    crm_job_category_code: z.string().trim().max(50).nullable().optional(),
+    crmReportingToEmail: z.string().trim().max(255).nullable().optional(),
+    crm_reporting_to_email: z.string().trim().max(255).nullable().optional(),
     propertyManagers: z.record(z.string(), z.string().nullable().optional()).optional(),
     property_managers: z.record(z.string(), z.string().nullable().optional()).optional(),
     roles: rolesField,
@@ -321,8 +331,32 @@ export const assignUserRoleSchema = z
     locId: z.string().optional(),
     departmentId: z.string().optional(),
     jobCategoryId: z.string().optional(),
+    crmJobCategoryCode: z.string().trim().max(50).nullable().optional(),
+    crmReportingToEmail: z.string().trim().max(255).nullable().optional(),
   })
   .refine((data) => Boolean(data.roleId || data.roleCode), {
     message: 'Valid roleId or roleCode is required',
     path: ['roleCode'],
   })
+
+export const updateSelfProfileSchema = z
+  .object({
+    firstName: optionalNameField,
+    first_name: optionalNameField,
+    lastName: optionalNameField,
+    last_name: optionalNameField,
+    email: z
+      .string()
+      .optional()
+      .refine((val) => !val || EMAIL_REGEX.test(val.trim()), {
+        message: 'Invalid email address format',
+      }),
+    phone: optionalPhoneField('Phone number must start with a digit between 6-9 and be exactly 10 digits'),
+    password: z
+      .string()
+      .optional()
+      .refine((val) => !val || val.length >= 6, {
+        message: 'Password must be at least 6 characters long',
+      }),
+  })
+  .passthrough()
