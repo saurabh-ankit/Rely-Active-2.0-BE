@@ -28,14 +28,8 @@ import {
 import { VendorDocumentType } from '../models/vendorPaymentDocument.model.js'
 import type { RecordPoPaymentInput } from '../validations/poPayment.validation.js'
 import { createDeductEntries } from './pettyCash.service.js'
-import {
-  debitItems,
-  enforceBudget,
-  itemsFromCategorySplits,
-  reverseSources,
-  type ApprovalBypass,
-} from './expenseBudgetGuard.service.js'
-import { ExpenseSourceType } from '../models/departmentBudgetTransaction.model.js'
+import { enforceBudget, itemsFromCategorySplits, type ApprovalBypass } from './expenseBudgetGuard.service.js'
+import { ExpenseSourceType } from '../models/expenseApprovalRequest.model.js'
 import {
   generateVendorPaymentNumber,
   formatHistoryTimestamp,
@@ -318,22 +312,6 @@ export async function recordPoPayments(
         )
       }
 
-      // Each payment takes its own share from the departments, so voiding one gives back just that share.
-      if (plan) {
-        const weights = plan.splits.map((s) => s.allocatedAmount)
-        for (const p of payments) {
-          const shares = splitProportionally(parseNum(p.amountPaid), weights)
-          await debitItems({
-            locationId,
-            items: budgetItems.map((item, i) => ({ departmentId: item.departmentId, amount: shares[i] ?? 0 })),
-            source: { sourceType: ExpenseSourceType.PO_PAYMENT, sourceId: p.id },
-            requestId: bypass?.requestId,
-            userId,
-            transaction,
-          })
-        }
-      }
-
       if (fromPettyCash && plan) {
         const poNumbers = snapshots.map((s) => s.po.poNumber).join(', ')
         const description = `Amount deducted for supplier ${supplier?.name ?? 'Vendor'} against the following POs: ${poNumbers}`
@@ -449,13 +427,6 @@ export async function voidPoPayment(locationId: string, paymentId: string, reaso
       { isDeleted: true, isActive: false, deletedBy: userId, deletionReason: reason, updatedBy: userId },
       { transaction },
     )
-    // What the payment took from its departments' budgets goes back.
-    await reverseSources({
-      sources: [{ sourceType: ExpenseSourceType.PO_PAYMENT, sourceId: payment.id }],
-      note: `Payment ${payment.paymentNumber} voided`,
-      userId,
-      transaction,
-    })
     await syncPurchaseOrderToVendorPayment(payment.poId, { transaction, userId, actorName: actor.name })
   })
 }

@@ -1,23 +1,15 @@
 import type { Transaction } from 'sequelize'
 import { Op } from 'sequelize'
 import { Department, PettyCashCategory } from '../models/index.js'
-import type { ExpenseSourceType } from '../models/departmentBudgetTransaction.model.js'
 import type { ExpenseApprovalReason } from '../models/expenseApprovalRequest.model.js'
 import { HttpError } from '../middlewares/error/http-error.js'
-import {
-  applyExpenseDelta,
-  debitExpense,
-  evaluateBudgetRules,
-  findBudgetForUpdate,
-  reverseExpense,
-  round2,
-} from './departmentBudget.service.js'
+import { evaluateBudgetRules, findBudgetForUpdate, getDepartmentAvailable, round2 } from './departmentBudget.service.js'
 import { isUserSuperAdmin } from './superAdmin.service.js'
 
 /**
  * The budget check that sits inside every expense write path (petty cash, vendor payments, PO and asset
- * service payments). It runs inside the write's own transaction, with the department's budget locked, so
- * the amount it checks is the amount that will be deducted.
+ * service payments). It runs inside the write's own transaction, with the department's budget locked and its
+ * petty cash balance read at that moment, so the amount it checks against is what the department really has.
  *
  * When an expense needs approval it throws ApprovalRequiredError: the write rolls back, nothing is
  * recorded, and `withApprovalGuard` (expenseApproval.service) turns the error into a request.
@@ -91,15 +83,18 @@ export async function enforceBudget(input: {
   for (const departmentId of [...totals.keys()].sort()) {
     const amount = totals.get(departmentId)!
     const budget = await findBudgetForUpdate(departmentId, input.locationId, input.transaction)
-    const reasons = evaluateBudgetRules(budget, amount)
-    if (reasons.length === 0 || !budget) continue
+    if (!budget || !budget.isActive) continue
+    // What the department has available is its petty cash balance, read now (and held) for this expense.
+    const available = await getDepartmentAvailable(departmentId, input.locationId, input.transaction)
+    const reasons = evaluateBudgetRules(budget, amount, available)
+    if (reasons.length === 0) continue
     violations.push({
       departmentId,
       departmentName: '',
       amount,
       reasons,
       limit: budget.expenseLimit,
-      available: budget.availableAmount,
+      available,
     })
   }
   if (violations.length === 0) return
@@ -112,46 +107,6 @@ export async function enforceBudget(input: {
   const nameOf = new Map(names.map((d) => [d.id, d.name]))
   for (const v of violations) v.departmentName = nameOf.get(v.departmentId) ?? 'Department'
   throw new ApprovalRequiredError(violations)
-}
-
-/**
- * Takes the expense out of each department's budget (one deduction per department, once per source).
- * Everyone's expenses are deducted, Super Admins' too; only the approval step is skipped for them.
- */
-export async function debitItems(input: {
-  locationId: string
-  items: ExpenseItem[]
-  source: { sourceType: ExpenseSourceType; sourceId: string }
-  requestId?: string | null | undefined
-  note?: string | null
-  userId: string | null
-  transaction: Transaction
-}): Promise<void> {
-  const totals = totalsByDepartment(input.items)
-  for (const departmentId of [...totals.keys()].sort()) {
-    await debitExpense({
-      departmentId,
-      locationId: input.locationId,
-      amount: totals.get(departmentId)!,
-      source: input.source,
-      requestId: input.requestId ?? null,
-      note: input.note ?? null,
-      userId: input.userId,
-      transaction: input.transaction,
-    })
-  }
-}
-
-/** Gives back what these expenses took (they were deleted or voided). Each is given back once. */
-export async function reverseSources(input: {
-  sources: Array<{ sourceType: ExpenseSourceType; sourceId: string }>
-  note?: string | null
-  userId: string | null
-  transaction: Transaction
-}): Promise<void> {
-  for (const source of input.sources) {
-    await reverseExpense({ source, note: input.note ?? null, userId: input.userId, transaction: input.transaction })
-  }
 }
 
 /** Petty cash categories → their departments, for expenses split across categories. */
@@ -174,36 +129,33 @@ export async function itemsFromCategorySplits(
 }
 
 /**
- * An expense that was already recorded is being edited: moves the department's budget by the change.
- * Only an increase is checked against the department's rules. An edit cannot be held for approval (there
- * is nothing to replay), so one that needs approval is refused and the user is asked to record the extra
- * amount as a new expense, which can be sent for approval.
+ * An expense that was already recorded is being edited: a higher amount is checked like a new expense of the
+ * difference (a lower one needs no check). An edit cannot be held for approval (there is nothing to replay),
+ * so one that needs approval is refused and the user is asked to record the extra amount as a new expense,
+ * which can be sent for approval.
  */
-export async function reviseExpense(input: {
+export async function enforceEdit(input: {
   locationId: string
   userId: string | null
-  source: { sourceType: ExpenseSourceType; sourceId: string }
   previous: ExpenseItem[]
   next: ExpenseItem[]
   transaction: Transaction
 }): Promise<void> {
   const before = totalsByDepartment(input.previous)
   const after = totalsByDepartment(input.next)
-  const departments = [...new Set([...before.keys(), ...after.keys()])].sort()
-  const deltas = departments
-    .map((departmentId) => ({
-      departmentId,
-      delta: round2((after.get(departmentId) ?? 0) - (before.get(departmentId) ?? 0)),
-    }))
-    .filter((d) => d.delta !== 0)
-  if (deltas.length === 0) return
+  const increases: ExpenseItem[] = []
+  for (const [departmentId, amount] of after) {
+    const more = round2(amount - (before.get(departmentId) ?? 0))
+    if (more > 0) increases.push({ departmentId, amount: more })
+  }
+  if (increases.length === 0) return
 
   try {
     await enforceBudget({
       locationId: input.locationId,
       userId: input.userId,
       transaction: input.transaction,
-      items: deltas.filter((d) => d.delta > 0).map((d) => ({ departmentId: d.departmentId, amount: d.delta })),
+      items: increases,
     })
   } catch (error) {
     if (error instanceof ApprovalRequiredError) {
@@ -215,16 +167,5 @@ export async function reviseExpense(input: {
       )
     }
     throw error
-  }
-
-  for (const { departmentId, delta } of deltas) {
-    await applyExpenseDelta({
-      departmentId,
-      locationId: input.locationId,
-      delta,
-      source: input.source,
-      userId: input.userId,
-      transaction: input.transaction,
-    })
   }
 }

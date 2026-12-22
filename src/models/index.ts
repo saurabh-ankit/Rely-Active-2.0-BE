@@ -21,7 +21,6 @@ import { StaffAmenityAssignment } from './staffAmenityAssignment.model.js'
 import { AmenityArrivalLog } from './amenityArrivalLog.model.js'
 import { PettyCash } from './pettyCash.model.js'
 import { DepartmentBudget } from './departmentBudget.model.js'
-import { DepartmentBudgetTransaction } from './departmentBudgetTransaction.model.js'
 import { ExpenseApprovalRequest } from './expenseApprovalRequest.model.js'
 import { PettyCashCategory } from './pettyCashCategory.model.js'
 import { PettyCashPoAllocation } from './pettyCashPoAllocation.model.js'
@@ -1570,16 +1569,13 @@ Department.hasMany(DepartmentBudget, { foreignKey: 'departmentId', as: 'budgets'
 DepartmentBudget.belongsTo(Department, { foreignKey: 'departmentId', as: 'department' })
 Property.hasMany(DepartmentBudget, { foreignKey: 'locationId', as: 'departmentBudgets' })
 DepartmentBudget.belongsTo(Property, { foreignKey: 'locationId', as: 'location' })
-DepartmentBudget.hasMany(DepartmentBudgetTransaction, { foreignKey: 'budgetId', as: 'transactions' })
-DepartmentBudgetTransaction.belongsTo(DepartmentBudget, { foreignKey: 'budgetId', as: 'budget' })
-DepartmentBudgetTransaction.belongsTo(User, { foreignKey: 'createdBy', as: 'createdByUser', constraints: false })
 ExpenseApprovalRequest.belongsTo(Department, { foreignKey: 'departmentId', as: 'department' })
 ExpenseApprovalRequest.belongsTo(Property, { foreignKey: 'locationId', as: 'location' })
 ExpenseApprovalRequest.belongsTo(User, { foreignKey: 'requestedBy', as: 'requester', constraints: false })
 ExpenseApprovalRequest.belongsTo(User, { foreignKey: 'approverId', as: 'approver', constraints: false })
 ExpenseApprovalRequest.belongsTo(User, { foreignKey: 'decidedBy', as: 'decider', constraints: false })
 
-export { DepartmentBudget, DepartmentBudgetTransaction, ExpenseApprovalRequest }
+export { DepartmentBudget, ExpenseApprovalRequest }
 
 // Purchase order payments
 PoPayment.belongsTo(Property, { foreignKey: 'locationId', as: 'location' })

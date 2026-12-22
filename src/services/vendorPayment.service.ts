@@ -37,14 +37,12 @@ import { ServiceType } from '../enums/billing.enum.js'
 import { invoicedSourceIds } from './billing/invoicedSources.js'
 import { createDeductEntries, getCategoryBalance, type DeductSplit } from './pettyCash.service.js'
 import {
-  debitItems,
   enforceBudget,
   itemsFromCategorySplits,
-  reverseSources,
-  reviseExpense,
+  enforceEdit,
   type ApprovalBypass,
 } from './expenseBudgetGuard.service.js'
-import { ExpenseSourceType } from '../models/departmentBudgetTransaction.model.js'
+import { ExpenseSourceType } from '../models/expenseApprovalRequest.model.js'
 
 // ── Small helpers ─────────────────────────────────────────────────────────────
 
@@ -928,15 +926,6 @@ export async function createVendorPayment(
       )
       if (docs.length) await VendorPaymentDocument.bulkCreate(docRows(record.id, docs, userId), { transaction })
 
-      // What was paid comes out of the departments' budgets (once, here: the petty cash rows above are not counted again).
-      await debitItems({
-        locationId,
-        items: budgetItems,
-        source: { sourceType: ExpenseSourceType.VENDOR_PAYMENT, sourceId: record.id },
-        requestId: bypass?.requestId,
-        userId,
-        transaction,
-      })
       if (bypass)
         await bypass.onCreated(transaction, { entityType: ExpenseSourceType.VENDOR_PAYMENT, entityId: record.id })
       return record.id
@@ -1134,25 +1123,17 @@ export async function updateVendorPayment(
       await assertNotInvoiced([existing.id])
     }
 
-    // More (or less) paid moves the department's budget by the difference. Paying more can't be used to get
-    // around the approval check: an increase that breaks the department's rules is refused here.
-    if (delta !== 0) {
-      const source = { sourceType: ExpenseSourceType.VENDOR_PAYMENT, sourceId: existing.id }
-      const unit =
-        delta > 0
-          ? splits.length
-            ? await itemsFromCategorySplits(splits, transaction)
-            : await itemsFromCategorySplits([{ id: nextCategoryId, allocatedAmount: delta }], transaction)
-          : existing.allocationGroupId
-            ? []
-            : await itemsFromCategorySplits([{ id: existing.categoryId, allocatedAmount: -delta }], transaction)
-      await reviseExpense({
+    // Paying more can't be used to get around the approval check: an increase that breaks the department's
+    // rules is refused here, like a new expense of the extra amount.
+    if (delta > 0) {
+      await enforceEdit({
         locationId,
         userId,
-        source,
         transaction,
-        previous: delta > 0 ? [] : unit,
-        next: delta > 0 ? unit : [],
+        previous: [],
+        next: splits.length
+          ? await itemsFromCategorySplits(splits, transaction)
+          : await itemsFromCategorySplits([{ id: nextCategoryId, allocatedAmount: delta }], transaction),
       })
     }
 
@@ -1345,28 +1326,12 @@ export async function deleteVendorPayment(locationId: string, id: string, reason
         const pettyCashWhere: WhereOptions<PettyCashAttributes> = record.allocationGroupId
           ? { locationId, isDeleted: false, allocationGroupId: record.allocationGroupId }
           : { locationId, isDeleted: false, id: record.pettyCashId! }
-        const goneRows = await PettyCash.findAll({ where: pettyCashWhere, attributes: ['id'], transaction })
         await PettyCash.update(
           { isDeleted: true, deletedBy: userId, deletionReason: reason, updatedBy: userId },
           { where: pettyCashWhere, transaction },
         )
-        // A petty cash entry mirrored into the register took its money under its own id.
-        await reverseSources({
-          sources: goneRows.map((row) => ({ sourceType: ExpenseSourceType.PETTY_CASH, sourceId: row.id })),
-          note: 'Vendor payment deleted',
-          userId,
-          transaction,
-        })
       }
     }
-
-    // What the payment took from its departments' budgets goes back.
-    await reverseSources({
-      sources: [{ sourceType: ExpenseSourceType.VENDOR_PAYMENT, sourceId: record.id }],
-      note: 'Vendor payment deleted',
-      userId,
-      transaction,
-    })
   })
 }
 

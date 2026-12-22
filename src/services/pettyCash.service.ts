@@ -20,15 +20,8 @@ import { groupByDepartment, paginate, totalsFromRows, type BalanceRow } from './
 import { allocateProportionally, splitByPercentage, splitEqually } from '../utils/pettyCashSplit.util.js'
 import { invoicedSourceIds } from './billing/invoicedSources.js'
 import { assertResidentAtProperty } from './residentPettyCash.service.js'
-import {
-  debitItems,
-  enforceBudget,
-  reverseSources,
-  reviseExpense,
-  type ApprovalBypass,
-} from './expenseBudgetGuard.service.js'
-import { ExpenseSourceType } from '../models/departmentBudgetTransaction.model.js'
-import { hasExpenseRecord } from './departmentBudget.service.js'
+import { enforceBudget, enforceEdit, type ApprovalBypass } from './expenseBudgetGuard.service.js'
+import { ExpenseSourceType } from '../models/expenseApprovalRequest.model.js'
 import type {
   CreatePettyCashInput,
   PettyCashListQuery,
@@ -509,16 +502,6 @@ export async function createEntry(
         { transaction },
       )
       if (!isAdd) {
-        for (const row of created) {
-          await debitItems({
-            locationId,
-            items: [{ departmentId: row.departmentId, amount: Number(row.amount) }],
-            source: { sourceType: ExpenseSourceType.PETTY_CASH, sourceId: row.id },
-            requestId: bypass?.requestId,
-            userId,
-            transaction,
-          })
-        }
         if (bypass && created[0]) {
           await bypass.onCreated(transaction, { entityType: ExpenseSourceType.PETTY_CASH, entityId: created[0].id })
         }
@@ -564,14 +547,6 @@ export async function createEntry(
       { transaction },
     )
     if (!isAdd) {
-      await debitItems({
-        locationId,
-        items: [{ departmentId, amount: input.amount }],
-        source: { sourceType: ExpenseSourceType.PETTY_CASH, sourceId: created.id },
-        requestId: bypass?.requestId,
-        userId,
-        transaction,
-      })
       if (bypass)
         await bypass.onCreated(transaction, { entityType: ExpenseSourceType.PETTY_CASH, entityId: created.id })
     }
@@ -648,21 +623,15 @@ export async function updateEntry(
   const nextAmount = input.amount !== undefined ? Number(input.amount) : previousAmount
 
   await sequelize.transaction(async (transaction) => {
-    // Edits that change what a department has spent move its budget by the difference. Entries made by a
-    // vendor payment are deducted at the vendor payment, not here.
-    const source = { sourceType: ExpenseSourceType.PETTY_CASH, sourceId: entry.id }
-    const tracked = entry.type === PettyCashType.ADD || (await hasExpenseRecord(source, transaction))
-    if (tracked && !entry.allocationGroupId) {
-      await reviseExpense({
-        locationId,
-        userId,
-        source,
-        transaction,
-        previous:
-          entry.type === PettyCashType.DEDUCT ? [{ departmentId: entry.departmentId, amount: previousAmount }] : [],
-        next: nextType === PettyCashType.DEDUCT ? [{ departmentId, amount: nextAmount }] : [],
-      })
-    }
+    // A higher spend is checked against the department's rules like a new expense of the difference.
+    await enforceEdit({
+      locationId,
+      userId,
+      transaction,
+      previous:
+        entry.type === PettyCashType.DEDUCT ? [{ departmentId: entry.departmentId, amount: previousAmount }] : [],
+      next: nextType === PettyCashType.DEDUCT ? [{ departmentId, amount: nextAmount }] : [],
+    })
     await entry.update(
       {
         ...(input.date && { date: new Date(input.date) }),
@@ -712,19 +681,10 @@ export async function deleteEntry(locationId: string, id: string, reason: string
 
   const affected = await PettyCash.findAll({ where: target, attributes: ['id'] })
   await assertNotInvoiced(affected.map((row) => row.id))
-  await sequelize.transaction(async (transaction) => {
-    await PettyCash.update(
-      { isDeleted: true, deletedBy: userId, deletionReason: reason, updatedBy: userId },
-      { where: target, transaction },
-    )
-    // What the entry took from its departments' budgets goes back.
-    await reverseSources({
-      sources: affected.map((row) => ({ sourceType: ExpenseSourceType.PETTY_CASH, sourceId: row.id })),
-      note: 'Petty cash entry deleted',
-      userId,
-      transaction,
-    })
-  })
+  await PettyCash.update(
+    { isDeleted: true, deletedBy: userId, deletionReason: reason, updatedBy: userId },
+    { where: target },
+  )
 
   const deleted = await loadEntries(affected.map((row) => row.id))
   return deleted.length === 1 ? deleted[0]! : deleted

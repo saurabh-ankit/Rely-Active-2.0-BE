@@ -3,8 +3,7 @@ import type { Transaction } from 'sequelize'
 
 const mocks = vi.hoisted(() => ({
   findBudgetForUpdate: vi.fn(),
-  debitExpense: vi.fn(),
-  applyExpenseDelta: vi.fn(),
+  getDepartmentAvailable: vi.fn(),
   isUserSuperAdmin: vi.fn(),
   departmentFindAll: vi.fn(),
 }))
@@ -17,23 +16,23 @@ vi.mock('./superAdmin.service.js', () => ({ isUserSuperAdmin: mocks.isUserSuperA
 vi.mock('./departmentBudget.service.js', async () => ({
   ...(await vi.importActual<typeof import('./departmentBudget.service.js')>('./departmentBudget.service.js')),
   findBudgetForUpdate: mocks.findBudgetForUpdate,
-  debitExpense: mocks.debitExpense,
-  applyExpenseDelta: mocks.applyExpenseDelta,
+  getDepartmentAvailable: mocks.getDepartmentAvailable,
 }))
 
-import { ExpenseSourceType } from '../models/departmentBudgetTransaction.model.js'
 import { ExpenseApprovalReason } from '../models/expenseApprovalRequest.model.js'
-import { ApprovalRequiredError, debitItems, enforceBudget, reviseExpense } from './expenseBudgetGuard.service.js'
+import { ApprovalRequiredError, enforceBudget, enforceEdit } from './expenseBudgetGuard.service.js'
 
 const tx = {} as Transaction
 const LOC = 'loc-1'
 const EVENT = 'dept-event'
 const FNB = 'dept-fnb'
 
-const budgets: Record<string, { expenseLimit: number | null; availableAmount: number; isActive: boolean }> = {
-  [EVENT]: { expenseLimit: 15000, availableAmount: 30000, isActive: true },
-  [FNB]: { expenseLimit: null, availableAmount: 5000, isActive: true },
+const budgets: Record<string, { expenseLimit: number | null; isActive: boolean }> = {
+  [EVENT]: { expenseLimit: 15000, isActive: true },
+  [FNB]: { expenseLimit: null, isActive: true },
 }
+// What each department has available: its petty cash balance.
+const available: Record<string, number> = { [EVENT]: 30000, [FNB]: 5000 }
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -43,6 +42,7 @@ beforeEach(() => {
     { id: FNB, name: 'Food & Beverage' },
   ])
   mocks.findBudgetForUpdate.mockImplementation(async (departmentId: string) => budgets[departmentId] ?? null)
+  mocks.getDepartmentAvailable.mockImplementation(async (departmentId: string) => available[departmentId] ?? 0)
 })
 
 const check = (items: Array<{ departmentId: string | null; amount: number }>, over: Record<string, unknown> = {}) =>
@@ -91,7 +91,7 @@ describe('enforceBudget', () => {
   })
 
   it('does not check General, a department without a budget, or a switched-off budget', async () => {
-    budgets['dept-off'] = { expenseLimit: 1, availableAmount: 0, isActive: false }
+    budgets['dept-off'] = { expenseLimit: 1, isActive: false }
     await expect(check([{ departmentId: null, amount: 1_000_000 }])).resolves.toBeUndefined()
     await expect(check([{ departmentId: 'dept-none', amount: 1_000_000 }])).resolves.toBeUndefined()
     await expect(check([{ departmentId: 'dept-off', amount: 1_000_000 }])).resolves.toBeUndefined()
@@ -111,68 +111,39 @@ describe('enforceBudget', () => {
   })
 })
 
-describe('debitItems', () => {
-  it('deducts once per department, however many rows it was split into', async () => {
-    await debitItems({
-      locationId: LOC,
-      items: [
-        { departmentId: EVENT, amount: 4000 },
-        { departmentId: EVENT, amount: 2500.5 },
-        { departmentId: FNB, amount: 1000 },
-        { departmentId: null, amount: 700 },
-      ],
-      source: { sourceType: ExpenseSourceType.VENDOR_PAYMENT, sourceId: 'vp-1' },
-      requestId: 'req-1',
-      userId: 'employee',
-      transaction: tx,
-    })
-    expect(mocks.debitExpense).toHaveBeenCalledTimes(2)
-    expect(mocks.debitExpense).toHaveBeenCalledWith(
-      expect.objectContaining({ departmentId: EVENT, amount: 6500.5, requestId: 'req-1' }),
-    )
-    expect(mocks.debitExpense).toHaveBeenCalledWith(expect.objectContaining({ departmentId: FNB, amount: 1000 }))
-  })
-})
-
-describe('reviseExpense', () => {
-  const source = { sourceType: ExpenseSourceType.PETTY_CASH, sourceId: 'pc-1' }
-  const revise = (previous: number, next: number, userId = 'employee') =>
-    reviseExpense({
+describe('enforceEdit', () => {
+  const edit = (previous: number, next: number, userId = 'employee') =>
+    enforceEdit({
       locationId: LOC,
       userId,
-      source,
       transaction: tx,
       previous: [{ departmentId: EVENT, amount: previous }],
       next: [{ departmentId: EVENT, amount: next }],
     })
 
-  it('moves the budget by the difference', async () => {
-    await revise(5000, 8000)
-    expect(mocks.applyExpenseDelta).toHaveBeenCalledWith(
-      expect.objectContaining({ departmentId: EVENT, delta: 3000, source }),
-    )
+  it('lets an increase through when the extra amount is within the rules', async () => {
+    await expect(edit(5000, 8000)).resolves.toBeUndefined()
   })
 
-  it('gives money back when the amount goes down, without any check', async () => {
-    await revise(20000, 4000)
-    expect(mocks.applyExpenseDelta).toHaveBeenCalledWith(
-      expect.objectContaining({ departmentId: EVENT, delta: -16000 }),
-    )
+  it('checks only the extra amount, against what the department has available now', async () => {
+    available[EVENT] = 2000
+    await expect(edit(5000, 8000)).rejects.toMatchObject({ status: 409 })
+    await expect(edit(5000, 6000)).resolves.toBeUndefined()
+    available[EVENT] = 30000
   })
 
-  it('refuses an increase that breaks the department rules and changes nothing', async () => {
-    await expect(revise(5000, 25000)).rejects.toMatchObject({ status: 409 })
-    expect(mocks.applyExpenseDelta).not.toHaveBeenCalled()
+  it('refuses an increase that breaks the department rules', async () => {
+    await expect(edit(5000, 25000)).rejects.toMatchObject({ status: 409 })
   })
 
-  it('does nothing when the amount is unchanged', async () => {
-    await revise(5000, 5000)
-    expect(mocks.applyExpenseDelta).not.toHaveBeenCalled()
+  it('needs no check when the amount stays the same or goes down', async () => {
+    await edit(20000, 4000)
+    await edit(5000, 5000)
+    expect(mocks.findBudgetForUpdate).not.toHaveBeenCalled()
   })
 
   it('lets a Super Admin raise it past the limit', async () => {
     mocks.isUserSuperAdmin.mockResolvedValue(true)
-    await revise(5000, 25000, 'boss')
-    expect(mocks.applyExpenseDelta).toHaveBeenCalledWith(expect.objectContaining({ delta: 20000 }))
+    await expect(edit(5000, 25000, 'boss')).resolves.toBeUndefined()
   })
 })

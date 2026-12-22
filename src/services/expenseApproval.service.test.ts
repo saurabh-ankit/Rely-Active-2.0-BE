@@ -47,7 +47,7 @@ vi.mock('./assetServicePayment.service.js', () => ({ recordServicePayments: vi.f
 vi.mock('./vendorPaymentSync.service.js', () => ({ syncPettyCashEntryToVendorPayment: vi.fn() }))
 
 import { HttpError } from '../middlewares/error/http-error.js'
-import { ExpenseSourceType } from '../models/departmentBudgetTransaction.model.js'
+import { ExpenseSourceType } from '../models/expenseApprovalRequest.model.js'
 import { ExpenseApprovalReason, ExpenseApprovalStatus } from '../models/expenseApprovalRequest.model.js'
 import { ApprovalRequiredError, type ApprovalBypass } from './expenseBudgetGuard.service.js'
 import { approveRequest, rejectRequest, resolveApprover, withApprovalGuard } from './expenseApproval.service.js'

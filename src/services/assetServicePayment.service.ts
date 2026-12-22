@@ -29,14 +29,8 @@ import {
 import { VendorDocumentType } from '../models/vendorPaymentDocument.model.js'
 import type { RecordServicePaymentInput } from '../validations/assetServicePayment.validation.js'
 import { createDeductEntries } from './pettyCash.service.js'
-import {
-  debitItems,
-  enforceBudget,
-  itemsFromCategorySplits,
-  reverseSources,
-  type ApprovalBypass,
-} from './expenseBudgetGuard.service.js'
-import { ExpenseSourceType } from '../models/departmentBudgetTransaction.model.js'
+import { enforceBudget, itemsFromCategorySplits, type ApprovalBypass } from './expenseBudgetGuard.service.js'
+import { ExpenseSourceType } from '../models/expenseApprovalRequest.model.js'
 import { splitProportionally } from './poPayment.service.js'
 import {
   generateVendorPaymentNumber,
@@ -331,22 +325,6 @@ export async function recordServicePayments(
         )
       }
 
-      // Each payment takes its own share from the departments, so voiding one gives back just that share.
-      if (plan) {
-        const weights = plan.splits.map((s) => s.allocatedAmount)
-        for (const p of payments) {
-          const shares = splitProportionally(parseNum(p.amountPaid), weights)
-          await debitItems({
-            locationId,
-            items: budgetItems.map((item, i) => ({ departmentId: item.departmentId, amount: shares[i] ?? 0 })),
-            source: { sourceType: ExpenseSourceType.SERVICE_PAYMENT, sourceId: p.id },
-            requestId: bypass?.requestId,
-            userId,
-            transaction,
-          })
-        }
-      }
-
       if (fromPettyCash && plan) {
         const services = snapshots.map((s) => `${titleCase(s.log.serviceType)} - ${assetLabel(s.asset)}`).join(', ')
         const description = `Amount deducted for asset vendor ${vendor?.name ?? 'Vendor'} against the following services: ${services}`
@@ -469,13 +447,6 @@ export async function voidServicePayment(locationId: string, paymentId: string, 
       { isDeleted: true, isActive: false, deletedBy: userId, deletionReason: reason, updatedBy: userId },
       { transaction },
     )
-    // What the payment took from its departments' budgets goes back.
-    await reverseSources({
-      sources: [{ sourceType: ExpenseSourceType.SERVICE_PAYMENT, sourceId: payment.id }],
-      note: `Payment ${payment.paymentNumber} voided`,
-      userId,
-      transaction,
-    })
     await syncServiceToVendorPayment(payment.serviceLogId, { transaction, userId, actorName: actor.name })
   })
 }

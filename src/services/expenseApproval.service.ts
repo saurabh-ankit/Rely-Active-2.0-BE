@@ -1,7 +1,7 @@
 import { Op, type WhereOptions } from 'sequelize'
 import { HttpError } from '../middlewares/error/http-error.js'
 import { Department, ExpenseApprovalRequest, User, UserDetail, UserLocation } from '../models/index.js'
-import { ExpenseSourceType } from '../models/departmentBudgetTransaction.model.js'
+import { ExpenseSourceType } from '../models/expenseApprovalRequest.model.js'
 import {
   ExpenseApprovalReason,
   ExpenseApprovalStatus,

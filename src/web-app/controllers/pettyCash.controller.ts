@@ -7,7 +7,7 @@ import { getAnalytics } from '../../services/pettyCashAnalytics.service.js'
 import { buildAnalyticsWorkbook } from '../../services/pettyCashAnalyticsExport.service.js'
 import { syncPettyCashEntryToVendorPayment } from '../../services/vendorPaymentSync.service.js'
 import { approvalPendingResponse, withApprovalGuard } from '../../services/expenseApproval.service.js'
-import { ExpenseSourceType } from '../../models/departmentBudgetTransaction.model.js'
+import { ExpenseSourceType } from '../../models/expenseApprovalRequest.model.js'
 import type {
   AnalyticsQueryInput,
   CreatePettyCashInput,

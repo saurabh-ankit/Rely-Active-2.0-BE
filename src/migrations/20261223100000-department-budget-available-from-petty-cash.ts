@@ -3,15 +3,16 @@ import { DataTypes, type QueryInterface } from 'sequelize'
 /**
  * Department budgets and expense approvals.
  *
- * - department_budgets: what one department may spend at one property. `availableAmount` is the money
- *   left (topped up any time, no period); `expenseLimit` is the largest single expense that needs no
- *   approval (NULL = no limit). A department without a row is not checked.
- * - department_budget_transactions: the ledger behind `availableAmount` (top-ups, adjustments, expenses
- *   and their reversals). (budgetId, sourceType, sourceId, type) is unique, so an expense is deducted from a department only once.
+ * - department_budgets: the spending rules of one department at one property. `expenseLimit` is the
+ *   largest single expense that needs no approval (NULL = no limit). What the department has available is
+ *   not stored: it is the department's petty cash balance ("Balance by department"), worked out when needed.
+ *   A department without a row is not checked.
  * - expense_approval_requests: an expense held for approval by the requester's Reports to. Nothing is
  *   recorded until it is approved; `payload` holds the validated input so it can be replayed.
  *
- * Every step is guarded, so the migration can be re-run on a database that already has some of it.
+ * Every step is guarded, so the migration can be re-run on a database that already has some of it. A
+ * database that ran an earlier draft (a stored `availableAmount` and a budget ledger table) is brought
+ * to this shape.
  */
 
 type Ctx = { context: QueryInterface }
@@ -36,7 +37,6 @@ const fk = (table: string, onDelete: 'RESTRICT' | 'SET NULL' | 'CASCADE', allowN
   onDelete,
 })
 
-const BUDGET_TRANSACTION_TYPES = ['TOP_UP', 'ADJUSTMENT', 'EXPENSE', 'REVERSAL']
 const REQUEST_SOURCE_TYPES = ['PETTY_CASH', 'VENDOR_PAYMENT', 'PO_PAYMENT', 'SERVICE_PAYMENT']
 const REQUEST_STATUSES = ['PENDING', 'APPROVED', 'REJECTED']
 
@@ -49,7 +49,6 @@ export async function up({ context: queryInterface }: Ctx): Promise<void> {
       departmentId: fk('departments', 'CASCADE', false),
       locationId: fk('properties', 'CASCADE', false),
       expenseLimit: { type: DataTypes.DECIMAL(12, 2), allowNull: true },
-      availableAmount: { type: DataTypes.DECIMAL(14, 2), allowNull: false, defaultValue: 0 },
       isActive: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
       ...auditColumns,
     })
@@ -58,32 +57,6 @@ export async function up({ context: queryInterface }: Ctx): Promise<void> {
       name: 'department_budgets_department_location_uq',
     })
     await queryInterface.addIndex('department_budgets', ['locationId'], { name: 'department_budgets_location_idx' })
-  }
-
-  if (!tables.includes('department_budget_transactions')) {
-    await queryInterface.createTable('department_budget_transactions', {
-      id: { type: DataTypes.UUID, defaultValue: DataTypes.UUIDV4, primaryKey: true, allowNull: false },
-      budgetId: fk('department_budgets', 'CASCADE', false),
-      type: { type: DataTypes.ENUM(...BUDGET_TRANSACTION_TYPES), allowNull: false },
-      /** Signed: money in is positive, money out is negative. */
-      amount: { type: DataTypes.DECIMAL(14, 2), allowNull: false },
-      balanceAfter: { type: DataTypes.DECIMAL(14, 2), allowNull: false },
-      /** What caused an EXPENSE / REVERSAL (PETTY_CASH, VENDOR_PAYMENT, PO_PAYMENT, SERVICE_PAYMENT); NULL for top-ups. */
-      sourceType: { type: DataTypes.STRING(30), allowNull: true },
-      sourceId: { type: DataTypes.CHAR(36), allowNull: true },
-      requestId: { type: DataTypes.CHAR(36), allowNull: true },
-      note: { type: DataTypes.STRING(500), allowNull: true },
-      ...auditColumns,
-    })
-    await queryInterface.addIndex('department_budget_transactions', ['budgetId', 'createdAt'], {
-      name: 'department_budget_tx_budget_idx',
-    })
-    // One expense can take money from several departments (a split), but only once from each.
-    // NULL source columns (top-ups) never collide in a MySQL unique index.
-    await queryInterface.addIndex('department_budget_transactions', ['budgetId', 'sourceType', 'sourceId', 'type'], {
-      unique: true,
-      name: 'department_budget_tx_source_uq',
-    })
   }
 
   if (!tables.includes('expense_approval_requests')) {
@@ -121,12 +94,18 @@ export async function up({ context: queryInterface }: Ctx): Promise<void> {
       name: 'expense_approval_requests_approver_idx',
     })
   }
+
+  // An earlier draft kept its own balance and ledger: the petty cash balance replaces both.
+  if (tables.includes('department_budget_transactions'))
+    await queryInterface.dropTable('department_budget_transactions')
+  const columns = await queryInterface.describeTable('department_budgets')
+  if (columns.availableAmount) await queryInterface.removeColumn('department_budgets', 'availableAmount')
 }
 
 export async function down({ context: queryInterface }: Ctx): Promise<void> {
   const tables = await tableNames(queryInterface)
   // Reverse order of creation so every foreign key goes before the table it points at.
-  for (const table of ['expense_approval_requests', 'department_budget_transactions', 'department_budgets']) {
+  for (const table of ['expense_approval_requests', 'department_budgets']) {
     if (tables.includes(table)) await queryInterface.dropTable(table)
   }
 }

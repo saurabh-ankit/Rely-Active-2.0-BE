@@ -1,7 +1,14 @@
 import { DataTypes, Optional } from 'sequelize'
 import sequelize from '../config/db/index.js'
 import { BaseAttributes, BaseModel, baseModelColumns } from './base.model.js'
-import { ExpenseSourceType } from './departmentBudgetTransaction.model.js'
+
+/** Where an expense came from (also the source of an approval request). */
+export enum ExpenseSourceType {
+  PETTY_CASH = 'PETTY_CASH',
+  VENDOR_PAYMENT = 'VENDOR_PAYMENT',
+  PO_PAYMENT = 'PO_PAYMENT',
+  SERVICE_PAYMENT = 'SERVICE_PAYMENT',
+}
 
 export enum ExpenseApprovalStatus {
   PENDING = 'PENDING',
