@@ -20,6 +20,15 @@ import { groupByDepartment, paginate, totalsFromRows, type BalanceRow } from './
 import { allocateProportionally, splitByPercentage, splitEqually } from '../utils/pettyCashSplit.util.js'
 import { invoicedSourceIds } from './billing/invoicedSources.js'
 import { assertResidentAtProperty } from './residentPettyCash.service.js'
+import {
+  debitItems,
+  enforceBudget,
+  reverseSources,
+  reviseExpense,
+  type ApprovalBypass,
+} from './expenseBudgetGuard.service.js'
+import { ExpenseSourceType } from '../models/departmentBudgetTransaction.model.js'
+import { hasExpenseRecord } from './departmentBudget.service.js'
 import type {
   CreatePettyCashInput,
   PettyCashListQuery,
@@ -398,6 +407,8 @@ export async function createEntry(
   input: CreatePettyCashInput,
   userId: string,
   receiptUrl: string | null,
+  /** Set when an approved expense request is being recorded: the budget check is skipped. */
+  bypass?: ApprovalBypass,
 ) {
   const categoryIds = [
     ...new Set([
@@ -461,6 +472,19 @@ export async function createEntry(
       if (!split.length) throw new HttpError(400, 'No valid category distributions available for split')
 
       const allocationGroupId = randomUUID()
+      // Money spent is held for approval when it is over a department's limit or available budget.
+      if (!isAdd) {
+        await enforceBudget({
+          locationId,
+          userId,
+          bypass,
+          transaction,
+          items: split.map((row) => ({
+            departmentId: categories.find((c) => c.id === row.id)?.departmentId ?? null,
+            amount: row.amount,
+          })),
+        })
+      }
       // The resident's price is spread over the rows, so the split entry bills the price once, not once per row.
       const prices =
         billing.priceToResident != null
@@ -484,6 +508,21 @@ export async function createEntry(
         })),
         { transaction },
       )
+      if (!isAdd) {
+        for (const row of created) {
+          await debitItems({
+            locationId,
+            items: [{ departmentId: row.departmentId, amount: Number(row.amount) }],
+            source: { sourceType: ExpenseSourceType.PETTY_CASH, sourceId: row.id },
+            requestId: bypass?.requestId,
+            userId,
+            transaction,
+          })
+        }
+        if (bypass && created[0]) {
+          await bypass.onCreated(transaction, { entityType: ExpenseSourceType.PETTY_CASH, entityId: created[0].id })
+        }
+      }
       return created.map((e) => e.id)
     }
 
@@ -501,6 +540,15 @@ export async function createEntry(
       departmentId = mapped.departmentId
     }
     if (!category) throw new HttpError(400, 'Category is required')
+    if (!isAdd) {
+      await enforceBudget({
+        locationId,
+        userId,
+        bypass,
+        transaction,
+        items: [{ departmentId, amount: input.amount }],
+      })
+    }
 
     const created = await PettyCash.create(
       {
@@ -515,6 +563,18 @@ export async function createEntry(
       },
       { transaction },
     )
+    if (!isAdd) {
+      await debitItems({
+        locationId,
+        items: [{ departmentId, amount: input.amount }],
+        source: { sourceType: ExpenseSourceType.PETTY_CASH, sourceId: created.id },
+        requestId: bypass?.requestId,
+        userId,
+        transaction,
+      })
+      if (bypass)
+        await bypass.onCreated(transaction, { entityType: ExpenseSourceType.PETTY_CASH, entityId: created.id })
+    }
     return [created.id]
   })
 
@@ -584,28 +644,51 @@ export async function updateEntry(
   }
   if (!category) throw new HttpError(400, 'Category is required')
 
-  await entry.update({
-    ...(input.date && { date: new Date(input.date) }),
-    ...(input.amount !== undefined && { amount: input.amount }),
-    ...(input.type && { type: input.type }),
-    category,
-    categoryId,
-    departmentId,
-    allocationMode: PettyCashAllocationMode.SINGLE_CATEGORY,
-    ...(input.description !== undefined && { description: input.description }),
-    ...((input.type ?? entry.type) === PettyCashType.ADD
-      ? { paymentMode: PettyCashPaymentMode.CASH, referenceNumber: null, otherThanPOVendor: null }
-      : {
-          ...(input.paymentMode && { paymentMode: input.paymentMode as PettyCashPaymentMode }),
-          ...(input.referenceNumber !== undefined && { referenceNumber: optionalValue(input.referenceNumber) }),
-          ...(input.otherThanPOVendor !== undefined && {
-            otherThanPOVendor: optionalValue(input.otherThanPOVendor),
-          }),
-        }),
-    residentId: billing.residentId,
-    priceToResident: billing.priceToResident,
-    ...(receiptUrl && { pdfUrl: receiptUrl }),
-    updatedBy: userId,
+  const previousAmount = Number(entry.amount)
+  const nextAmount = input.amount !== undefined ? Number(input.amount) : previousAmount
+
+  await sequelize.transaction(async (transaction) => {
+    // Edits that change what a department has spent move its budget by the difference. Entries made by a
+    // vendor payment are deducted at the vendor payment, not here.
+    const source = { sourceType: ExpenseSourceType.PETTY_CASH, sourceId: entry.id }
+    const tracked = entry.type === PettyCashType.ADD || (await hasExpenseRecord(source, transaction))
+    if (tracked && !entry.allocationGroupId) {
+      await reviseExpense({
+        locationId,
+        userId,
+        source,
+        transaction,
+        previous:
+          entry.type === PettyCashType.DEDUCT ? [{ departmentId: entry.departmentId, amount: previousAmount }] : [],
+        next: nextType === PettyCashType.DEDUCT ? [{ departmentId, amount: nextAmount }] : [],
+      })
+    }
+    await entry.update(
+      {
+        ...(input.date && { date: new Date(input.date) }),
+        ...(input.amount !== undefined && { amount: input.amount }),
+        ...(input.type && { type: input.type }),
+        category,
+        categoryId,
+        departmentId,
+        allocationMode: PettyCashAllocationMode.SINGLE_CATEGORY,
+        ...(input.description !== undefined && { description: input.description }),
+        ...((input.type ?? entry.type) === PettyCashType.ADD
+          ? { paymentMode: PettyCashPaymentMode.CASH, referenceNumber: null, otherThanPOVendor: null }
+          : {
+              ...(input.paymentMode && { paymentMode: input.paymentMode as PettyCashPaymentMode }),
+              ...(input.referenceNumber !== undefined && { referenceNumber: optionalValue(input.referenceNumber) }),
+              ...(input.otherThanPOVendor !== undefined && {
+                otherThanPOVendor: optionalValue(input.otherThanPOVendor),
+              }),
+            }),
+        residentId: billing.residentId,
+        priceToResident: billing.priceToResident,
+        ...(receiptUrl && { pdfUrl: receiptUrl }),
+        updatedBy: userId,
+      },
+      { transaction },
+    )
   })
 
   return getEntry(locationId, id)
@@ -629,10 +712,19 @@ export async function deleteEntry(locationId: string, id: string, reason: string
 
   const affected = await PettyCash.findAll({ where: target, attributes: ['id'] })
   await assertNotInvoiced(affected.map((row) => row.id))
-  await PettyCash.update(
-    { isDeleted: true, deletedBy: userId, deletionReason: reason, updatedBy: userId },
-    { where: target },
-  )
+  await sequelize.transaction(async (transaction) => {
+    await PettyCash.update(
+      { isDeleted: true, deletedBy: userId, deletionReason: reason, updatedBy: userId },
+      { where: target, transaction },
+    )
+    // What the entry took from its departments' budgets goes back.
+    await reverseSources({
+      sources: affected.map((row) => ({ sourceType: ExpenseSourceType.PETTY_CASH, sourceId: row.id })),
+      note: 'Petty cash entry deleted',
+      userId,
+      transaction,
+    })
+  })
 
   const deleted = await loadEntries(affected.map((row) => row.id))
   return deleted.length === 1 ? deleted[0]! : deleted

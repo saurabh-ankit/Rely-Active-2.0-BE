@@ -29,6 +29,14 @@ import {
 import { VendorDocumentType } from '../models/vendorPaymentDocument.model.js'
 import type { RecordServicePaymentInput } from '../validations/assetServicePayment.validation.js'
 import { createDeductEntries } from './pettyCash.service.js'
+import {
+  debitItems,
+  enforceBudget,
+  itemsFromCategorySplits,
+  reverseSources,
+  type ApprovalBypass,
+} from './expenseBudgetGuard.service.js'
+import { ExpenseSourceType } from '../models/departmentBudgetTransaction.model.js'
 import { splitProportionally } from './poPayment.service.js'
 import {
   generateVendorPaymentNumber,
@@ -214,6 +222,8 @@ export async function recordServicePayments(
   input: RecordServicePaymentInput,
   invoiceUrl: string | null,
   actor: Actor,
+  /** Set when an approved expense request is being recorded: the budget check is skipped. */
+  bypass?: ApprovalBypass,
 ) {
   const userId = actor.id
   const wanted = new Map<string, number>()
@@ -293,6 +303,11 @@ export async function recordServicePayments(
           throw new HttpError(400, 'A petty cash category is required when paying from petty cash')
       }
 
+      // Only a petty cash payment names a category, so only it belongs to a department's budget.
+      // It is held for approval when over a department's limit or available budget.
+      const budgetItems = plan ? await itemsFromCategorySplits(plan.splits, transaction) : []
+      await enforceBudget({ locationId, userId, bypass, transaction, items: budgetItems })
+
       const payments: AssetServicePayment[] = []
       for (const s of snapshots) {
         payments.push(
@@ -314,6 +329,22 @@ export async function recordServicePayments(
             { transaction },
           ),
         )
+      }
+
+      // Each payment takes its own share from the departments, so voiding one gives back just that share.
+      if (plan) {
+        const weights = plan.splits.map((s) => s.allocatedAmount)
+        for (const p of payments) {
+          const shares = splitProportionally(parseNum(p.amountPaid), weights)
+          await debitItems({
+            locationId,
+            items: budgetItems.map((item, i) => ({ departmentId: item.departmentId, amount: shares[i] ?? 0 })),
+            source: { sourceType: ExpenseSourceType.SERVICE_PAYMENT, sourceId: p.id },
+            requestId: bypass?.requestId,
+            userId,
+            transaction,
+          })
+        }
       }
 
       if (fromPettyCash && plan) {
@@ -384,6 +415,9 @@ export async function recordServicePayments(
           actorName: actor.name,
         })
       }
+      if (bypass && payments[0]) {
+        await bypass.onCreated(transaction, { entityType: ExpenseSourceType.SERVICE_PAYMENT, entityId: payments[0].id })
+      }
       return payments.map((p) => p.id)
     }),
   )
@@ -435,6 +469,13 @@ export async function voidServicePayment(locationId: string, paymentId: string, 
       { isDeleted: true, isActive: false, deletedBy: userId, deletionReason: reason, updatedBy: userId },
       { transaction },
     )
+    // What the payment took from its departments' budgets goes back.
+    await reverseSources({
+      sources: [{ sourceType: ExpenseSourceType.SERVICE_PAYMENT, sourceId: payment.id }],
+      note: `Payment ${payment.paymentNumber} voided`,
+      userId,
+      transaction,
+    })
     await syncServiceToVendorPayment(payment.serviceLogId, { transaction, userId, actorName: actor.name })
   })
 }

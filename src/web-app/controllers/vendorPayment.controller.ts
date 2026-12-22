@@ -6,6 +6,8 @@ import { VendorDocumentType } from '../../models/vendorPaymentDocument.model.js'
 import * as vendorPayments from '../../services/vendorPayment.service.js'
 import * as poPayments from '../../services/poPayment.service.js'
 import * as servicePayments from '../../services/assetServicePayment.service.js'
+import { approvalPendingResponse, withApprovalGuard } from '../../services/expenseApproval.service.js'
+import { ExpenseSourceType } from '../../models/departmentBudgetTransaction.model.js'
 import { buildVendorPaymentsWorkbook } from '../../services/vendorPaymentExport.service.js'
 import { ensureLocationVendorPaymentsSynced } from '../../services/vendorPaymentSync.service.js'
 import type { RecordPoPaymentInput } from '../../validations/poPayment.validation.js'
@@ -123,8 +125,22 @@ export async function createVendorPayment(req: AuthenticatedRequest, res: Respon
     const locationId = req.params.locationId as string
     const docs = await uploadDocuments(req, locationId)
     const actor = await vendorPayments.resolveActor(userId)
-    const data = await vendorPayments.createVendorPayment(locationId, req.body as CreateVendorPaymentInput, docs, actor)
-    res.status(201).json({ success: true, message: 'Vendor payment recorded successfully', data })
+    const input = req.body as CreateVendorPaymentInput
+    // A payment over a department's limit or available budget is held for approval instead of recorded.
+    const outcome = await withApprovalGuard({
+      locationId,
+      userId,
+      sourceType: ExpenseSourceType.VENDOR_PAYMENT,
+      amount: Number(input.paidAmount ?? input.payableAmount ?? 0),
+      summary: `Vendor payment: ${input.particulars}${input.vendorName ? ` (${input.vendorName})` : ''}`,
+      payload: { input, docs },
+      run: () => vendorPayments.createVendorPayment(locationId, input, docs, actor),
+    })
+    if (outcome.approvalRequired) {
+      res.status(202).json(approvalPendingResponse(outcome.request))
+      return
+    }
+    res.status(201).json({ success: true, message: 'Vendor payment recorded successfully', data: outcome.result })
   } catch (err) {
     sendError(res, err, 'Create Vendor Payment Error:')
   }
@@ -256,8 +272,24 @@ export async function recordPoPayment(req: AuthenticatedRequest, res: Response):
       invoiceUrl = (await uploadFileToS3(invoice, `locations/${locationId}/po-payments`)).location
     }
     const actor = await vendorPayments.resolveActor(userId)
-    const data = await poPayments.recordPoPayments(locationId, req.body as RecordPoPaymentInput, invoiceUrl, actor)
-    res.status(201).json({ success: true, message: 'Purchase order payment recorded successfully', data })
+    const input = req.body as RecordPoPaymentInput
+    // Paid from petty cash and over a department's limit or available budget: held for approval.
+    const outcome = await withApprovalGuard({
+      locationId,
+      userId,
+      sourceType: ExpenseSourceType.PO_PAYMENT,
+      amount: input.poAllocations.reduce((sum, a) => sum + Number(a.amount), 0),
+      summary: 'Purchase order payment',
+      payload: { input, invoiceUrl },
+      run: () => poPayments.recordPoPayments(locationId, input, invoiceUrl, actor),
+    })
+    if (outcome.approvalRequired) {
+      res.status(202).json(approvalPendingResponse(outcome.request))
+      return
+    }
+    res
+      .status(201)
+      .json({ success: true, message: 'Purchase order payment recorded successfully', data: outcome.result })
   } catch (err) {
     sendError(res, err, 'Record PO Payment Error:')
   }
@@ -324,13 +356,24 @@ export async function recordServicePayment(req: AuthenticatedRequest, res: Respo
       invoiceUrl = (await uploadFileToS3(invoice, `locations/${locationId}/service-payments`)).location
     }
     const actor = await vendorPayments.resolveActor(userId)
-    const data = await servicePayments.recordServicePayments(
+    const input = req.body as RecordServicePaymentInput
+    // Paid from petty cash and over a department's limit or available budget: held for approval.
+    const outcome = await withApprovalGuard({
       locationId,
-      req.body as RecordServicePaymentInput,
-      invoiceUrl,
-      actor,
-    )
-    res.status(201).json({ success: true, message: 'Asset service payment recorded successfully', data })
+      userId,
+      sourceType: ExpenseSourceType.SERVICE_PAYMENT,
+      amount: input.serviceAllocations.reduce((sum, a) => sum + Number(a.amount), 0),
+      summary: 'Asset service payment',
+      payload: { input, invoiceUrl },
+      run: () => servicePayments.recordServicePayments(locationId, input, invoiceUrl, actor),
+    })
+    if (outcome.approvalRequired) {
+      res.status(202).json(approvalPendingResponse(outcome.request))
+      return
+    }
+    res
+      .status(201)
+      .json({ success: true, message: 'Asset service payment recorded successfully', data: outcome.result })
   } catch (err) {
     sendError(res, err, 'Record Asset Service Payment Error:')
   }
