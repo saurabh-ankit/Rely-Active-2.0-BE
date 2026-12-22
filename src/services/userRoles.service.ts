@@ -160,6 +160,16 @@ export async function validateAndSanitizeRoleDeptJobCat(
         return fail(`Choose a job category of the ${dept.name} department.`)
       if (jc.isActive === false) return fail('The chosen job category is no longer active. Choose another one.')
     }
+    // CRM users hold no Active role rows (users.isCrmUser); the CRM department is for them only.
+    const crmDept = await Department.findOne({ where: { code: 'CRM' } })
+    if (crmDept && cleanDeptId === crmDept.id) {
+      return {
+        valid: false,
+        error: 'The CRM department is reserved exclusively for CRM Users.',
+        cleanDeptId: null,
+        cleanJobCatId: null,
+      }
+    }
   }
 
   return { valid: true, cleanDeptId, cleanJobCatId }

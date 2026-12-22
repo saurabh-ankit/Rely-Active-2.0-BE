@@ -38,6 +38,17 @@ import {
   isUserSuperAdmin,
   syncSuperAdminLocations,
 } from '../../services/superAdmin.service.js'
+import type { Transaction } from 'sequelize'
+import {
+  type CrmAssignment,
+  CRM_USER_ROLE_CODE,
+  getCrmLinkState,
+  getCrmUserOptions as fetchCrmUserOptionsFromCrm,
+  isCrmIntegrationEnabled,
+  isCrmLinked,
+  pushUserToCrm,
+  validateCrmAssignment,
+} from '../../services/crmIntegration.service.js'
 import type { WeekDay } from '../../enums/roster.enum.js'
 import {
   currentRoleInputs,
@@ -57,6 +68,25 @@ function sanitizeUuid(id: string | null | undefined): string | null {
   return trimmed
 }
 
+/** Normalizes an optional email and ensures no other non-deleted user holds it. */
+async function normalizeAndEnsureUniqueEmail(rawEmail: unknown, excludeUserId?: string): Promise<string | null> {
+  if (typeof rawEmail !== 'string') return null
+  const normalized = rawEmail.trim().toLowerCase()
+  if (!normalized) return null
+  const conflict = await User.findOne({
+    where: {
+      email: normalized,
+      isDeleted: false,
+      ...(excludeUserId ? { id: { [Op.ne]: excludeUserId } } : {}),
+    },
+    attributes: ['id'],
+  })
+  if (conflict) {
+    throw new HttpError(409, 'Email address is already in use by another user')
+  }
+  return normalized
+}
+
 /** Normalize weekOffDays / week_off_days from request body into a unique weekday array or null. */
 function normalizeWeekOffDays(body: Record<string, unknown>): WeekDay[] | null | undefined {
   const hasCamel = Object.prototype.hasOwnProperty.call(body, 'weekOffDays')
@@ -72,6 +102,57 @@ function normalizeWeekOffDays(body: Record<string, unknown>): WeekDay[] | null |
   ) as WeekDay[]
   return days.length > 0 ? days : null
 }
+
+/** CRM job category code + reporting manager email from a request body (undefined when not sent). */
+function readCrmAssignmentInput(body: Record<string, unknown>): {
+  jobCategoryCode: string | null | undefined
+  reportingToEmail: string | null | undefined
+} {
+  const pick = (a: string, b: string) => {
+    const v = body[a] !== undefined ? body[a] : body[b]
+    return v === undefined ? undefined : typeof v === 'string' ? v : null
+  }
+  return {
+    jobCategoryCode: pick('crmJobCategoryCode', 'crm_job_category_code'),
+    reportingToEmail: pick('crmReportingToEmail', 'crm_reporting_to_email'),
+  }
+}
+
+/** Validates a CRM user's job category + Reporting To against the live Rely CRM lists. */
+async function requireCrmAssignment(
+  input: { jobCategoryCode: string | null | undefined; reportingToEmail: string | null | undefined },
+  selfEmail: string | null,
+): Promise<CrmAssignment> {
+  if (!isCrmIntegrationEnabled()) {
+    throw new HttpError(503, 'Rely CRM integration is not configured, so CRM users cannot be created or changed.')
+  }
+  if (!selfEmail) throw new HttpError(400, 'An email address is required for a CRM user.')
+  return validateCrmAssignment({ ...input, selfEmail })
+}
+
+/**
+ * Writes the user's Rely CRM account inside the Active transaction (super admins and CRM users have one).
+ * Throws on any CRM failure so the transaction rolls back: the change lands in both databases or neither.
+ */
+async function writeCrmSide(userId: string, transaction: Transaction, wasLinked: boolean): Promise<void> {
+  if (!isCrmIntegrationEnabled()) return
+  await pushUserToCrm(userId, { transaction, wasLinked })
+}
+
+/**
+ * CRM users are added and edited only from Global Settings -> Employee Directory, which only super admins
+ * can open. Applies to creating one, editing one, and moving anyone into or out of the CRM_USER role.
+ */
+async function assertCanManageCrmUsers(callerId?: string | null): Promise<void> {
+  if (!(await isUserSuperAdmin(callerId))) {
+    throw new HttpError(
+      403,
+      'CRM users can be added or edited only from Global Settings > Employee Directory, by a Super Admin.',
+    )
+  }
+}
+
+const isCrmUserRoleCode = (code?: string | null) => (code || '').toUpperCase() === CRM_USER_ROLE_CODE
 
 function parseConsultantFee(raw: unknown): number | null {
   if (raw === undefined || raw === null || raw === '') return null
@@ -217,7 +298,7 @@ export async function getAllUsers(req: Request, res: Response): Promise<void> {
           .filter(Boolean)
       : []
 
-    let userWhere: Record<string, unknown> = { isDeleted: false }
+    const andConditions: Array<Record<string | symbol, unknown>> = [{ isDeleted: false }]
 
     if (targetLocId) {
       let locQuery: Record<string, unknown> = { locId: targetLocId }
@@ -234,11 +315,8 @@ export async function getAllUsers(req: Request, res: Response): Promise<void> {
         attributes: ['userId'],
       })
       const userIdsInLoc = locUserRecords.map((u) => u.userId)
-
-      userWhere = {
-        isDeleted: false,
-        id: { [Op.in]: userIdsInLoc },
-      }
+      // CRM users hold no property, so a property's list never includes them: they are listed globally only.
+      andConditions.push({ id: { [Op.in]: userIdsInLoc } })
     } else if (filterRoleCodes.length > 0) {
       // Global role filter without location
       const matchingRoles = await Role.findAll({ where: { code: filterRoleCodes } })
@@ -248,9 +326,11 @@ export async function getAllUsers(req: Request, res: Response): Promise<void> {
         attributes: ['userId'],
       })
       const userIdsInLoc = locUserRecords.map((u) => u.userId)
-      userWhere = {
-        isDeleted: false,
-        id: { [Op.in]: userIdsInLoc },
+      // CRM users are marked by users.isCrmUser (they hold no user_locations rows).
+      if (filterRoleCodes.includes(CRM_USER_ROLE_CODE)) {
+        andConditions.push({ [Op.or]: [{ id: { [Op.in]: userIdsInLoc } }, { isCrmUser: true }] })
+      } else {
+        andConditions.push({ id: { [Op.in]: userIdsInLoc } })
       }
     }
 
@@ -258,20 +338,24 @@ export async function getAllUsers(req: Request, res: Response): Promise<void> {
     const search = typeof req.query.search === 'string' ? req.query.search.trim() : ''
     if (search) {
       const like = `%${search}%`
-      userWhere[Op.or as unknown as string] = [
-        { username: { [Op.like]: like } },
-        { email: { [Op.like]: like } },
-        { phone: { [Op.like]: like } },
-        { '$profile.firstName$': { [Op.like]: like } },
-        { '$profile.lastName$': { [Op.like]: like } },
-        { '$profile.phone$': { [Op.like]: like } },
-        { '$profile.employeeCode$': { [Op.like]: like } },
-        sequelize.where(
-          sequelize.fn('CONCAT_WS', ' ', sequelize.col('profile.firstName'), sequelize.col('profile.lastName')),
-          { [Op.like]: like },
-        ),
-      ]
+      andConditions.push({
+        [Op.or]: [
+          { username: { [Op.like]: like } },
+          { email: { [Op.like]: like } },
+          { phone: { [Op.like]: like } },
+          { '$profile.firstName$': { [Op.like]: like } },
+          { '$profile.lastName$': { [Op.like]: like } },
+          { '$profile.phone$': { [Op.like]: like } },
+          { '$profile.employeeCode$': { [Op.like]: like } },
+          sequelize.where(
+            sequelize.fn('CONCAT_WS', ' ', sequelize.col('profile.firstName'), sequelize.col('profile.lastName')),
+            { [Op.like]: like },
+          ),
+        ],
+      })
     }
+    const userWhere: Record<string | symbol, unknown> =
+      andConditions.length === 1 ? andConditions[0]! : { [Op.and]: andConditions }
 
     const users = (await User.findAll({
       where: userWhere,
@@ -368,6 +452,23 @@ export async function getUserById(req: Request, res: Response): Promise<void> {
   }
 }
 
+/** GET /crm/options: CRM job categories and reporting managers, live from Rely CRM. */
+export async function getCrmUserOptions(req: Request, res: Response): Promise<void> {
+  try {
+    const excludeUserId = typeof req.query.excludeUserId === 'string' ? sanitizeUuid(req.query.excludeUserId) : null
+    const excludeUser = excludeUserId ? await User.findByPk(excludeUserId, { attributes: ['email'] }) : null
+    const options = await fetchCrmUserOptionsFromCrm({ excludeEmail: excludeUser?.email || null })
+    res.status(200).json({ success: true, data: options })
+  } catch (err: unknown) {
+    if (err instanceof HttpError) {
+      res.status(err.status).json({ success: false, message: err.message })
+      return
+    }
+    const message = err instanceof Error ? err.message : 'Failed to fetch CRM job categories and reporting managers'
+    res.status(500).json({ success: false, message })
+  }
+}
+
 export async function createUser(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const {
@@ -415,7 +516,18 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
       { roleCode: String(roleCode || ''), departmentId, jobCategoryId: jCategoryId, locIds: legacyLocIds },
     ]
     const isSuperAdminTarget = roleInputs.some((r) => isSuperAdminRoleCode(r.roleCode))
+    const isCrmUserTarget = roleInputs.some((r) => isCrmUserRoleCode(r.roleCode))
     const operatingUserIdForGuard = (req as AuthenticatedRequest).user?.id || null
+
+    if (isCrmUserTarget) {
+      await assertCanManageCrmUsers(operatingUserIdForGuard)
+      if (roleInputs.length > 1) {
+        res.status(400).json({ success: false, message: 'A CRM user cannot hold other roles.' })
+        return
+      }
+      // A CRM user works only in Rely CRM: no property, so no user_locations rows (users.isCrmUser marks them).
+      roleInputs[0]!.locIds = []
+    }
 
     if (isSuperAdminTarget) {
       await assertCallerIsSuperAdmin(operatingUserIdForGuard)
@@ -430,18 +542,32 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
         })
         return
       }
+      if (isCrmIntegrationEnabled() && !email) {
+        res.status(400).json({
+          success: false,
+          message: 'A Super Admin needs an email address: it is also their Rely CRM login.',
+        })
+        return
+      }
       // Super admins get every property; syncSuperAdminLocations below writes the final rows.
       const allProperties = await Property.findAll({ where: { isDeleted: false }, attributes: ['id'] })
       roleInputs[0]!.locIds = allProperties.map((p) => p.id)
     }
 
-    if (roleInputs.every((r) => r.locIds.length === 0)) {
+    if (!isCrmUserTarget && roleInputs.every((r) => r.locIds.length === 0)) {
       res.status(400).json({ success: false, message: 'At least one property location is required' })
       return
     }
 
     // Checked before anything is written, so a bad role never leaves a half-made user behind.
-    const resolvedRoles: ResolvedRole[] = await resolveRoles(roleInputs)
+    const resolvedRoles: ResolvedRole[] = isCrmUserTarget ? [] : await resolveRoles(roleInputs)
+    // CRM users: job category + Reporting To are checked against Rely CRM before anything is written.
+    const crmAssignment = isCrmUserTarget
+      ? await requireCrmAssignment(
+          readCrmAssignmentInput(req.body as Record<string, unknown>),
+          email ? String(email).trim().toLowerCase() : null,
+        )
+      : null
     const allLocIds = Array.from(new Set(resolvedRoles.flatMap((r) => r.locIds)))
     // Consultant fee follows the Doctor role's job category (Visiting needs a fee).
     const feeJobCatId = feeJobCategoryOf(resolvedRoles)
@@ -454,11 +580,16 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
       return
     }
 
+    // A CRM user reports to their Rely CRM manager (crmReportingToEmail), not to an Active admin.
     const hasPropMgrMap =
-      (req.body.propertyManagers && typeof req.body.propertyManagers === 'object') ||
-      (req.body.property_managers && typeof req.body.property_managers === 'object')
-    const propMgrMap = (req.body.propertyManagers || req.body.property_managers || {}) as Record<string, unknown>
-    const cleanMgrId = sanitizeUuid(mgrId)
+      !isCrmUserTarget &&
+      ((req.body.propertyManagers && typeof req.body.propertyManagers === 'object') ||
+        (req.body.property_managers && typeof req.body.property_managers === 'object'))
+    const propMgrMap = (hasPropMgrMap ? req.body.propertyManagers || req.body.property_managers || {} : {}) as Record<
+      string,
+      unknown
+    >
+    const cleanMgrId = isCrmUserTarget ? null : sanitizeUuid(mgrId)
     const managerFor = (pId: string): string | null => {
       if (!hasPropMgrMap) return cleanMgrId
       const raw = propMgrMap[pId]
@@ -471,8 +602,8 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
         for (const [l, m] of Object.entries(propMgrMap)) {
           reportMap[l] = typeof m === 'string' && m.trim() ? m.trim() : null
         }
-      } else if (mgrId) {
-        for (const l of allLocIds) reportMap[l] = String(mgrId)
+      } else if (cleanMgrId) {
+        for (const l of allLocIds) reportMap[l] = cleanMgrId
       }
       const reportError = await validateReportingAdmins(reportMap)
       if (reportError) {
@@ -499,6 +630,8 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
         return
       }
     }
+
+    const normalizedEmail = await normalizeAndEnsureUniqueEmail(email)
 
     const passwordHash = password ? await bcrypt.hash(password, 10) : await bcrypt.hash('Password@123', 10)
     const operatingUserId = (req as AuthenticatedRequest).user?.id || null
@@ -539,10 +672,13 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
       const user = await User.create(
         {
           username: uName || undefined,
-          email: email || undefined,
+          email: normalizedEmail,
           phone: phone || undefined,
           passwordHash,
           status: 'ACTIVE',
+          isCrmUser: isCrmUserTarget,
+          crmJobCategoryCode: crmAssignment?.jobCategoryCode ?? null,
+          crmReportingToEmail: crmAssignment?.reportingToEmail ?? null,
           createdBy: operatingUserId,
           updatedBy: operatingUserId,
         },
@@ -574,7 +710,10 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
         { transaction },
       )
 
-      if (!isSuperAdminTarget) {
+      if (isSuperAdminTarget) {
+        // Inside the transaction: the super admin's roles must exist before their Rely CRM account is written.
+        await syncSuperAdminLocations(user.id, operatingUserId, transaction)
+      } else if (!isCrmUserTarget) {
         // One user_locations row per role × property.
         await syncUserRoles({
           userId: user.id,
@@ -599,14 +738,13 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
           }
         }
       }
+
+      // Super admin -> the CRM's super-admin job category; CRM user -> CRM role + manager. Throws (and rolls back) on failure.
+      await writeCrmSide(user.id, transaction, false)
       await transaction.commit()
     } catch (tErr) {
       await transaction.rollback()
       throw tErr
-    }
-
-    if (isSuperAdminTarget) {
-      await syncSuperAdminLocations(userId, operatingUserId)
     }
 
     // Doctors can carry specializations in the same request as the user.
@@ -761,6 +899,12 @@ export async function updateUserProperties(req: AuthenticatedRequest, res: Respo
     const { propertyIds, defaultLocationId, locIds } = req.body
     const operatingUserId = (req as AuthenticatedRequest).user?.id || null
 
+    const target = await User.findByPk(userId, { attributes: ['id', 'isCrmUser'] })
+    if (target?.isCrmUser) {
+      res.status(400).json({ success: false, message: 'CRM users work only in Rely CRM and hold no property.' })
+      return
+    }
+
     // Super admins always hold every property; the list cannot be narrowed.
     if (await isUserSuperAdmin(userId)) {
       await assertCallerIsSuperAdmin(operatingUserId)
@@ -866,23 +1010,67 @@ export async function assignUserRole(req: Request, res: Response): Promise<void>
       res.status(404).json({ success: false, message: 'User not found' })
       return
     }
+    const wasCrmLinked = isCrmLinked(await getCrmLinkState(userId))
+    const becomesCrmUser = isCrmUserRoleCode(targetRole.code)
+    if (targetUser.isCrmUser || becomesCrmUser) await assertCanManageCrmUsers(operatingUserId)
     const isCurrentlySuperAdmin = await isUserSuperAdmin(userId)
     const becomesSuperAdmin = isSuperAdminRoleCode(targetRole.code)
     if (isCurrentlySuperAdmin || becomesSuperAdmin) await assertCallerIsSuperAdmin(operatingUserId)
     if (becomesSuperAdmin) {
-      await syncSuperAdminLocations(userId, operatingUserId)
+      if (isCrmIntegrationEnabled() && !targetUser.email) {
+        res.status(400).json({
+          success: false,
+          message: 'A Super Admin needs an email address: it is also their Rely CRM login.',
+        })
+        return
+      }
+      await sequelize.transaction(async (transaction) => {
+        await syncSuperAdminLocations(userId, operatingUserId, transaction)
+        await writeCrmSide(userId, transaction, wasCrmLinked)
+      })
       res.status(200).json({ success: true, message: 'Role assigned to user successfully' })
       return
     }
     if (isCurrentlySuperAdmin) {
       await assertCanDemoteSuperAdmin(targetUser, operatingUserId)
-      if (!['ADMIN'].includes((targetRole.code || '').toUpperCase())) {
+      if (!becomesCrmUser) {
         res.status(400).json({
           success: false,
-          message: 'Edit the employee to choose the one property this role should keep.',
+          message: 'A Super Admin can only be changed to a CRM User role.',
         })
         return
       }
+    }
+
+    if (becomesCrmUser) {
+      // CRM users: job category + Reporting To are checked against Rely CRM before anything is written.
+      const input = readCrmAssignmentInput(req.body as Record<string, unknown>)
+      const crmAssignment = await requireCrmAssignment(
+        {
+          jobCategoryCode: input.jobCategoryCode !== undefined ? input.jobCategoryCode : targetUser.crmJobCategoryCode,
+          reportingToEmail:
+            input.reportingToEmail !== undefined ? input.reportingToEmail : targetUser.crmReportingToEmail,
+        },
+        targetUser.email,
+      )
+      const adminLocsBeforeCrm = await adminLocIdsOf(userId)
+      await sequelize.transaction(async (transaction) => {
+        // A CRM user holds no property and no Active manager: users.isCrmUser is their role.
+        await UserLocation.destroy({ where: { userId }, force: true, transaction })
+        await EmployeeManager.destroy({ where: { userId }, force: true, transaction })
+        await targetUser.update(
+          {
+            isCrmUser: true,
+            crmJobCategoryCode: crmAssignment.jobCategoryCode,
+            crmReportingToEmail: crmAssignment.reportingToEmail,
+          },
+          { transaction },
+        )
+        await writeCrmSide(userId, transaction, wasCrmLinked)
+      })
+      await clearReportsAfterAdminChange(userId, adminLocsBeforeCrm)
+      res.status(200).json({ success: true, message: 'Role assigned to user successfully' })
+      return
     }
 
     const jCategoryId = jobCategoryId || job_category_id || undefined
@@ -925,6 +1113,19 @@ export async function assignUserRole(req: Request, res: Response): Promise<void>
         operatingUserId,
         transaction,
       })
+      if (targetUser.isCrmUser || targetUser.crmJobCategoryCode || targetUser.crmReportingToEmail) {
+        // Leaving the CRM: the user's Rely CRM account is deactivated below.
+        await targetUser.update(
+          {
+            isCrmUser: false,
+            crmJobCategoryCode: null,
+            crmReportingToEmail: null,
+            ...(targetUser.sourceSystem === 'CRM' ? { sourceSystem: 'ACTIVE' } : {}),
+          },
+          { transaction },
+        )
+      }
+      await writeCrmSide(userId, transaction, wasCrmLinked)
       await transaction.commit()
     } catch (tErr) {
       await transaction.rollback()
@@ -1003,6 +1204,16 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
       requestedRoleCode = requestedRole?.code?.toUpperCase() || null
     }
     if (rolesInput && rolesInput.length > 0) requestedRoleCode = rolesInput[0]!.roleCode.toUpperCase() || null
+    // A CRM user holds no locations, so users.isCrmUser is their role. Read it before anything changes it.
+    const wasCrmUserFlag = Boolean(user.isCrmUser)
+    const wasCrmLinked = isCrmLinked(await getCrmLinkState(user.id))
+    const requestsCrmUser =
+      isCrmUserRoleCode(requestedRoleCode) || !!rolesInput?.some((r) => isCrmUserRoleCode(r.roleCode))
+    if (wasCrmUserFlag || requestsCrmUser) await assertCanManageCrmUsers(operatingUserId)
+    if (requestsCrmUser && rolesInput && rolesInput.length > 1) {
+      res.status(400).json({ success: false, message: 'A CRM user cannot hold other roles.' })
+      return
+    }
     const isCurrentlySuperAdmin = await isUserSuperAdmin(user.id)
     const becomesSuperAdmin =
       isSuperAdminRoleCode(requestedRoleCode) || !!rolesInput?.some((r) => isSuperAdminRoleCode(r.roleCode))
@@ -1015,20 +1226,11 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
     }
     if (isSuperAdminDemotion) {
       await assertCanDemoteSuperAdmin(user, operatingUserId)
-      const propertyKeys = [
-        'roles',
-        'propertyIds',
-        'property_ids',
-        'properties',
-        'locIds',
-        'loc_ids',
-        'locationIds',
-        'location_ids',
-        'locations',
-      ]
-      const sendsProperties = propertyKeys.some((k) => req.body[k] !== undefined)
-      if (requestedRoleCode !== 'ADMIN' && !sendsProperties) {
-        res.status(400).json({ success: false, message: 'Choose the property this employee should keep.' })
+      if (!requestsCrmUser) {
+        res.status(400).json({
+          success: false,
+          message: 'A Super Admin can only be changed to a CRM User role.',
+        })
         return
       }
     }
@@ -1040,6 +1242,16 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
       res.status(400).json({ success: false, message: retiredRoleMessage(requestedRoleCode) })
       return
     }
+    if (finalIsSuperAdmin && isCrmIntegrationEnabled() && !(email !== undefined ? email : user.email)) {
+      res.status(400).json({
+        success: false,
+        message: 'A Super Admin needs an email address: it is also their Rely CRM login.',
+      })
+      return
+    }
+    // Stays (or becomes) a CRM user: asked for the CRM_USER role, or already one and no other role was asked for.
+    const finalIsCrmUser =
+      !finalIsSuperAdmin && (requestsCrmUser || (wasCrmUserFlag && !requestedRoleCode && !rolesInput))
 
     if (uName && uName !== user.username) {
       const taken = await checkUsernameAvailability(uName, { excludeUserId: user.id })
@@ -1124,7 +1336,26 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
       }
       roleInputs = [merged, ...currentRoles.slice(1)]
     }
-    if (finalIsSuperAdmin) roleInputs = null
+    if (finalIsSuperAdmin || finalIsCrmUser) roleInputs = null
+    if (wasCrmUserFlag && !finalIsCrmUser && !finalIsSuperAdmin && !roleInputs) {
+      // Leaving the CRM: a CRM user had no property, so the new role needs one.
+      res.status(400).json({ success: false, message: 'At least one property location is required' })
+      return
+    }
+
+    // CRM users: job category + Reporting To come live from Rely CRM; Active stores the code and the manager's email.
+    const crmInput = readCrmAssignmentInput(req.body as Record<string, unknown>)
+    const crmAssignment = finalIsCrmUser
+      ? await requireCrmAssignment(
+          {
+            jobCategoryCode:
+              crmInput.jobCategoryCode !== undefined ? crmInput.jobCategoryCode : user.crmJobCategoryCode,
+            reportingToEmail:
+              crmInput.reportingToEmail !== undefined ? crmInput.reportingToEmail : user.crmReportingToEmail,
+          },
+          ((email !== undefined ? email : user.email) || '').trim().toLowerCase() || null,
+        )
+      : null
 
     // Validate before writing anything.
     const resolvedRoles = roleInputs ? await resolveRoles(roleInputs) : null
@@ -1185,8 +1416,10 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
       const rawMgrVal = req.body.managerId ?? req.body.manager_id
       propMgrMap[effectivePropId] = typeof rawMgrVal === 'string' && rawMgrVal.trim() ? sanitizeUuid(rawMgrVal) : null
     }
+    // A CRM user reports to their Rely CRM manager, not to an Active admin.
+    if (finalIsCrmUser) for (const k of Object.keys(propMgrMap)) delete propMgrMap[k]
     const hasPropMgrMap = Object.keys(propMgrMap).length > 0
-    {
+    if (!finalIsCrmUser) {
       // Reports to must be an admin of that same property.
       const reportMap: Record<string, string | null> = { ...propMgrMap }
       if (!hasPropMgrMap && hasManagerIdInBody && cleanMgrId) {
@@ -1203,7 +1436,9 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
     // Update User main record
     const userUpdatePayload: Record<string, unknown> = { updatedBy: operatingUserId }
     if (uName !== undefined && uName !== null) userUpdatePayload.username = uName
-    if (email !== undefined) userUpdatePayload.email = email || null
+    if (email !== undefined) {
+      userUpdatePayload.email = await normalizeAndEnsureUniqueEmail(email, user.id)
+    }
     if (phone !== undefined) userUpdatePayload.phone = phone || null
     if (password) userUpdatePayload.passwordHash = await bcrypt.hash(password, 10)
     if (defaultLocationId !== undefined) userUpdatePayload.defaultLocationId = sanitizeUuid(defaultLocationId)
@@ -1248,6 +1483,18 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
       detailUpdatePayload.photoUrl = await uploadBase64ToS3(rawPhoto, 'users/avatars')
     }
 
+    if (finalIsCrmUser && crmAssignment) {
+      userUpdatePayload.isCrmUser = true
+      userUpdatePayload.crmJobCategoryCode = crmAssignment.jobCategoryCode
+      userUpdatePayload.crmReportingToEmail = crmAssignment.reportingToEmail
+    } else if (!finalIsSuperAdmin && (wasCrmUserFlag || user.crmJobCategoryCode || user.crmReportingToEmail)) {
+      // Leaving the CRM: the user's Rely CRM account is deactivated below.
+      userUpdatePayload.isCrmUser = false
+      userUpdatePayload.crmJobCategoryCode = null
+      userUpdatePayload.crmReportingToEmail = null
+      if (user.sourceSystem === 'CRM') userUpdatePayload.sourceSystem = 'ACTIVE'
+    }
+
     const transaction = await sequelize.transaction()
     try {
       await user.update(userUpdatePayload, { transaction })
@@ -1283,6 +1530,10 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
       if (finalIsSuperAdmin) {
         // Super admins hold every property, whatever list was sent.
         await syncSuperAdminLocations(user.id, operatingUserId, transaction)
+      } else if (finalIsCrmUser) {
+        // A CRM user works only in Rely CRM: no property and no Active manager, whatever was sent.
+        await UserLocation.destroy({ where: { userId: user.id }, force: true, transaction })
+        await EmployeeManager.destroy({ where: { userId: user.id }, force: true, transaction })
       } else if (resolvedRoles && allLocIds) {
         // One user_locations row per role × property; rows that stay keep their id.
         await syncUserRoles({
@@ -1345,6 +1596,9 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
           }
         }
       }
+
+      // Creates / updates the CRM account, or deactivates it when the user loses CRM access.
+      await writeCrmSide(user.id, transaction, wasCrmLinked)
       await transaction.commit()
     } catch (tErr) {
       await transaction.rollback()
@@ -1458,11 +1712,11 @@ export async function updateSelfProfile(req: Request, res: Response): Promise<vo
 
     // Update User core record
     const userPayload: Record<string, unknown> = { updatedBy: userId }
-    if (email !== undefined && email) userPayload.email = email
+    if (email !== undefined && email) {
+      userPayload.email = await normalizeAndEnsureUniqueEmail(email, userId)
+    }
     if (phone !== undefined) userPayload.phone = phone || null
     if (password) userPayload.passwordHash = await bcrypt.hash(password, 10)
-
-    await user.update(userPayload)
 
     // Handle photo upload if file or base64 provided
     const detailPayload: Record<string, unknown> = { updatedBy: userId }
@@ -1485,20 +1739,32 @@ export async function updateSelfProfile(req: Request, res: Response): Promise<vo
       detailPayload.photoUrl = await uploadBase64ToS3(rawPhoto, 'users/avatars')
     }
 
-    const existingDetail = await UserDetail.findOne({ where: { userId: user.id } })
-    if (existingDetail) {
-      await existingDetail.update(detailPayload)
-    } else {
-      await UserDetail.create({
-        userId: user.id,
-        firstName: fName || 'Admin',
-        lastName: lName || null,
-        phone: phone || null,
-        photoUrl: (detailPayload.photoUrl as string) || null,
-        createdBy: userId,
-        updatedBy: userId,
-      })
-    }
+    const wasCrmLinked = isCrmLinked(await getCrmLinkState(user.id))
+
+    // Profile + password reach Rely CRM in the same transaction (super admins and CRM users have an account there).
+    await sequelize.transaction(async (transaction) => {
+      await user.update(userPayload, { transaction })
+
+      const existingDetail = await UserDetail.findOne({ where: { userId: user.id }, transaction })
+      if (existingDetail) {
+        await existingDetail.update(detailPayload, { transaction })
+      } else {
+        await UserDetail.create(
+          {
+            userId: user.id,
+            firstName: fName || 'Admin',
+            lastName: lName || null,
+            phone: phone || null,
+            photoUrl: (detailPayload.photoUrl as string) || null,
+            createdBy: userId,
+            updatedBy: userId,
+          },
+          { transaction },
+        )
+      }
+
+      await writeCrmSide(user.id, transaction, wasCrmLinked)
+    })
 
     const updatedUser = await User.findByPk(user.id, {
       include: [
@@ -1519,6 +1785,10 @@ export async function updateSelfProfile(req: Request, res: Response): Promise<vo
       data: formatUserResponse(updatedUser),
     })
   } catch (err: unknown) {
+    if (err instanceof HttpError) {
+      res.status(err.status).json({ success: false, message: err.message })
+      return
+    }
     const message = err instanceof Error ? err.message : 'Unknown error'
     res.status(500).json({ success: false, message })
   }

@@ -36,6 +36,7 @@ import { PropertyEntity } from './propertyEntity.model.js'
 import { PropertyFloor } from './propertyFloor.model.js'
 import { PropertyUnit } from './propertyUnit.model.js'
 import { User } from './user.model.js'
+import { PlatformSwitchToken } from './platformSwitchToken.model.js'
 import { UserDetail } from './userDetail.model.js'
 import { Department } from './department.model.js'
 import { JobCategory } from './jobCategory.model.js'
@@ -604,6 +605,9 @@ User.hasMany(EmployeeManager, { foreignKey: 'userId', as: 'employeeManagers' })
 EmployeeManager.belongsTo(User, { foreignKey: 'userId', as: 'employee' })
 EmployeeManager.belongsTo(User, { foreignKey: 'managerId', as: 'manager' })
 EmployeeManager.belongsTo(Property, { foreignKey: 'locId', as: 'property' })
+
+User.hasMany(PlatformSwitchToken, { foreignKey: 'userId', as: 'platformSwitchTokens', onDelete: 'CASCADE' })
+PlatformSwitchToken.belongsTo(User, { foreignKey: 'userId', as: 'user' })
 
 // ── Asset Management associations ──────────────────────────────────────────
 AssetCategory.hasMany(AssetCategoryLocation, { foreignKey: 'categoryId', as: 'categoryLocations' })
@@ -1276,6 +1280,7 @@ export {
   PropertyFloor,
   PropertyUnit,
   User,
+  PlatformSwitchToken,
   UserDetail,
   Department,
   JobCategory,
