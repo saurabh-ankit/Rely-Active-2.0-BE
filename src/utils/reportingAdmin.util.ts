@@ -1,9 +1,12 @@
-import { Op } from 'sequelize'
-import { EmployeeManager, Property, Role, User, UserLocation } from '../models/index.js'
+import { Op, type Transaction } from 'sequelize'
+import { Property, Role, User, UserLocation } from '../models/index.js'
 
 /**
- * Reporting without managers: each person reports to someone chosen for them at each property they
- * work at (employee_managers.managerId, per locId). No one chosen = "Not reporting".
+ * Reporting without managers: each role a person holds at a property reports to someone chosen for it
+ * (user_locations.reportingToId, one row per role × property, so per department there). The same person can
+ * report to one admin for Housekeeping and another for Concierge at the same property. No one chosen =
+ * "Not reporting". An Admin row has no department (departmentId NULL): it is the one row an admin's own
+ * reporting lives on, and what the "no loops" check follows.
  * - Operational Staff (and other non-admin roles) report to an Admin of that property.
  * - An Admin reports to a Super Admin or another Admin of that property: never themselves, and
  *   never in a loop (A → B → A).
@@ -68,6 +71,56 @@ export interface ReportingSubject {
   adminLocIds: Iterable<string>
 }
 
+/**
+ * Who an admin reports to at a property (null = not reporting): their Admin row's Reports to. Only
+ * Admins and Super Admins are reported to, so a reporting chain runs through Admin rows.
+ */
+export async function reportsToAt(userId: string, locId: string, transaction?: Transaction): Promise<string | null> {
+  const row = await UserLocation.findOne({
+    where: { userId, locId, departmentId: null, reportingToId: { [Op.ne]: null } },
+    attributes: ['reportingToId'],
+    ...(transaction ? { transaction } : {}),
+  })
+  return row?.reportingToId ?? null
+}
+
+/** One role's Reports to at a property: the role is its department there (null = the Admin role). */
+export interface RoleReportsTo {
+  locId: string
+  departmentId: string | null
+  managerId: string | null
+}
+
+/** Sets who one role (department) of the user reports to at a property (null = not reporting). */
+export async function setRoleReportsTo(
+  userId: string,
+  entry: RoleReportsTo,
+  operatingUserId: string | null,
+  transaction?: Transaction,
+): Promise<void> {
+  await UserLocation.update(
+    { reportingToId: entry.managerId, ...(operatingUserId ? { updatedBy: operatingUserId } : {}) },
+    {
+      where: { userId, locId: entry.locId, departmentId: entry.departmentId },
+      ...(transaction ? { transaction } : {}),
+    },
+  )
+}
+
+/** Sets who the user reports to for every role they hold at a property (null = not reporting). */
+export async function setReportsTo(
+  userId: string,
+  locId: string,
+  managerId: string | null,
+  operatingUserId: string | null,
+  transaction?: Transaction,
+): Promise<void> {
+  await UserLocation.update(
+    { reportingToId: managerId, ...(operatingUserId ? { updatedBy: operatingUserId } : {}) },
+    { where: { userId, locId }, ...(transaction ? { transaction } : {}) },
+  )
+}
+
 /** Would `managerId` reporting chain at `locId` lead back to `userId`? */
 async function leadsBackTo(userId: string, managerId: string, locId: string): Promise<boolean> {
   const seen = new Set<string>()
@@ -75,43 +128,58 @@ async function leadsBackTo(userId: string, managerId: string, locId: string): Pr
   while (current && !seen.has(current)) {
     if (current === userId) return true
     seen.add(current)
-    const row: EmployeeManager | null = await EmployeeManager.findOne({
-      where: { userId: current, locId },
-      attributes: ['managerId'],
-    })
-    current = row?.managerId ?? null
+    current = await reportsToAt(current, locId)
   }
   return false
 }
 
 /**
- * Checks a { locId: managerUserId | null } reporting map for one person. At a property where they
- * hold Admin, the chosen person must be an active Admin or Super Admin there (not themselves, and
- * not someone who reports back to them); elsewhere an active Admin there.
+ * Checks one person's Reports to, role by role. The Admin role (departmentId null at a property where
+ * they hold Admin) reports to an active Admin or Super Admin there: not themselves, and not someone
+ * who reports back to them. Every other role reports to an active Admin there (not themselves).
  * Returns the problem, or null when it's fine.
+ */
+export async function validateRoleReportsTo(
+  entries: RoleReportsTo[],
+  subject: ReportingSubject = { adminLocIds: [] },
+): Promise<string | null> {
+  const adminAt = new Set(subject.adminLocIds)
+  const propertyName = async (locId: string) =>
+    (await Property.findByPk(locId, { attributes: ['property_name'] }))?.property_name || 'this property'
+  for (const { locId, departmentId, managerId } of entries) {
+    if (!managerId) continue
+    if (subject.userId && managerId === subject.userId) return "A person can't report to themselves."
+    const asAdmin = departmentId === null && adminAt.has(locId)
+    const allowed = await locationManagerIds(locId, asAdmin ? ADMIN_MANAGER_ROLE_CODES : ['ADMIN'])
+    if (!allowed.includes(managerId)) {
+      return asAdmin
+        ? `An Admin's Reports to must be a Super Admin or an Admin of ${await propertyName(locId)}.`
+        : `Reports to must be an admin of ${await propertyName(locId)}.`
+    }
+    if (asAdmin && subject.userId && (await leadsBackTo(subject.userId, managerId, locId))) {
+      return `That person already reports (directly or through others) to this admin at ${await propertyName(locId)}. Choose someone else.`
+    }
+  }
+  return null
+}
+
+/**
+ * Checks a { locId: managerUserId | null } map that sets every role at each property (the older form
+ * of the request). At a property where they hold Admin, their Admin role is checked as such.
  */
 export async function validateReportingAdmins(
   map: Record<string, string | null | undefined>,
   subject: ReportingSubject = { adminLocIds: [] },
 ): Promise<string | null> {
   const adminAt = new Set(subject.adminLocIds)
-  const propertyName = async (locId: string) =>
-    (await Property.findByPk(locId, { attributes: ['property_name'] }))?.property_name || 'this property'
-  for (const [locId, managerId] of Object.entries(map)) {
-    if (!managerId) continue
-    if (subject.userId && managerId === subject.userId) return "A person can't report to themselves."
-    const isAdmin = adminAt.has(locId)
-    const allowed = await locationManagerIds(locId, isAdmin ? ADMIN_MANAGER_ROLE_CODES : ['ADMIN'])
-    if (!allowed.includes(managerId)) {
-      return isAdmin
-        ? `An Admin's Reports to must be a Super Admin or an Admin of ${await propertyName(locId)}.`
-        : `Reports to must be an admin of ${await propertyName(locId)}.`
-    }
-    if (subject.userId && (await leadsBackTo(subject.userId, managerId, locId))) {
-      return `That person already reports (directly or through others) to this admin at ${await propertyName(locId)}. Choose someone else.`
-    }
-  }
-  return null
+  return validateRoleReportsTo(
+    Object.entries(map).map(([locId, managerId]) => ({
+      locId,
+      departmentId: adminAt.has(locId) ? null : '',
+      managerId: managerId ?? null,
+    })),
+    subject,
+  )
 }
 
 /**
@@ -120,10 +188,10 @@ export async function validateReportingAdmins(
  */
 export async function clearReportsTo(adminUserId: string, locIds: string[]): Promise<number> {
   if (locIds.length === 0) return 0
-  return EmployeeManager.destroy({
-    where: { managerId: adminUserId, locId: { [Op.in]: locIds } },
-    force: true,
-  })
+  const where = { reportingToId: adminUserId, locId: { [Op.in]: locIds } }
+  const people = await UserLocation.count({ where, distinct: true, col: 'userId' })
+  await UserLocation.update({ reportingToId: null }, { where })
+  return people
 }
 
 /** Properties where the user is currently an active admin. */
@@ -173,26 +241,30 @@ export async function clearReportsAfterAdminChange(
   // Still Super Admin there but no longer Admin: only Admins could report to them.
   const lostAdminOnly = adminLocsBefore.filter((l) => !adminAfter.has(l) && managerAfter.has(l))
   if (lostAdminOnly.length > 0) {
-    const reports = await EmployeeManager.findAll({
-      where: { managerId: userId, locId: { [Op.in]: lostAdminOnly } },
-      attributes: ['id', 'userId', 'locId'],
+    const rows = await UserLocation.findAll({
+      where: { reportingToId: userId, locId: { [Op.in]: lostAdminOnly } },
+      include: [{ model: Role, as: 'role', attributes: ['code'] }],
     })
-    for (const r of reports) {
-      if (!(await adminLocIdsOf(r.userId)).includes(r.locId)) {
-        await r.destroy({ force: true })
+    // Only Admin roles can report to a Super Admin: every other role reporting to them is cleared.
+    for (const r of rows as Array<UserLocation & { role?: Role | null }>) {
+      if ((r.role?.code || '').toUpperCase() !== 'ADMIN') {
+        await r.update({ reportingToId: null })
         cleared++
       }
     }
   }
   // Their own reporting.
-  const own = await EmployeeManager.findAll({ where: { userId }, attributes: ['id', 'locId', 'managerId'] })
-  for (const r of own) {
-    if (!r.managerId) continue
+  const ownRows = (await UserLocation.findAll({
+    where: { userId, reportingToId: { [Op.ne]: null } },
+    include: [{ model: Role, as: 'role', attributes: ['code'] }],
+  })) as Array<UserLocation & { role?: Role | null }>
+  for (const r of ownRows) {
+    const asAdmin = (r.role?.code || '').toUpperCase() === 'ADMIN'
     const allowed = superAfter.has(r.locId)
       ? []
-      : await locationManagerIds(r.locId, adminAfter.has(r.locId) ? ADMIN_MANAGER_ROLE_CODES : ['ADMIN'])
-    if (!allowed.includes(r.managerId)) {
-      await r.destroy({ force: true })
+      : await locationManagerIds(r.locId, asAdmin ? ADMIN_MANAGER_ROLE_CODES : ['ADMIN'])
+    if (!allowed.includes(r.reportingToId!)) {
+      await r.update({ reportingToId: null })
       cleared++
     }
   }

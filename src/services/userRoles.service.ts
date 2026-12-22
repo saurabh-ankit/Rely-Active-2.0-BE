@@ -12,7 +12,7 @@ import {
 } from '../models/index.js'
 import { HttpError } from '../middlewares/error/http-error.js'
 import { RETIRED_ROLE_CODES, retiredRoleMessage } from '../utils/reportingAdmin.util.js'
-import { DEPARTMENT_FLOWS, flowOf } from '../utils/departmentFlow.util.js'
+import { DEPARTMENT_FLOWS, flowOf, isAdminOnlyDepartment } from '../utils/departmentFlow.util.js'
 import { businessClock } from '../utils/roster.util.js'
 import { syncStaffAmenities } from './staffAmenity.service.js'
 
@@ -150,6 +150,10 @@ export async function validateAndSanitizeRoleDeptJobCat(
     // Non-medical roles cannot be in the Medical department.
     if (flowOf(dept) === 'MED') {
       return fail('The Medical department is reserved exclusively for Doctor, Nurse, and Caregiver roles.')
+    }
+    // A department without a workflow has no screens to work in: only Admins hold its designations.
+    if (isAdminOnlyDepartment(dept)) {
+      return fail(`${dept.name} has no workflow, so it is for Admins only. Choose another department.`)
     }
     if (cleanJobCatId) {
       const jc = await JobCategory.findByPk(cleanJobCatId, { attributes: ['id', 'departmentId', 'isActive'] })
@@ -748,7 +752,16 @@ export async function syncUserRoles(params: {
       }
     } else {
       await UserLocation.create(
-        { userId, locId, companyId, ...values, createdBy: operatingUserId, updatedBy: operatingUserId },
+        {
+          userId,
+          locId,
+          companyId,
+          ...values,
+          // Reports to is per role: a new role starts "Not reporting" (rows that stay keep theirs).
+          reportingToId: null,
+          createdBy: operatingUserId,
+          updatedBy: operatingUserId,
+        },
         { transaction },
       )
       created++

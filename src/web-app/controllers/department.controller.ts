@@ -365,25 +365,30 @@ async function departmentJson(dept: Department, transaction?: Transaction) {
   }
 }
 
-/** A flowCode from a request: one of the flows a custom department can use. */
-function readFlowCode(raw: unknown): string {
+/**
+ * A flowCode from a request: one of the flows a custom department can use, or null (empty) for a
+ * department without a workflow, which is for Admins only.
+ */
+function readFlowCode(raw: unknown): string | null {
   const flowCode = String(raw ?? '')
     .trim()
     .toUpperCase()
+  if (!flowCode || flowCode === 'NONE') return null
   if (!isDepartmentFlow(flowCode) || !CUSTOM_DEPARTMENT_FLOWS.includes(flowCode)) {
-    throw new HttpError(400, 'Choose the workflow this department works in.')
+    throw new HttpError(400, 'Choose a workflow from the list, or none for an Admins-only department.')
   }
   return flowCode
 }
 
-const describe = (name: string, flowCode: string | null, fallback: string | null = null) =>
-  flowCode && isDepartmentFlow(flowCode) ? `${name} (${DEPARTMENT_FLOWS[flowCode]})` : fallback
+const describe = (name: string, flowCode: string | null) =>
+  flowCode && isDepartmentFlow(flowCode) ? `${name} (${DEPARTMENT_FLOWS[flowCode]})` : `${name} (Admins only)`
 
 /**
- * POST /departments: a new department in one of the flows. Body: { name, flowCode }.
- * Its staff then work in that flow (L3 screens, tickets, roster, ...) under the department's own name,
- * with the flow's job categories (a custom department has none of its own). Admins of any department
- * hold one of its designations (no workflow for them). Super Admins and Admins only.
+ * POST /departments: a new department. Body: { name, flowCode? }.
+ * With a flowCode its staff work in that flow (L3 screens, tickets, roster, ...) under the department's
+ * own name, with the flow's job categories (a custom department has none of its own). Without one it is
+ * for Admins only: Operational Staff can't be put in it. Admins of any department hold one of its
+ * designations (no workflow for them). Super Admins and Admins only.
  */
 export async function createDepartment(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
@@ -544,7 +549,7 @@ export async function getManagedDepartments(req: AuthenticatedRequest, res: Resp
 /**
  * PATCH /departments/:id: change a custom department. Body (all optional): { name, flowCode, isActive }.
  * - flowCode can change only while nobody works in the department (their L3 screens and job
- *   categories would change).
+ *   categories would change). An empty flowCode makes it Admins only.
  * - isActive false (deactivate) only while nobody works in it.
  * Standard departments can't be changed. Job categories come from the workflow.
  */
@@ -637,7 +642,7 @@ async function applyDepartmentChange(
       name,
       flowCode,
       locationId: null,
-      description: describe(name, flowCode, dept.description),
+      description: describe(name, flowCode),
       isActive: wantActive,
       updatedBy: callerId,
     },

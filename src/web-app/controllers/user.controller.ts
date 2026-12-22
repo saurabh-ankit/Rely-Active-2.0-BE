@@ -9,12 +9,15 @@ import {
   managerLocIdsOf,
   RETIRED_ROLE_CODES,
   retiredRoleMessage,
+  setReportsTo,
+  setRoleReportsTo,
   validateReportingAdmins,
+  validateRoleReportsTo,
+  type RoleReportsTo,
 } from '../../utils/reportingAdmin.util.js'
 import {
   Department,
   Designation,
-  EmployeeManager,
   JobCategory,
   Property,
   Role,
@@ -129,6 +132,30 @@ async function resolveConsultantFeeForJobCat(
   return { ok: true, value: fee }
 }
 
+/**
+ * Reports to per role from a request: body.reportsTo = [{ locId, departmentId, managerId }], one per
+ * role at a property (departmentId null = the Admin role). Malformed entries are dropped.
+ */
+function readRoleReportsTo(body: Record<string, unknown>): RoleReportsTo[] {
+  const raw = body.reportsTo ?? body.reports_to
+  if (!Array.isArray(raw)) return []
+  const out: RoleReportsTo[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const o = item as Record<string, unknown>
+    const rawLoc = o.locId ?? o.loc_id
+    const locId = typeof rawLoc === 'string' ? sanitizeUuid(rawLoc) : null
+    if (!locId) continue
+    const dept = o.departmentId ?? o.department_id
+    out.push({
+      locId,
+      departmentId: typeof dept === 'string' && dept.trim() ? sanitizeUuid(dept) : null,
+      managerId: typeof o.managerId === 'string' && o.managerId.trim() ? sanitizeUuid(o.managerId) : null,
+    })
+  }
+  return out
+}
+
 function formatUserResponse(user: unknown): Record<string, unknown> | null {
   if (!user) return null
   const uObj = user as Record<string, unknown>
@@ -136,24 +163,13 @@ function formatUserResponse(user: unknown): Record<string, unknown> | null {
     typeof uObj.toJSON === 'function' ? (user as { toJSON: () => Record<string, unknown> }).toJSON() : { ...uObj }
   ) as Record<string, unknown>
   const uLocs = (plain.userLocations || []) as Array<Record<string, unknown>>
-  const empMgrs = (plain.employeeManagers || []) as Array<Record<string, unknown>>
 
-  const enrichedULocs = uLocs.map((ul) => {
-    const locId =
-      ul.locId ||
-      ul.loc_id ||
-      ul.locationId ||
-      ul.location_id ||
-      (ul.property as Record<string, unknown> | undefined)?.id
-    const empMgr = empMgrs.find((em) => em.locId === locId)
-    const mgr = empMgr?.manager || ul.manager || null
-    const mgrId = empMgr?.managerId || ul.managerId || null
-    return {
-      ...ul,
-      managerId: mgrId,
-      manager: mgr,
-    }
-  })
+  // Reports to, per property (user_locations.reportingToId), sent as managerId / manager on each row.
+  const enrichedULocs = uLocs.map(({ reportingTo, ...ul }) => ({
+    ...ul,
+    managerId: ul.reportingToId ?? null,
+    manager: reportingTo ?? null,
+  }))
 
   return {
     ...plain,
@@ -174,28 +190,24 @@ const userLocationInclude = [
   amenityAssignmentsInclude,
 ]
 
-const employeeManagerInclude = {
-  model: EmployeeManager,
-  as: 'employeeManagers',
+/** Who the person reports to at each property (user_locations.reportingToId). */
+const reportingToInclude = {
+  model: User,
+  as: 'reportingTo',
   include: [
+    { model: UserDetail, as: 'profile' },
     {
-      model: User,
-      as: 'manager',
+      model: UserLocation,
+      as: 'userLocations',
       include: [
-        { model: UserDetail, as: 'profile' },
-        {
-          model: UserLocation,
-          as: 'userLocations',
-          include: [
-            { model: Department, as: 'department' },
-            { model: JobCategory, as: 'jobCategory' },
-          ],
-        },
+        { model: Department, as: 'department' },
+        { model: JobCategory, as: 'jobCategory' },
       ],
     },
-    { model: Property, as: 'property' },
   ],
 }
+
+const userLocationWithReportingInclude = [...userLocationInclude, reportingToInclude]
 
 export async function getAllUsers(req: Request, res: Response): Promise<void> {
   try {
@@ -284,9 +296,10 @@ export async function getAllUsers(req: Request, res: Response): Promise<void> {
         {
           model: UserLocation,
           as: 'userLocations',
-          include: userLocationInclude,
+          // Reporting is per property: only a property's list carries who each person reports to there.
+          // The global list (every property) leaves it out; a person's own record (getUserById) has it all.
+          include: isGlobalQuery ? userLocationInclude : userLocationWithReportingInclude,
         },
-        employeeManagerInclude,
         {
           model: Property,
           as: 'assignedProperties',
@@ -340,9 +353,8 @@ export async function getUserById(req: Request, res: Response): Promise<void> {
         {
           model: UserLocation,
           as: 'userLocations',
-          include: userLocationInclude,
+          include: userLocationWithReportingInclude,
         },
-        employeeManagerInclude,
         {
           model: Property,
           as: 'assignedProperties',
@@ -463,6 +475,7 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
       (req.body.property_managers && typeof req.body.property_managers === 'object')
     const propMgrMap = (req.body.propertyManagers || req.body.property_managers || {}) as Record<string, unknown>
     const cleanMgrId = sanitizeUuid(mgrId)
+    const roleReportsTo = readRoleReportsTo(req.body as Record<string, unknown>)
     const managerFor = (pId: string): string | null => {
       // Super Admins report to no one.
       if (isSuperAdminTarget) return null
@@ -483,9 +496,12 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
       } else if (mgrId) {
         for (const l of allLocIds) reportMap[l] = String(mgrId)
       }
-      const reportError = await validateReportingAdmins(reportMap, {
+      const subject = {
         adminLocIds: resolvedRoles.filter((r) => r.roleCode === 'ADMIN').flatMap((r) => r.locIds),
-      })
+      }
+      const reportError =
+        (await validateReportingAdmins(reportMap, subject)) ||
+        (isSuperAdminTarget ? null : await validateRoleReportsTo(roleReportsTo, subject))
       if (reportError) {
         res.status(400).json({ success: false, message: reportError })
         return
@@ -594,21 +610,12 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
           operatingUserId,
           transaction,
         })
+        // Reports to: per property for every role there (older form), then role by role.
         for (const pId of allLocIds) {
           const specificMgrId = managerFor(pId)
-          if (specificMgrId) {
-            await EmployeeManager.create(
-              {
-                userId: user.id,
-                managerId: specificMgrId,
-                locId: pId,
-                createdBy: operatingUserId,
-                updatedBy: operatingUserId,
-              },
-              { transaction },
-            )
-          }
+          if (specificMgrId) await setReportsTo(user.id, pId, specificMgrId, operatingUserId, transaction)
         }
+        for (const entry of roleReportsTo) await setRoleReportsTo(user.id, entry, operatingUserId, transaction)
       }
       await transaction.commit()
     } catch (tErr) {
@@ -641,9 +648,8 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
         {
           model: UserLocation,
           as: 'userLocations',
-          include: userLocationInclude,
+          include: userLocationWithReportingInclude,
         },
-        employeeManagerInclude,
         { model: Property, as: 'assignedProperties', through: { attributes: [] } },
       ],
     })
@@ -828,9 +834,8 @@ export async function updateUserProperties(req: AuthenticatedRequest, res: Respo
         {
           model: UserLocation,
           as: 'userLocations',
-          include: userLocationInclude,
+          include: userLocationWithReportingInclude,
         },
-        employeeManagerInclude,
         { model: Property, as: 'assignedProperties', through: { attributes: [] } },
       ],
     })
@@ -1180,7 +1185,7 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
       return
     }
 
-    // Reports to (employee_managers), per property.
+    // Reports to (user_locations.reportingToId), per property.
     const firstRow = await UserLocation.findOne({ where: { userId: user.id }, attributes: ['locId', 'companyId'] })
     const cleanCompId = sanitizeUuid(companyId || user.companyId || firstRow?.companyId)
     const cleanMgrId =
@@ -1217,6 +1222,7 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
       propMgrMap[effectivePropId] = typeof rawMgrVal === 'string' && rawMgrVal.trim() ? sanitizeUuid(rawMgrVal) : null
     }
     const hasPropMgrMap = Object.keys(propMgrMap).length > 0
+    const roleReportsTo = readRoleReportsTo(req.body as Record<string, unknown>)
     {
       // Reports to must be an admin of that same property.
       const reportMap: Record<string, string | null> = { ...propMgrMap }
@@ -1225,14 +1231,15 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
         for (const l of allLocIds ?? currentLocIds) reportMap[l] = cleanMgrId
       }
       // Super Admins report to no one (nothing is written for them below).
+      const subject = {
+        userId: user.id,
+        adminLocIds: resolvedRoles
+          ? resolvedRoles.filter((r) => r.roleCode === 'ADMIN').flatMap((r) => r.locIds)
+          : await adminLocIdsOf(user.id),
+      }
       const reportError = finalIsSuperAdmin
         ? null
-        : await validateReportingAdmins(reportMap, {
-            userId: user.id,
-            adminLocIds: resolvedRoles
-              ? resolvedRoles.filter((r) => r.roleCode === 'ADMIN').flatMap((r) => r.locIds)
-              : await adminLocIdsOf(user.id),
-          })
+        : (await validateReportingAdmins(reportMap, subject)) || (await validateRoleReportsTo(roleReportsTo, subject))
       if (reportError) {
         res.status(400).json({ success: false, message: reportError })
         return
@@ -1332,23 +1339,17 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
           transaction,
         })
 
-        // Reports to: rewritten for the properties the person now works at.
-        await EmployeeManager.destroy({ where: { userId: user.id }, force: true, transaction })
-        for (const pId of allLocIds) {
-          const specificMgrId = pId in propMgrMap ? (propMgrMap[pId] ?? null) : hasPropMgrMap ? null : cleanMgrId
-          if (specificMgrId) {
-            await EmployeeManager.create(
-              {
-                userId: user.id,
-                managerId: specificMgrId,
-                locId: pId,
-                createdBy: operatingUserId,
-                updatedBy: operatingUserId,
-              },
-              { transaction },
-            )
+        // Reports to is per role: rows that stay keep theirs and new roles start "Not reporting".
+        // Only what the request sends changes: a { locId: managerId } map (every role at that property,
+        // the older form) or a single managerId (every property), then role by role.
+        if (hasPropMgrMap || (hasManagerIdInBody && cleanMgrId)) {
+          for (const pId of allLocIds) {
+            if (hasPropMgrMap && !(pId in propMgrMap)) continue
+            const specificMgrId = hasPropMgrMap ? (propMgrMap[pId] ?? null) : cleanMgrId
+            await setReportsTo(user.id, pId, specificMgrId, operatingUserId, transaction)
           }
         }
+        for (const entry of roleReportsTo) await setRoleReportsTo(user.id, entry, operatingUserId, transaction)
       } else {
         if (companyId !== undefined) {
           await UserLocation.update(
@@ -1359,30 +1360,15 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
         if (hasPropMgrMap) {
           // Only these properties' reporting changes; the others keep theirs.
           for (const [pId, mId] of Object.entries(propMgrMap)) {
-            await EmployeeManager.destroy({ where: { userId: user.id, locId: pId }, force: true, transaction })
-            if (mId) {
-              await EmployeeManager.create(
-                { userId: user.id, managerId: mId, locId: pId, createdBy: operatingUserId, updatedBy: operatingUserId },
-                { transaction },
-              )
-            }
+            await setReportsTo(user.id, pId, mId ?? null, operatingUserId, transaction)
           }
         } else if (cleanMgrId) {
           const currentLocIds = Array.from(new Set(currentRoles.flatMap((r) => r.locIds)))
           for (const pId of currentLocIds) {
-            await EmployeeManager.destroy({ where: { userId: user.id, locId: pId }, force: true, transaction })
-            await EmployeeManager.create(
-              {
-                userId: user.id,
-                managerId: cleanMgrId,
-                locId: pId,
-                createdBy: operatingUserId,
-                updatedBy: operatingUserId,
-              },
-              { transaction },
-            )
+            await setReportsTo(user.id, pId, cleanMgrId, operatingUserId, transaction)
           }
         }
+        for (const entry of roleReportsTo) await setRoleReportsTo(user.id, entry, operatingUserId, transaction)
       }
       await transaction.commit()
     } catch (tErr) {
@@ -1406,9 +1392,8 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
         {
           model: UserLocation,
           as: 'userLocations',
-          include: userLocationInclude,
+          include: userLocationWithReportingInclude,
         },
-        employeeManagerInclude,
         { model: Property, as: 'assignedProperties', through: { attributes: [] } },
       ],
     })
@@ -1450,9 +1435,8 @@ export async function getSelfProfile(req: Request, res: Response): Promise<void>
         {
           model: UserLocation,
           as: 'userLocations',
-          include: userLocationInclude,
+          include: userLocationWithReportingInclude,
         },
-        employeeManagerInclude,
         {
           model: Property,
           as: 'assignedProperties',
@@ -1545,9 +1529,8 @@ export async function updateSelfProfile(req: Request, res: Response): Promise<vo
         {
           model: UserLocation,
           as: 'userLocations',
-          include: userLocationInclude,
+          include: userLocationWithReportingInclude,
         },
-        employeeManagerInclude,
         { model: Property, as: 'assignedProperties', through: { attributes: [] } },
       ],
     })

@@ -126,6 +126,17 @@ const roleEntrySchema = z
 
 const rolesField = z.array(roleEntrySchema).min(1, 'Add at least one role').optional()
 
+/** Reports to per role at a property: departmentId null = the Admin role. */
+const reportsToField = z
+  .array(
+    z.object({
+      locId: z.string(),
+      departmentId: z.string().nullable().optional(),
+      managerId: z.string().nullable().optional(),
+    }),
+  )
+  .optional()
+
 export const createUserSchema = z
   .object({
     firstName: optionalNameField,
@@ -174,6 +185,7 @@ export const createUserSchema = z
     primarySpecializationId: z.string().optional(),
     managerId: z.string().optional(),
     manager_id: z.string().optional(),
+    reportsTo: reportsToField,
     roles: rolesField,
     ...profileFields,
   })
@@ -283,6 +295,7 @@ export const updateUserSchema = z
     manager_id: z.string().nullable().optional(),
     propertyManagers: z.record(z.string(), z.string().nullable().optional()).optional(),
     property_managers: z.record(z.string(), z.string().nullable().optional()).optional(),
+    reportsTo: reportsToField,
     roles: rolesField,
     ...profileFields,
   })

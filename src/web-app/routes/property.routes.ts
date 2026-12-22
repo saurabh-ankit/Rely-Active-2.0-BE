@@ -20,7 +20,8 @@ import {
   updatePropertySchema,
 } from '../../validations/property.validation.js'
 import { authenticate } from '../../middlewares/authenticate.js'
-import { getPropertyAdmins } from '../controllers/propertyAdmin.controller.js'
+import { getPropertyAdmins, getPropertyReportingTree } from '../controllers/propertyAdmin.controller.js'
+import { authorize } from '../../middlewares/authorize.js'
 import { propertyIdByIdParamSchema, setPropertyAmenitiesSchema } from '../../validations/amenity.validation.js'
 
 const router = express.Router()
@@ -43,6 +44,8 @@ router.put(
 )
 // Reporting: the property's admins (who its employees can report to).
 router.get('/:id/admins', getPropertyAdmins)
+// Reporting hierarchy: who reports to whom at the property.
+router.get('/:id/reporting-tree', authorize('USER_VIEW'), getPropertyReportingTree)
 router.get('/:id', getPropertyById)
 router.put('/:id', validateBody(updatePropertySchema), updateProperty)
 router.delete('/:id', deleteProperty)

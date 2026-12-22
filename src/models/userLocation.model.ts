@@ -18,6 +18,8 @@ export interface UserLocationAttributes extends BaseAttributes {
   departmentLabel?: string | null
   /** The role's designation (job title) in its department. Required for Operational Staff and Admin. */
   designationId?: string | null
+  /** Who the person reports to at this property (the same on all their rows here). */
+  reportingToId?: string | null
   companyId?: string | null
   departmentId?: string | null
   jobCategoryId?: string | null
@@ -36,6 +38,7 @@ export type UserLocationCreationAttributes = Optional<
   | 'departmentId'
   | 'jobCategoryId'
   | 'designationId'
+  | 'reportingToId'
   | 'assignedBy'
   | 'isActive'
   | 'isDeleted'
@@ -65,6 +68,7 @@ export class UserLocation
   declare departmentId: string | null
   declare jobCategoryId: string | null
   declare designationId: string | null
+  declare reportingToId: string | null
   declare assignedBy: string | null
   declare isActive: boolean
   declare isDeleted: boolean
@@ -75,6 +79,7 @@ export class UserLocation
   declare department?: Department | null
   declare jobCategory?: JobCategory | null
   declare designation?: Designation | null
+  declare reportingTo?: User | null
 }
 
 UserLocation.init(
@@ -113,6 +118,10 @@ UserLocation.init(
       allowNull: true,
     },
     designationId: {
+      type: DataTypes.UUID,
+      allowNull: true,
+    },
+    reportingToId: {
       type: DataTypes.UUID,
       allowNull: true,
     },

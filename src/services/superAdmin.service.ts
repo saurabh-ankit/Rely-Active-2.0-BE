@@ -1,5 +1,5 @@
 import type { Transaction } from 'sequelize'
-import { EmployeeManager, Property, Role, User, UserLocation } from '../models/index.js'
+import { Property, Role, User, UserLocation } from '../models/index.js'
 import { AuthorizationService } from './authorization.service.js'
 import { HttpError } from '../middlewares/error/http-error.js'
 
@@ -59,7 +59,7 @@ export async function assertCanDemoteSuperAdmin(
   }
 }
 
-/** Gives a super admin a SUPER_ADMIN row for every property, replacing their old rows and managers. */
+/** Gives a super admin a SUPER_ADMIN row for every property, replacing their old rows (they report to no one). */
 export async function syncSuperAdminLocations(
   userId: string,
   operatingUserId: string | null,
@@ -71,7 +71,6 @@ export async function syncSuperAdminLocations(
   const properties = await Property.findAll({ where: { isDeleted: false }, attributes: ['id', 'companyId'], ...tx })
 
   await UserLocation.destroy({ where: { userId }, force: true, ...tx })
-  await EmployeeManager.destroy({ where: { userId }, force: true, ...tx })
   for (const prop of properties) {
     await UserLocation.create(
       {

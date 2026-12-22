@@ -34,7 +34,6 @@ import { Role } from './role.model.js'
 import { UserLocation } from './userLocation.model.js'
 import { Resource } from './resource.model.js'
 import { UserLocationPermission } from './userLocationPermission.model.js'
-import { EmployeeManager } from './employeeManager.model.js'
 import { Resident } from './resident.model.js'
 import { ResidentFamilyMember } from './residentFamilyMember.model.js'
 import { AssetCategory } from './assetCategory.model.js'
@@ -595,11 +594,8 @@ Property.belongsToMany(User, {
   as: 'assignedUsers',
 })
 
-// ── EmployeeManager associations ───────────────────────────────────────────
-User.hasMany(EmployeeManager, { foreignKey: 'userId', as: 'employeeManagers' })
-EmployeeManager.belongsTo(User, { foreignKey: 'userId', as: 'employee' })
-EmployeeManager.belongsTo(User, { foreignKey: 'managerId', as: 'manager' })
-EmployeeManager.belongsTo(Property, { foreignKey: 'locId', as: 'property' })
+// Reports to, per property: who the person reports to there.
+UserLocation.belongsTo(User, { foreignKey: 'reportingToId', as: 'reportingTo', constraints: false })
 
 // ── Asset Management associations ──────────────────────────────────────────
 AssetCategory.hasMany(AssetCategoryLocation, { foreignKey: 'categoryId', as: 'categoryLocations' })
@@ -1280,7 +1276,6 @@ export {
   UserLocation,
   Resource,
   UserLocationPermission,
-  EmployeeManager,
   Resident,
   ResidentFamilyMember,
   AssetCategory,
