@@ -8,6 +8,7 @@ import medicalRouter from './medical.routes.js'
 import notificationRouter from '../../../web-app/routes/notification.routes.js'
 import feedbackStaffRouter, { advertisementStaffRouter } from './feedbackStaff.routes.js'
 import housekeepingRouter from './housekeeping.routes.js'
+import taskChecklistRouter from './taskChecklist.routes.js'
 import eventsRouter from './events.routes.js'
 import amenityStaffRouter from './amenityStaff.routes.js'
 import medicalTicketStaffRouter from './medicalTicketStaff.routes.js'
@@ -51,6 +52,9 @@ l3MobileRouter.use('/medical', medicalRouter)
 
 // ── Housekeeping staff tasks & roster (/api/v1/mobile/l3/housekeeping) ──
 l3MobileRouter.use('/housekeeping', housekeepingRouter)
+
+// ── Task checklists assigned to me (/api/v1/mobile/l3/task-checklists) ──
+l3MobileRouter.use('/task-checklists', taskChecklistRouter)
 
 // ── In-app notifications & push devices (/api/v1/mobile/l3/notifications), same API as the web ──
 l3MobileRouter.use('/notifications', notificationRouter)

@@ -41,6 +41,7 @@ import medicalTicketRouter from './medicalTicket.routes.js'
 import activityCalendarRouter from './activityCalendar.routes.js'
 import pettyCashRouter from './pettyCash.routes.js'
 import vendorPaymentRouter from './vendorPayment.routes.js'
+import taskChecklistRouter from './taskChecklist.routes.js'
 
 export const apiRouter = Router()
 
@@ -108,6 +109,9 @@ apiRouter.use('/location/:locationId/reports', reportRouter)
 // Department Budget & Expense: petty cash
 apiRouter.use('/location/:locationId/petty-cash', pettyCashRouter)
 apiRouter.use('/location/:locationId/vendor-payments', vendorPaymentRouter)
+
+// Task checklists: recurring checklists assigned to departments, admins, teams and staff
+apiRouter.use('/location/:locationId/task-checklists', taskChecklistRouter)
 
 // Feedback & Advertisements
 apiRouter.use('/location/:locationId/advertisements', advertisementRouter)

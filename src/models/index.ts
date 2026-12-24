@@ -1697,3 +1697,54 @@ for (const model of [
 for (const model of [ResidentMedication, ResidentInsulin, CareTaskAssignment]) {
   ;(model as unknown as typeof ResidentLifeRecord).addHook('beforeUpdate', assertSubjectAlive)
 }
+
+// ── Task Checklist ─────────────────────────────────────────────────────────
+import { TaskChecklist } from './taskChecklist.model.js'
+import { TaskChecklistItem } from './taskChecklistItem.model.js'
+import { TaskChecklistAssignment } from './taskChecklistAssignment.model.js'
+import { TaskOccurrence } from './taskOccurrence.model.js'
+import { TaskOccurrenceItem } from './taskOccurrenceItem.model.js'
+import { TaskOccurrenceLog } from './taskOccurrenceLog.model.js'
+
+Property.hasMany(TaskChecklist, { foreignKey: 'locationId', as: 'taskChecklists' })
+TaskChecklist.belongsTo(Property, { foreignKey: 'locationId', as: 'property' })
+Department.hasMany(TaskChecklist, { foreignKey: 'departmentId', as: 'taskChecklists', constraints: false })
+TaskChecklist.belongsTo(Department, { foreignKey: 'departmentId', as: 'department', constraints: false })
+
+TaskChecklist.hasMany(TaskChecklistItem, { foreignKey: 'checklistId', as: 'items' })
+TaskChecklistItem.belongsTo(TaskChecklist, { foreignKey: 'checklistId', as: 'checklist' })
+
+TaskChecklist.hasMany(TaskChecklistAssignment, { foreignKey: 'checklistId', as: 'assignments' })
+TaskChecklistAssignment.belongsTo(TaskChecklist, { foreignKey: 'checklistId', as: 'checklist' })
+TaskChecklistAssignment.belongsTo(Department, { foreignKey: 'departmentId', as: 'department', constraints: false })
+TaskChecklistAssignment.belongsTo(User, { foreignKey: 'userId', as: 'user', constraints: false })
+TaskChecklistAssignment.belongsTo(User, { foreignKey: 'managerUserId', as: 'manager', constraints: false })
+
+TaskChecklist.hasMany(TaskOccurrence, { foreignKey: 'checklistId', as: 'occurrences' })
+TaskOccurrence.belongsTo(TaskChecklist, { foreignKey: 'checklistId', as: 'checklist' })
+TaskChecklistAssignment.hasMany(TaskOccurrence, { foreignKey: 'assignmentId', as: 'occurrences' })
+TaskOccurrence.belongsTo(TaskChecklistAssignment, { foreignKey: 'assignmentId', as: 'assignment' })
+TaskOccurrence.belongsTo(Property, { foreignKey: 'locationId', as: 'property' })
+TaskOccurrence.belongsTo(Department, { foreignKey: 'departmentId', as: 'department', constraints: false })
+TaskOccurrence.belongsTo(User, { foreignKey: 'assigneeUserId', as: 'assignee', constraints: false })
+TaskOccurrence.belongsTo(User, { foreignKey: 'handedOffToUserId', as: 'handedOffTo', constraints: false })
+TaskOccurrence.belongsTo(User, { foreignKey: 'completedBy', as: 'completedByUser', constraints: false })
+
+TaskOccurrence.hasMany(TaskOccurrenceItem, { foreignKey: 'occurrenceId', as: 'items' })
+TaskOccurrenceItem.belongsTo(TaskOccurrence, { foreignKey: 'occurrenceId', as: 'occurrence' })
+TaskOccurrenceItem.belongsTo(TaskChecklistItem, { foreignKey: 'checklistItemId', as: 'checklistItem' })
+TaskChecklistItem.hasMany(TaskOccurrenceItem, { foreignKey: 'checklistItemId', as: 'occurrenceItems' })
+
+TaskOccurrence.hasMany(TaskOccurrenceLog, { foreignKey: 'occurrenceId', as: 'logs' })
+TaskOccurrenceLog.belongsTo(TaskOccurrence, { foreignKey: 'occurrenceId', as: 'occurrence' })
+TaskOccurrenceLog.belongsTo(User, { foreignKey: 'performedByUserId', as: 'performedBy', constraints: false })
+
+export {
+  TaskChecklist,
+  TaskChecklistItem,
+  TaskChecklistAssignment,
+  TaskOccurrence,
+  TaskOccurrenceItem,
+  TaskOccurrenceLog,
+}
+export type { TaskEvidencePhoto, TaskItemAttachments } from './taskOccurrenceItem.model.js'

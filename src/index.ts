@@ -9,6 +9,7 @@ import './models/index.js'
 import { startMonthlyPackageResetCron } from './services/cron/monthlyPackageReset.js'
 import { startTicketAutoAssignExpiryCron } from './services/cron/ticketAutoAssignExpiry.js'
 import { startMedicalTicketReminderCron } from './services/cron/medicalTicketReminders.js'
+import { startTaskChecklistCron } from './services/cron/taskChecklist.js'
 import { syncResourceCatalog } from './services/resourceCatalog.service.js'
 import { warnIfSyncKeyMisconfigured } from './services/crmIntegration.service.js'
 import { assertJwtSecretConfigured } from './utils/jwt.js'
@@ -48,6 +49,8 @@ async function startServer() {
     startTicketAutoAssignExpiryCron()
     // Medical emergencies: remind admins / assignees while a ticket waits (every minute)
     startMedicalTicketReminderCron()
+    // Task checklists: generate the day's tasks, flag overdue / missed ones and send reminders
+    startTaskChecklistCron()
   } catch (error) {
     console.error('⚠️ Database connection or sync failed:', error)
     logger.warn({ error }, 'Database connection or sync deferred/failed')
