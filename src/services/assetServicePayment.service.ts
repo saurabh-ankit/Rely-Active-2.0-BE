@@ -29,6 +29,8 @@ import {
 import { VendorDocumentType } from '../models/vendorPaymentDocument.model.js'
 import type { RecordServicePaymentInput } from '../validations/assetServicePayment.validation.js'
 import { createDeductEntries } from './pettyCash.service.js'
+import { enforceBudget, itemsFromCategorySplits, type ApprovalBypass } from './expenseBudgetGuard.service.js'
+import { ExpenseSourceType } from '../models/expenseApprovalRequest.model.js'
 import { splitProportionally } from './poPayment.service.js'
 import {
   generateVendorPaymentNumber,
@@ -214,6 +216,8 @@ export async function recordServicePayments(
   input: RecordServicePaymentInput,
   invoiceUrl: string | null,
   actor: Actor,
+  /** Set when an approved expense request is being recorded: the budget check is skipped. */
+  bypass?: ApprovalBypass,
 ) {
   const userId = actor.id
   const wanted = new Map<string, number>()
@@ -292,6 +296,11 @@ export async function recordServicePayments(
         if (plan.splits.length === 0)
           throw new HttpError(400, 'A petty cash category is required when paying from petty cash')
       }
+
+      // Only a petty cash payment names a category, so only it belongs to a department's budget.
+      // It is held for approval when over a department's limit or available budget.
+      const budgetItems = plan ? await itemsFromCategorySplits(plan.splits, transaction) : []
+      await enforceBudget({ locationId, userId, bypass, transaction, items: budgetItems })
 
       const payments: AssetServicePayment[] = []
       for (const s of snapshots) {
@@ -383,6 +392,9 @@ export async function recordServicePayments(
           ...(input.acknowledgementChannel ? { acknowledgementChannel: input.acknowledgementChannel } : {}),
           actorName: actor.name,
         })
+      }
+      if (bypass && payments[0]) {
+        await bypass.onCreated(transaction, { entityType: ExpenseSourceType.SERVICE_PAYMENT, entityId: payments[0].id })
       }
       return payments.map((p) => p.id)
     }),

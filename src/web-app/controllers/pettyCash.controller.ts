@@ -6,6 +6,8 @@ import * as pettyCash from '../../services/pettyCash.service.js'
 import { getAnalytics } from '../../services/pettyCashAnalytics.service.js'
 import { buildAnalyticsWorkbook } from '../../services/pettyCashAnalyticsExport.service.js'
 import { syncPettyCashEntryToVendorPayment } from '../../services/vendorPaymentSync.service.js'
+import { approvalPendingResponse, withApprovalGuard } from '../../services/expenseApproval.service.js'
+import { ExpenseSourceType } from '../../models/expenseApprovalRequest.model.js'
 import type {
   AnalyticsQueryInput,
   CreatePettyCashInput,
@@ -134,7 +136,22 @@ export async function createPettyCash(req: AuthenticatedRequest, res: Response):
     const userId = requireUserId(req)
     const locationId = req.params.locationId as string
     const receiptUrl = await uploadReceipt(req, locationId)
-    const data = await pettyCash.createEntry(locationId, req.body as CreatePettyCashInput, userId, receiptUrl)
+    const input = req.body as CreatePettyCashInput
+    // Money spent over a department's limit or available budget is held for approval instead of recorded.
+    const outcome = await withApprovalGuard({
+      locationId,
+      userId,
+      sourceType: ExpenseSourceType.PETTY_CASH,
+      amount: input.amount,
+      summary: `Petty cash: ${input.description}`,
+      payload: { input, receiptUrl },
+      run: () => pettyCash.createEntry(locationId, input, userId, receiptUrl),
+    })
+    if (outcome.approvalRequired) {
+      res.status(202).json(approvalPendingResponse(outcome.request))
+      return
+    }
+    const data = outcome.result
     await syncToRegister(locationId, data)
     res.status(201).json({ success: true, message: 'Petty cash entry created successfully', data })
   } catch (err) {
