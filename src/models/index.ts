@@ -252,6 +252,11 @@ import {
   type ResidentFluidBalanceCreationAttributes,
 } from './residentFluidBalance.model.js'
 import {
+  ResidentHandoffNote,
+  type ResidentHandoffNoteAttributes,
+  type ResidentHandoffNoteCreationAttributes,
+} from './residentHandoffNote.model.js'
+import {
   ResidentIncident,
   type ResidentIncidentAttributes,
   type ResidentIncidentCreationAttributes,
@@ -475,6 +480,16 @@ ResidentFluidBalance.belongsTo(Resident, { foreignKey: 'residentId', as: 'reside
 Property.hasMany(ResidentFluidBalance, { foreignKey: 'locationId', as: 'residentFluidBalances' })
 ResidentFluidBalance.belongsTo(Property, { foreignKey: 'locationId', as: 'location' })
 ResidentFluidBalance.belongsTo(User, { foreignKey: 'createdBy', as: 'creator' })
+
+// ── Resident Handoff Note associations ──────────────────────────────────────
+Resident.hasMany(ResidentHandoffNote, { foreignKey: 'residentId', as: 'handoffNotes', constraints: false })
+ResidentHandoffNote.belongsTo(Resident, { foreignKey: 'residentId', as: 'resident', constraints: false })
+ResidentHandoffNote.belongsTo(User, { foreignKey: 'authorUserId', as: 'author', constraints: false })
+ResidentHandoffNote.belongsTo(ResidentFamilyMember, {
+  foreignKey: 'familyMemberId',
+  as: 'familyMember',
+  constraints: false,
+})
 
 // ── Resident Incident associations ──────────────────────────────────────────
 Resident.hasMany(ResidentServicePause, { foreignKey: 'residentId', as: 'servicePauses' })
@@ -1469,6 +1484,9 @@ export {
   ResidentFluidBalance,
   type ResidentFluidBalanceAttributes,
   type ResidentFluidBalanceCreationAttributes,
+  ResidentHandoffNote,
+  type ResidentHandoffNoteAttributes,
+  type ResidentHandoffNoteCreationAttributes,
   ResidentInOutLog,
   type ResidentInOutLogAttributes,
   type ResidentInOutLogCreationAttributes,
@@ -1698,6 +1716,7 @@ for (const model of [
   ResidentVital,
   ResidentAllergy,
   ResidentFluidBalance,
+  ResidentHandoffNote,
   ResidentIncident,
   ResidentLabReport,
   ResidentDocument,

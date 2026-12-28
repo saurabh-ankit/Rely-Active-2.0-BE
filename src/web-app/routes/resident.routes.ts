@@ -84,6 +84,8 @@ import {
 } from '../../validations/residentHospitalization.validation.js'
 import { captureFamilyMember } from '../../utils/clinicalSubject.util.js'
 import { validateBody, validateParams, validateQuery } from '../../middlewares/validate/index.js'
+import { getResidentHandoffNotes } from '../controllers/residentHandoffNote.controller.js'
+import { listResidentHandoffNotesQuerySchema } from '../../validations/residentHandoffNote.validation.js'
 import {
   getAvailableServicesToPause,
   getResidentServicePauses,
@@ -528,6 +530,14 @@ router.patch(
   validateParams(incidentSopParamsSchema),
   validateBody(updateIncidentSopStepSchema),
   updateResidentIncidentSopStep,
+)
+
+router.get(
+  '/:residentId/handoff-notes',
+  authenticate,
+  validateParams(residentIdParamSchema),
+  validateQuery(listResidentHandoffNotesQuerySchema),
+  getResidentHandoffNotes,
 )
 
 router.get(

@@ -49,6 +49,16 @@ import {
   MAX_INCIDENT_VOICE_NOTES,
 } from '../controllers/nurseClinical.controller.js'
 import { listNurseTasksQuerySchema } from '../../../validations/nurseTask.validation.js'
+import {
+  listResidentHandoffNotesQuerySchema,
+  saveResidentHandoffNoteSchema,
+} from '../../../validations/residentHandoffNote.validation.js'
+import { MAX_HANDOFF_PHOTOS, MAX_HANDOFF_VOICE_NOTES } from '../../../services/residentHandoffNote.service.js'
+import {
+  getNurseCareTeamHandoffNotes,
+  getNurseResidentHandoffNotes,
+  saveNurseResidentHandoffNote,
+} from '../controllers/nurseHandoff.controller.js'
 import { getNurseCareTasks, getNurseTasks } from '../controllers/nurseTask.controller.js'
 import {
   completeNurseCareTask,
@@ -205,6 +215,31 @@ function handleIncidentUpload(req: Request, res: Response, next: NextFunction): 
   })
 }
 
+const handoffUpload = upload.fields([
+  { name: 'photos', maxCount: MAX_HANDOFF_PHOTOS },
+  { name: 'voiceNote', maxCount: MAX_HANDOFF_VOICE_NOTES },
+])
+
+function handleHandoffUpload(req: Request, res: Response, next: NextFunction): void {
+  handoffUpload(req, res, (err: unknown) => {
+    if (err instanceof multer.MulterError) {
+      const message =
+        err.code === 'LIMIT_FILE_SIZE'
+          ? 'Each photo or voice note must be 10 MB or smaller.'
+          : err.code === 'LIMIT_UNEXPECTED_FILE'
+            ? `You can attach up to ${MAX_HANDOFF_PHOTOS} photos and one voice note.`
+            : 'The attachment could not be read. Please try again.'
+      res.status(err.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ success: false, message })
+      return
+    }
+    if (err) {
+      next(err)
+      return
+    }
+    next()
+  })
+}
+
 // Require authentication for L3 medical staff endpoints
 router.use(authenticate)
 // `?familyMemberId=` scopes resident clinical routes to one family member of the household.
@@ -283,6 +318,20 @@ router.post(
   validateParams(residentIdParamSchema),
   validateBody(createResidentFluidBalanceSchema),
   addNurseResidentFluidBalance,
+)
+router.get('/nurse/handoff-notes', validateQuery(listResidentHandoffNotesQuerySchema), getNurseCareTeamHandoffNotes)
+router.get(
+  '/nurse/residents/:residentId/handoff-notes',
+  validateParams(residentIdParamSchema),
+  validateQuery(listResidentHandoffNotesQuerySchema),
+  getNurseResidentHandoffNotes,
+)
+router.post(
+  '/nurse/residents/:residentId/handoff-notes',
+  validateParams(residentIdParamSchema),
+  handleHandoffUpload,
+  validateBody(saveResidentHandoffNoteSchema),
+  saveNurseResidentHandoffNote,
 )
 router.get('/medication-tasks', validateQuery(listMedicationTasksQuerySchema), getNurseMedicationTasks)
 router.post(
