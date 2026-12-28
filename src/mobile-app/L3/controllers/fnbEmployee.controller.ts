@@ -409,14 +409,10 @@ export const getResidingMembersAndFlats = async (req: Request, res: Response): P
             (mealSlotGlobal?.name as string) ||
             (mealSlot?.name as string) ||
             ''
-          ).toLowerCase()
-          if (gName.includes('break') || gName.includes('fast') || gName.includes('morn')) mKey = 'breakfast'
-          else if (gName.includes('lunch') || gName.includes('noon')) mKey = 'lunch'
-          else if (gName.includes('snack') && !gName.includes('night') && !gName.includes('mid'))
-            mKey = 'evening_snacks'
-          else if (gName.includes('dinner') || gName.includes('dinn')) mKey = 'dinner'
-          else if (gName.includes('night') || gName.includes('mid') || gName.includes('late')) mKey = 'midnight_snacks'
-          else if (gName) mKey = gName.replace(/\s+/g, '_')
+          )
+            .trim()
+            .toLowerCase()
+          if (gName) mKey = gName.replace(/\s+/g, '_')
           else if (plain.mealSlotId || plain.meal_slot_id)
             mKey = slotLookupMap.get(String(plain.mealSlotId || plain.meal_slot_id)) || ''
         }
@@ -512,14 +508,10 @@ export const getResidingMembersAndFlats = async (req: Request, res: Response): P
             (mealSlotGlobal?.name as string) ||
             (mealSlot?.name as string) ||
             ''
-          ).toLowerCase()
-          if (gName.includes('break') || gName.includes('fast') || gName.includes('morn')) mKey = 'breakfast'
-          else if (gName.includes('lunch') || gName.includes('noon')) mKey = 'lunch'
-          else if (gName.includes('snack') && !gName.includes('night') && !gName.includes('mid'))
-            mKey = 'evening_snacks'
-          else if (gName.includes('dinner') || gName.includes('dinn')) mKey = 'dinner'
-          else if (gName.includes('night') || gName.includes('mid') || gName.includes('late')) mKey = 'midnight_snacks'
-          else if (gName) mKey = gName.replace(/\s+/g, '_')
+          )
+            .trim()
+            .toLowerCase()
+          if (gName) mKey = gName.replace(/\s+/g, '_')
           else if (plain.mealSlotId || plain.meal_slot_id)
             mKey = slotLookupMap.get(String(plain.mealSlotId || plain.meal_slot_id)) || ''
         }
@@ -641,13 +633,19 @@ export const getResidingMembersAndFlats = async (req: Request, res: Response): P
       let mKey = (plain.mealSlotKey || plain.meal_slot_key) as string | undefined
       if (!mKey || mKey === 'slot') {
         const globalMealSlot = plain.globalMealSlot as Record<string, unknown> | undefined
-        const gName = ((globalMealSlot?.name as string) || '').toLowerCase()
-        if (gName.includes('break') || gName.includes('fast')) mKey = 'breakfast'
-        else if (gName.includes('lunch')) mKey = 'lunch'
-        else if (gName.includes('snack') && !gName.includes('night') && !gName.includes('mid')) mKey = 'evening_snacks'
-        else if (gName.includes('dinner')) mKey = 'dinner'
-        else if (gName.includes('night') || gName.includes('mid')) mKey = 'midnight_snacks'
-        else if (gName) mKey = gName.replace(/\s+/g, '_')
+        const mealSlot = plain.mealSlot as Record<string, unknown> | undefined
+        const mealSlotGlobal = mealSlot?.globalMealSlot as Record<string, unknown> | undefined
+        const gName = (
+          (globalMealSlot?.name as string) ||
+          (mealSlotGlobal?.name as string) ||
+          (mealSlot?.name as string) ||
+          ''
+        )
+          .trim()
+          .toLowerCase()
+        if (gName) mKey = gName.replace(/\s+/g, '_')
+        else if (plain.mealSlotId || plain.meal_slot_id)
+          mKey = slotLookupMap.get(String(plain.mealSlotId || plain.meal_slot_id)) || ''
         else mKey = 'breakfast'
       }
       return {
@@ -693,6 +691,7 @@ export const getResidingMembersAndFlats = async (req: Request, res: Response): P
         isGuest: true,
         guestName: ga.guestName || ga.guest_name || 'Guest',
         guestCount: Number(ga.guestCount || ga.guest_count) || 1,
+        mealSlotId: ga.mealSlotId || ga.meal_slot_id || null,
         globalMealSlotId:
           ga.globalMealSlotId ||
           ga.global_meal_slot_id ||
