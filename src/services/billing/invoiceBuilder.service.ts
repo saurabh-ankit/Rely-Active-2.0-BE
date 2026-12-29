@@ -6,6 +6,7 @@ import {
   ServiceType,
   USAGE_SERVICE_TYPES,
   VOID_INVOICE_STATUSES,
+  COVERS_PERIOD,
 } from '../../enums/billing.enum.js'
 import { Invoice, Resident, ServicesInvoice } from '../../models/index.js'
 import { movedAwayInvoiceIds, previousFlatInvoices } from './movedInvoices.js'
@@ -35,7 +36,7 @@ import type { PackageCharge, RefundedAmounts } from './pauseRefunds.js'
 import { recurringAmount } from './recurringAmount.js'
 import { RECURRING_SOURCES } from './sources/recurring.sources.js'
 import { getTaxConfig } from './tax.service.js'
-import { USAGE_SOURCES } from './sources/usage.sources.js'
+import { USAGE_SOURCES, maintenanceSource } from './sources/usage.sources.js'
 import type { RecurringItem, RecurringSource, ServiceLine, UnitBillingContext } from './types.js'
 
 /** Display order of lines on the invoice. */
@@ -93,6 +94,8 @@ export interface InvoicePreview {
   tax: { gstEnabled: boolean; rate: number; cgstRate: number; sgstRate: number }
   nextBillableStartDate: string
   pendingInvoices: PendingInvoiceSummary[]
+  /** Everything the flat owes now, including invoices this bill does not reach back to. */
+  outstanding: number
   /** An existing invoice already covering part of this range (creating would be refused). */
   overlappingInvoice: { id: string; invoiceNumber: string; startDate: string; endDate: string } | null
   /** Flats the residents lived in before this one; lines from them carry `fromUnitId`. */
@@ -187,12 +190,14 @@ const splitOnMoves = (ctx: UnitBillingContext, residentId: string | null, from: 
   return segments
 }
 
+/** The flat's invoices that bill a period; one made for a single ticket says nothing about which days are billed. */
 async function unitInvoices(unitId: string, excludeInvoiceId: string | undefined, transaction?: Transaction) {
   return Invoice.findAll({
     where: {
       unitId,
       isDeleted: false,
       status: { [Op.notIn]: [...VOID_INVOICE_STATUSES] },
+      ...COVERS_PERIOD,
       ...(excludeInvoiceId ? { id: { [Op.ne]: excludeInvoiceId } } : {}),
     },
     order: [['endDate', 'DESC']],
@@ -536,9 +541,10 @@ async function usageLines(
   to: string,
   excludeInvoiceId?: string,
   transaction?: Transaction,
+  sources = USAGE_SOURCES,
 ) {
   const candidates: ServiceLine[] = []
-  for (const source of USAGE_SOURCES) candidates.push(...(await source.load(ctx, from, to)))
+  for (const source of sources) candidates.push(...(await source.load(ctx, from, to)))
   if (!candidates.length) return []
 
   const billedRows = await ServicesInvoice.findAll({
@@ -728,6 +734,12 @@ export async function buildInvoicePreview(opts: BuildOptions): Promise<InvoicePr
     })),
     nextBillableStartDate,
     pendingInvoices: await pendingInvoices(opts.unitId, start, opts.excludeInvoiceId, opts.transaction),
+    outstanding: roundMoney(
+      (await pendingInvoices(opts.unitId, '9999-12-31', undefined, opts.transaction)).reduce(
+        (sum, p) => sum + p.balance,
+        0,
+      ),
+    ),
     overlappingInvoice: overlapping
       ? {
           id: overlapping.id,
@@ -761,6 +773,17 @@ const previousFlats = (ctx: UnitBillingContext) => {
 export async function getUnbilledUsage(unitId: string, from: string, to: string): Promise<ServiceLine[]> {
   const ctx = await loadUnitContext(unitId)
   return labelOldFlats(ctx, await usageLines(ctx, from, to))
+}
+
+/** These ticket charges as invoice lines for a flat, without any that are on an invoice already. */
+export async function unbilledTicketLines(ctx: UnitBillingContext, chargeIds: string[], transaction: Transaction) {
+  // Whenever the work was done: a late invoice for a ticket still bills all of it.
+  const lines = await usageLines(ctx, '2000-01-01', todayDay(), undefined, transaction, [maintenanceSource])
+  const ofTicket = lines.filter((l) => chargeIds.includes(l.sourceId))
+  return (await labelOldFlats(ctx, ofTicket)).map((l) => ({
+    ...l,
+    ...describeConsumer(ctx, l.residentId, l.familyMemberId),
+  }))
 }
 
 /**

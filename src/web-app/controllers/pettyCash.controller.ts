@@ -3,6 +3,7 @@ import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
 import { HttpError } from '../../middlewares/error/http-error.js'
 import { uploadFileToS3 } from '../../middlewares/s3/index.js'
 import * as pettyCash from '../../services/pettyCash.service.js'
+import { getCategoryBalances } from '../../services/pettyCashBalance.service.js'
 import { getAnalytics } from '../../services/pettyCashAnalytics.service.js'
 import { buildAnalyticsWorkbook } from '../../services/pettyCashAnalyticsExport.service.js'
 import { syncPettyCashEntryToVendorPayment } from '../../services/vendorPaymentSync.service.js'
@@ -202,11 +203,16 @@ export async function deletePettyCash(req: AuthenticatedRequest, res: Response):
 // ── Categories ────────────────────────────────────────────────────────────────
 
 /** Category writes return the refreshed list, like Rely, so the UI updates in one round trip. */
-const categoriesPayload = async (locationId: string) => ({
-  categories: await pettyCash.listCategories(locationId),
-  // Departments a category can be placed under, so the screen needs no other permission.
-  departments: await pettyCash.listDepartments(),
-})
+const categoriesPayload = async (locationId: string) => {
+  const categories = await pettyCash.listCategories(locationId)
+  const balances = await getCategoryBalances(locationId, categories)
+  return {
+    // With what each one holds, so a form can say when a payment is more than that.
+    categories: categories.map((c) => ({ ...c.toJSON(), balance: balances.get(c.id) ?? 0 })),
+    // Departments a category can be placed under, so the screen needs no other permission.
+    departments: await pettyCash.listDepartments(),
+  }
+}
 
 /** GET /location/:locationId/petty-cash/categories */
 export async function getPettyCashCategories(req: AuthenticatedRequest, res: Response): Promise<void> {

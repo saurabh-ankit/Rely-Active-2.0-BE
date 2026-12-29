@@ -28,6 +28,16 @@ import { PoPayment } from './poPayment.model.js'
 import { AssetServicePayment } from './assetServicePayment.model.js'
 import { PettyCashServiceAllocation } from './pettyCashServiceAllocation.model.js'
 import { ResidentPettyCash } from './residentPettyCash.model.js'
+import {
+  ServiceBillingRule,
+  ServiceBillingAuditLog,
+  OutsourcedStaff,
+  TicketBilling,
+  TicketCharge,
+  TicketVendorSettlement,
+  TicketSettlementEntry,
+  ExpenseRecoveryEntry,
+} from './serviceBilling.model.js'
 import { VendorPayment } from './vendorPayment.model.js'
 import { VendorPaymentLineItem } from './vendorPaymentLineItem.model.js'
 import { VendorPaymentDocument } from './vendorPaymentDocument.model.js'
@@ -1680,6 +1690,34 @@ VendorPayment.hasMany(VendorPaymentDocument, { foreignKey: 'vendorPaymentId', as
 VendorPaymentDocument.belongsTo(VendorPayment, { foreignKey: 'vendorPaymentId', as: 'vendorPayment' })
 
 export { VendorPayment, VendorPaymentLineItem, VendorPaymentDocument }
+
+// Service billing and vendor settlement (Repair & Maintenance and Concierge tickets)
+ServiceBillingRule.belongsTo(Property, { foreignKey: 'locationId', as: 'location' })
+ServiceBillingRule.belongsTo(JobCategory, { foreignKey: 'jobCategoryId', as: 'jobCategory' })
+ServiceBillingRule.belongsTo(PettyCashCategory, { foreignKey: 'pettyCashCategoryId', as: 'pettyCashCategory' })
+Ticket.hasOne(TicketBilling, { foreignKey: 'ticketId', as: 'billing' })
+TicketBilling.belongsTo(Ticket, { foreignKey: 'ticketId', as: 'ticket' })
+Ticket.hasMany(TicketCharge, { foreignKey: 'ticketId', as: 'charges' })
+TicketCharge.belongsTo(Ticket, { foreignKey: 'ticketId', as: 'ticket' })
+Ticket.hasOne(TicketVendorSettlement, { foreignKey: 'ticketId', as: 'vendorSettlement' })
+TicketVendorSettlement.belongsTo(Ticket, { foreignKey: 'ticketId', as: 'ticket' })
+TicketVendorSettlement.belongsTo(User, { foreignKey: 'vendorUserId', as: 'vendorUser' })
+TicketVendorSettlement.hasMany(TicketSettlementEntry, { foreignKey: 'settlementId', as: 'entries' })
+TicketSettlementEntry.belongsTo(TicketVendorSettlement, { foreignKey: 'settlementId', as: 'settlement' })
+User.hasMany(OutsourcedStaff, { foreignKey: 'userId', as: 'outsourcedRoles' })
+OutsourcedStaff.belongsTo(User, { foreignKey: 'userId', as: 'user' })
+OutsourcedStaff.belongsTo(Department, { foreignKey: 'departmentId', as: 'department' })
+
+export {
+  ServiceBillingRule,
+  ServiceBillingAuditLog,
+  TicketBilling,
+  TicketCharge,
+  TicketVendorSettlement,
+  TicketSettlementEntry,
+  ExpenseRecoveryEntry,
+  OutsourcedStaff,
+}
 
 // ── Resident life record (MCCD) ────────────────────────────────────────────
 ResidentLifeRecord.belongsTo(Resident, { foreignKey: 'residentId', as: 'resident' })

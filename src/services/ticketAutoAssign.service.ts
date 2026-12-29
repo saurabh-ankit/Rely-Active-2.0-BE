@@ -19,6 +19,8 @@ import { TicketActivityType, TicketStatus } from '../enums/ticket.enum.js'
 import { HttpError } from '../middlewares/error/http-error.js'
 import { getShiftInfoForEmployees } from './staffShift.service.js'
 import { COMBINABLE_ROLE_CODES } from './userRoles.service.js'
+import { isOutsourcedOnly, updateTicketRouting } from './ticketCharge.service.js'
+import { findOutsourcedPostings } from './serviceBilling.service.js'
 import {
   listLocationStaffRecipients,
   publishTicketNotificationSafe,
@@ -154,6 +156,7 @@ export interface AutoAssignCandidate {
  * Staff who can take the ticket now, best first:
  * Operational Staff at the property, in the ticket's department or one created in its flow (its job category first), on shift
  * now; ordered by TAT load, then open tickets, then whoever was assigned least recently.
+ * Outsourced staff are never offered a ticket: an admin assigns them.
  */
 export async function rankCandidates(ticket: Ticket, excludeUserIds: string[] = []): Promise<AutoAssignCandidate[]> {
   if (!ticket.departmentId) return []
@@ -161,7 +164,7 @@ export async function rankCandidates(ticket: Ticket, excludeUserIds: string[] = 
 
   const postings = await UserLocation.findAll({
     where: { locId: ticket.locId, departmentId: { [Op.in]: departmentIds }, isActive: true, isDeleted: false },
-    attributes: ['userId', 'jobCategoryId'],
+    attributes: ['userId', 'departmentId', 'jobCategoryId'],
     // Operational Staff, named or not (e.g. a Driver in Concierge).
     include: [
       {
@@ -174,11 +177,12 @@ export async function rankCandidates(ticket: Ticket, excludeUserIds: string[] = 
     ],
   })
 
+  const outsourced = await findOutsourcedPostings(postings.map((p) => p.userId))
   const exclude = new Set(excludeUserIds)
   const inDepartment = new Set<string>()
   const inJobCategory = new Set<string>()
   for (const p of postings) {
-    if (!p.userId || exclude.has(p.userId)) continue
+    if (!p.userId || exclude.has(p.userId) || outsourced.get(p.userId, p.departmentId)) continue
     inDepartment.add(p.userId)
     if (ticket.jobCategoryId && p.jobCategoryId === ticket.jobCategoryId) inJobCategory.add(p.userId)
   }
@@ -271,6 +275,9 @@ async function offerToNextLocked(ticket: Ticket, transaction: Transaction): Prom
   if (attempts.some((a) => a.status === 'OFFERED' || a.status === 'WAITING')) return null
 
   const offersMade = attempts.filter((a) => a.userId).length
+  if (await isOutsourcedOnly(ticket.id, transaction)) {
+    return escalateLocked(ticket, offersMade, transaction, 'This service is done by outsourced staff')
+  }
   const ranked = await rankCandidates(
     ticket,
     attempts.map((a) => a.userId).filter((id): id is string => !!id),
@@ -356,9 +363,16 @@ async function waitForStaffLocked(ticket: Ticket, attemptsSoFar: number, transac
   return null
 }
 
-async function escalateLocked(ticket: Ticket, offersMade: number, transaction: Transaction): Promise<AfterCommit> {
+async function escalateLocked(
+  ticket: Ticket,
+  offersMade: number,
+  transaction: Transaction,
+  because?: string,
+): Promise<AfterCommit> {
   let reason: string
-  if (offersMade === 0) {
+  if (because) {
+    reason = because
+  } else if (offersMade === 0) {
     const [jobCategory, department] = await Promise.all([
       ticket.jobCategoryId ? JobCategory.findByPk(ticket.jobCategoryId, { attributes: ['name'], transaction }) : null,
       ticket.departmentId ? Department.findByPk(ticket.departmentId, { attributes: ['name'], transaction }) : null,
@@ -471,6 +485,7 @@ export async function acceptOffer(ticketId: string, userId: string, input: Accep
     const previousTatOption = ticket.tatOption || null
     const previousTatDeadline = tatDeadline(ticket)
 
+    await updateTicketRouting(ticket, { assignTo: userId }, userId, transaction)
     await attempt.update({ status: 'ACCEPTED', respondedAt: now, tatOption, customTatDeadline }, { transaction })
     await ticket.update(
       {

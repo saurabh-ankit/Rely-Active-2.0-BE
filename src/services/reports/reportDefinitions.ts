@@ -4,6 +4,7 @@ import { ASSET_SECTIONS } from './assetSections.js'
 import { DINING_SECTIONS } from './diningSections.js'
 import { INVENTORY_SECTIONS, packAmountSql } from './inventorySections.js'
 import { MEDICAL_SECTIONS } from './medicalSections.js'
+import { SERVICE_BILLING_SECTIONS } from './serviceBillingSections.js'
 import {
   clockSql,
   familyNameSql,
@@ -577,6 +578,15 @@ export const REPORTS: ReportDefinition[] = [
       FROM invoices i
       WHERE i.propertyId = :loc AND i.isDeleted = 0 AND ${inRange('i.createdAt')} ${status}
       ORDER BY i.createdAt, i.invoiceNumber`,
+  },
+  {
+    ...SERVICE_BILLING_SECTIONS[0]!,
+    key: 'serviceBilling',
+    title: 'Service Billing & Vendors',
+    description:
+      'What Repair & Maintenance and Concierge tickets charged, what outsourced people earned, were paid and are owed, and the commission kept.',
+    mainSection: SERVICE_BILLING_SECTIONS[0]!,
+    sections: SERVICE_BILLING_SECTIONS.slice(1),
   },
   {
     key: 'events',

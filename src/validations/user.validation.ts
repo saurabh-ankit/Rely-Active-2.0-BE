@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { outsourcedInputSchema } from './serviceBilling.validation.js'
 import { WEEK_DAYS } from '../enums/roster.enum.js'
 import { EMAIL_REGEX, PHONE_REGEX } from './company.validation.js'
 import { ADULT_DOB_MESSAGE, isAtLeastAge } from '../utils/age.util.js'
@@ -120,6 +121,8 @@ const roleEntrySchema = z
     departmentId: z.string().nullable().optional(),
     originalDepartmentId: z.string().nullable().optional(),
     jobCategoryId: z.string().nullable().optional(),
+    /** R&M and Concierge staff: vendor details = outsourced, null = in-house, not sent = as it is. */
+    outsourced: outsourcedInputSchema.nullable().optional(),
     locIds: z.array(z.string()).min(1, 'Choose at least one property for each role'),
   })
   .passthrough()

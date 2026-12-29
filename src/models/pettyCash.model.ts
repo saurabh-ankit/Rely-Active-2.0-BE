@@ -16,6 +16,10 @@ export enum PettyCashSourceType {
   MANUAL = 'MANUAL',
   PO_PAYMENT = 'PO_PAYMENT',
   SERVICE_PAYMENT = 'SERVICE_PAYMENT',
+  /** An outsourced person paid for a ticket. */
+  TICKET_PAYMENT = 'TICKET_PAYMENT',
+  /** What a resident paid for that ticket, or for an expense billed to them, put back. */
+  TICKET_RECOVERY = 'TICKET_RECOVERY',
 }
 
 export enum PettyCashPaymentMode {

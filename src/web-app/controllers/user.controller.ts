@@ -66,6 +66,9 @@ import {
   type RoleInput,
 } from '../../services/userRoles.service.js'
 import { amenityAssignmentsInclude } from '../../services/staffAmenity.service.js'
+import { outsourcedInclude } from '../../services/serviceBilling.service.js'
+import { getPermissionSet } from '../../services/permission.service.js'
+import { resolveLocationId } from '../../middlewares/authorizeResource.js'
 
 function sanitizeUuid(id: string | null | undefined): string | null {
   if (!id || typeof id !== 'string') return null
@@ -244,6 +247,8 @@ function formatUserResponse(user: unknown): Record<string, unknown> | null {
     typeof uObj.toJSON === 'function' ? (user as { toJSON: () => Record<string, unknown> }).toJSON() : { ...uObj }
   ) as Record<string, unknown>
   const uLocs = (plain.userLocations || []) as Array<Record<string, unknown>>
+  const { outsourcedRoles, ...rest } = plain
+  const outsourced = (outsourcedRoles || []) as Array<Record<string, unknown> & { departmentId: string }>
 
   // Reports to, per property (user_locations.reportingToId), sent as managerId / manager on each row.
   const enrichedULocs = uLocs.map(({ reportingTo, ...ul }) => ({
@@ -253,11 +258,17 @@ function formatUserResponse(user: unknown): Record<string, unknown> | null {
   }))
 
   return {
-    ...plain,
+    ...rest,
     userLocations: enrichedULocs,
     userRoles: enrichedULocs,
     // The person's roles (one per department), each with the properties it covers.
-    roles: groupUserRoles(uLocs.filter((ul) => !ul.isDeleted) as unknown as Parameters<typeof groupUserRoles>[0]),
+    roles: groupUserRoles(uLocs.filter((ul) => !ul.isDeleted) as unknown as Parameters<typeof groupUserRoles>[0]).map(
+      (role) => ({
+        ...role,
+        // R&M and Concierge staff: null = in-house.
+        outsourced: outsourced.find((o) => o.departmentId === role.departmentId) ?? null,
+      }),
+    ),
   }
 }
 
@@ -377,6 +388,7 @@ export async function getAllUsers(req: Request, res: Response): Promise<void> {
       where: userWhere,
       include: [
         { model: UserDetail, as: 'profile' },
+        outsourcedInclude(false),
         {
           model: UserLocation,
           as: 'userLocations',
@@ -428,12 +440,21 @@ export async function getAllUsers(req: Request, res: Response): Promise<void> {
   }
 }
 
+/** Payment details are for people who manage employees; the rest of a user record is open to pickers. */
+async function canSeeVendorDetails(req: Request): Promise<boolean> {
+  const callerId = (req as AuthenticatedRequest).user?.id
+  if (!callerId) return false
+  const permissions = await getPermissionSet(callerId, resolveLocationId(req))
+  return permissions.can('EMPLOYEE.DIRECTORY', 'view') || permissions.can('EMPLOYEE.DIRECTORY', 'update')
+}
+
 export async function getUserById(req: Request, res: Response): Promise<void> {
   try {
     const id = req.params.id as string
     const user = await User.findByPk(id, {
       include: [
         { model: UserDetail, as: 'profile' },
+        outsourcedInclude(await canSeeVendorDetails(req)),
         {
           model: UserLocation,
           as: 'userLocations',
@@ -785,6 +806,7 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
     const createdUser = await User.findByPk(userId, {
       include: [
         { model: UserDetail, as: 'profile' },
+        outsourcedInclude(true),
         {
           model: UserLocation,
           as: 'userLocations',
@@ -977,6 +999,7 @@ export async function updateUserProperties(req: AuthenticatedRequest, res: Respo
     const updatedUser = await User.findByPk(userId, {
       include: [
         { model: UserDetail, as: 'profile' },
+        outsourcedInclude(false),
         {
           model: UserLocation,
           as: 'userLocations',
@@ -1643,6 +1666,7 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
     const updatedUser = await User.findByPk(user.id, {
       include: [
         { model: UserDetail, as: 'profile' },
+        outsourcedInclude(true),
         {
           model: UserLocation,
           as: 'userLocations',
@@ -1686,6 +1710,7 @@ export async function getSelfProfile(req: Request, res: Response): Promise<void>
     const user = await User.findByPk(userId, {
       include: [
         { model: UserDetail, as: 'profile' },
+        outsourcedInclude(false),
         {
           model: UserLocation,
           as: 'userLocations',

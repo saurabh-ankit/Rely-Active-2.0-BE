@@ -1,13 +1,33 @@
 import { Router } from 'express'
 import { authenticate } from '../../middlewares/authenticate.js'
 import { upload } from '../../middlewares/upload.js'
-import { validateBody } from '../../middlewares/validate/index.js'
+import { authorizeResource } from '../../middlewares/authorizeResource.js'
+import { validateBody, validateParams } from '../../middlewares/validate/index.js'
 import { handleWorkDetailsUpload } from '../../middlewares/workDetailsUpload.js'
 import {
   adminCompleteTicketSchema,
   closeTicketSchema,
   editTicketWorkDetailsSchema,
 } from '../../validations/ticketStaff.validation.js'
+import {
+  adjustTicketChargeSchema,
+  saveTicketChargeSchema,
+  ticketChargeParamsSchema,
+  verifyTicketSchema,
+  waiveTicketChargeSchema,
+  payTicketVendorSchema,
+} from '../../validations/serviceBilling.validation.js'
+import {
+  addCharge,
+  adjustCharge,
+  createInvoice,
+  editCharge,
+  getChargeHistory,
+  removeCharge,
+  waiveCharge,
+  getSettlement,
+  payVendor,
+} from '../controllers/serviceBilling.controller.js'
 import {
   addTicketComment,
   assignTicket,
@@ -55,7 +75,7 @@ ticketRouter.get('/:id', getTicketById)
 ticketRouter.get('/:id/auto-assign-log', getTicketAutoAssignLog)
 ticketRouter.patch('/:id/options', updateTicketOptions)
 ticketRouter.patch('/:id/assign', assignTicket)
-ticketRouter.patch('/:id/verify', verifyTicket)
+ticketRouter.patch('/:id/verify', validateBody(verifyTicketSchema), verifyTicket)
 // The admin doing the work themselves, or completing it for the assigned staff member
 ticketRouter.post('/:id/start-work', startTicketWork)
 // Close an Open / In Progress ticket without completing it (raised by mistake, duplicate, …)
@@ -67,6 +87,36 @@ ticketRouter.patch(
   handleWorkDetailsUpload,
   validateBody(editTicketWorkDetailsSchema),
   editTicketWorkDetails,
+)
+// Service and material charges: only people who manage tickets change them outside the work details
+const manageCharges = [validateParams(ticketChargeParamsSchema), authorizeResource('TICKETS', 'update')]
+ticketRouter.get(
+  '/:id/charges/history',
+  validateParams(ticketChargeParamsSchema),
+  authorizeResource('TICKETS', 'view'),
+  getChargeHistory,
+)
+ticketRouter.post('/:id/charges', manageCharges, validateBody(saveTicketChargeSchema), addCharge)
+ticketRouter.put('/:id/charges/:chargeId', manageCharges, validateBody(saveTicketChargeSchema), editCharge)
+ticketRouter.delete('/:id/charges/:chargeId', manageCharges, removeCharge)
+ticketRouter.post('/:id/charges/:chargeId/waive', manageCharges, validateBody(waiveTicketChargeSchema), waiveCharge)
+ticketRouter.post('/:id/charges/:chargeId/adjust', manageCharges, validateBody(adjustTicketChargeSchema), adjustCharge)
+ticketRouter.post('/:id/invoice', manageCharges, createInvoice)
+// Paying the outsourced person: for people who work petty cash or vendor payments
+const EXPENSES = ['EXPENSES.VENDOR_PAYMENTS', 'EXPENSES.PETTY_CASH'] as const
+ticketRouter.get(
+  '/:id/settlement',
+  validateParams(ticketChargeParamsSchema),
+  authorizeResource(EXPENSES, 'view'),
+  getSettlement,
+)
+ticketRouter.post(
+  '/:id/settlement/payments',
+  validateParams(ticketChargeParamsSchema),
+  authorizeResource(EXPENSES, 'create'),
+  upload.single('bill'),
+  validateBody(payTicketVendorSchema),
+  payVendor,
 )
 ticketRouter.post('/:id/comments', upload.single('attachment'), addTicketComment)
 ticketRouter.delete('/:id', deleteTicket)

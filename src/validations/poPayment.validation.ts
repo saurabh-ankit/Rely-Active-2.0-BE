@@ -8,7 +8,7 @@ import { categoryDistributionsSchema, categoryIdsSchema } from './pettyCash.vali
 import { vendorPaymentLocationParamsSchema } from './vendorPayment.validation.js'
 
 // Posted as multipart/form-data (the vendor's invoice rides along), so lists arrive as JSON strings.
-const parseJson = (value: unknown): unknown => {
+export const parseJson = (value: unknown): unknown => {
   if (value === undefined || value === null || value === '') return undefined
   if (typeof value !== 'string') return value
   try {
@@ -80,3 +80,24 @@ export const payablePoQuerySchema = z.object({
 })
 
 export type RecordPoPaymentInput = z.infer<typeof recordPoPaymentSchema>
+
+/** A payment of bills entered as expenses: the same details as a purchase order's payment. */
+export const recordBillPaymentSchema = recordPoPaymentSchema.omit({ poAllocations: true }).extend({
+  billAllocations: z.preprocess(
+    parseJson,
+    z
+      .array(
+        z.object({
+          expenseId: z.string().uuid('Each allocation needs a valid bill'),
+          amount: z.coerce
+            .number({ error: 'Payment amount must be a number' })
+            .positive('Payment amount must be above 0'),
+        }),
+        { error: 'Choose the bills to pay' },
+      )
+      .min(1, 'Choose at least one bill')
+      .max(25),
+  ),
+})
+
+export type RecordBillPaymentInput = z.infer<typeof recordBillPaymentSchema>

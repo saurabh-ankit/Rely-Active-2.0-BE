@@ -12,6 +12,7 @@ export const REPORT_KEYS = [
   'medical',
   'dining',
   'billing',
+  'serviceBilling',
   'events',
   'amenities',
   'feedback',

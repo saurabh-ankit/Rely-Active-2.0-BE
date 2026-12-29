@@ -4,13 +4,15 @@ import { HttpError } from '../../middlewares/error/http-error.js'
 import { uploadFileToS3 } from '../../middlewares/s3/index.js'
 import { VendorDocumentType } from '../../models/vendorPaymentDocument.model.js'
 import * as vendorPayments from '../../services/vendorPayment.service.js'
+import * as billPayments from '../../services/billPayment.service.js'
 import * as poPayments from '../../services/poPayment.service.js'
 import * as servicePayments from '../../services/assetServicePayment.service.js'
 import { approvalPendingResponse, withApprovalGuard } from '../../services/expenseApproval.service.js'
 import { ExpenseSourceType } from '../../models/expenseApprovalRequest.model.js'
 import { buildVendorPaymentsWorkbook } from '../../services/vendorPaymentExport.service.js'
+import { ensureLocationSettlementsSynced } from '../../services/ticketSettlement.service.js'
 import { ensureLocationVendorPaymentsSynced } from '../../services/vendorPaymentSync.service.js'
-import type { RecordPoPaymentInput } from '../../validations/poPayment.validation.js'
+import type { RecordBillPaymentInput, RecordPoPaymentInput } from '../../validations/poPayment.validation.js'
 import type { RecordServicePaymentInput } from '../../validations/assetServicePayment.validation.js'
 import type {
   CreateVendorPaymentInput,
@@ -75,12 +77,24 @@ async function uploadDocuments(
   return uploaded
 }
 
+/** The vendor's invoice sent along with a payment, if any. */
+async function uploadInvoice(req: AuthenticatedRequest, locationId: string, folder: string): Promise<string | null> {
+  const invoice = (req.files as Record<string, Express.Multer.File[]> | undefined)?.invoice?.[0]
+  if (!invoice) return null
+  if (!ALLOWED_DOCUMENT_TYPES.includes(invoice.mimetype)) {
+    throw new HttpError(400, 'The invoice must be a PDF, image, Word or Excel file')
+  }
+  if (invoice.size > MAX_DOCUMENT_BYTES) throw new HttpError(400, 'The invoice exceeds the 20 MB limit')
+  return (await uploadFileToS3(invoice, `locations/${locationId}/${folder}`)).location
+}
+
 /** The register brings in petty cash expenses it has not seen yet; a failure there must not block reading. */
 async function backfill(locationId: string): Promise<void> {
   try {
     await ensureLocationVendorPaymentsSynced(locationId)
     await poPayments.ensureLocationPosSynced(locationId)
     await servicePayments.ensureLocationServicesSynced(locationId)
+    await ensureLocationSettlementsSynced(locationId)
   } catch (err) {
     console.error('Vendor payment backfill error:', err)
   }
@@ -132,7 +146,7 @@ export async function createVendorPayment(req: AuthenticatedRequest, res: Respon
       userId,
       sourceType: ExpenseSourceType.VENDOR_PAYMENT,
       amount: Number(input.paidAmount ?? input.payableAmount ?? 0),
-      summary: `Vendor payment: ${input.particulars}${input.vendorName ? ` (${input.vendorName})` : ''}`,
+      summary: `Expense: ${input.particulars}${input.vendorName ? ` (${input.vendorName})` : ''}`,
       payload: { input, docs },
       run: () => vendorPayments.createVendorPayment(locationId, input, docs, actor),
     })
@@ -219,17 +233,59 @@ export async function exportVendorPayments(req: AuthenticatedRequest, res: Respo
   try {
     const locationId = req.params.locationId as string
     await backfill(locationId)
-    const records = await vendorPayments.listAllVendorPayments(
+    const { records, dues } = await vendorPayments.listAllVendorPayments(
       locationId,
       req.query as unknown as VendorPaymentListQuery,
     )
-    const buffer = await buildVendorPaymentsWorkbook(records)
+    const buffer = await buildVendorPaymentsWorkbook(records, dues)
     const stamp = new Date().toISOString().slice(0, 10)
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     res.setHeader('Content-Disposition', `attachment; filename="vendor-payments-${stamp}.xlsx"`)
     res.status(200).send(buffer)
   } catch (err) {
     sendError(res, err, 'Export Vendor Payments Error:')
+  }
+}
+
+// ── Payments of bills entered as expenses ─────────────────────────────────────
+
+/** GET /location/:locationId/vendor-payments/bills — bills with a balance to pay. */
+export async function getPayableBills(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const data = await billPayments.listPayableBills(req.params.locationId as string)
+    res.status(200).json({ success: true, message: 'Payable bills fetched successfully', data })
+  } catch (err) {
+    sendError(res, err, 'Payable Bills Error:')
+  }
+}
+
+/** POST /location/:locationId/vendor-payments/bill-payments (multipart: fields + optional `invoice` file) */
+export async function recordBillPayment(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const userId = requireUserId(req)
+    const locationId = req.params.locationId as string
+    const invoiceUrl = await uploadInvoice(req, locationId, 'vendor-payments')
+    const actor = await vendorPayments.resolveActor(userId)
+    const input = req.body as RecordBillPaymentInput
+    const outcome = await withApprovalGuard({
+      locationId,
+      userId,
+      sourceType: ExpenseSourceType.VENDOR_PAYMENT,
+      amount: input.billAllocations.reduce((sum, a) => sum + Number(a.amount), 0),
+      summary: await billPayments.describeBills(
+        locationId,
+        input.billAllocations.map((a) => a.expenseId),
+      ),
+      payload: { kind: 'BILL_PAYMENT', input, invoiceUrl },
+      run: () => billPayments.recordBillPayments(locationId, input, invoiceUrl, actor),
+    })
+    if (outcome.approvalRequired) {
+      res.status(202).json(approvalPendingResponse(outcome.request))
+      return
+    }
+    res.status(201).json({ success: true, message: 'Payment recorded successfully', data: outcome.result })
+  } catch (err) {
+    sendError(res, err, 'Record Bill Payment Error:')
   }
 }
 
@@ -261,16 +317,7 @@ export async function recordPoPayment(req: AuthenticatedRequest, res: Response):
   try {
     const userId = requireUserId(req)
     const locationId = req.params.locationId as string
-    const files = (req.files as Record<string, Express.Multer.File[]> | undefined) ?? {}
-    const invoice = files.invoice?.[0]
-    let invoiceUrl: string | null = null
-    if (invoice) {
-      if (!ALLOWED_DOCUMENT_TYPES.includes(invoice.mimetype)) {
-        throw new HttpError(400, 'The invoice must be a PDF, image, Word or Excel file')
-      }
-      if (invoice.size > MAX_DOCUMENT_BYTES) throw new HttpError(400, 'The invoice exceeds the 20 MB limit')
-      invoiceUrl = (await uploadFileToS3(invoice, `locations/${locationId}/po-payments`)).location
-    }
+    const invoiceUrl = await uploadInvoice(req, locationId, 'po-payments')
     const actor = await vendorPayments.resolveActor(userId)
     const input = req.body as RecordPoPaymentInput
     // Paid from petty cash and over a department's limit or available budget: held for approval.
@@ -279,7 +326,10 @@ export async function recordPoPayment(req: AuthenticatedRequest, res: Response):
       userId,
       sourceType: ExpenseSourceType.PO_PAYMENT,
       amount: input.poAllocations.reduce((sum, a) => sum + Number(a.amount), 0),
-      summary: 'Purchase order payment',
+      summary: await poPayments.describePurchaseOrders(
+        locationId,
+        input.poAllocations.map((a) => a.poId),
+      ),
       payload: { input, invoiceUrl },
       run: () => poPayments.recordPoPayments(locationId, input, invoiceUrl, actor),
     })
@@ -345,16 +395,7 @@ export async function recordServicePayment(req: AuthenticatedRequest, res: Respo
   try {
     const userId = requireUserId(req)
     const locationId = req.params.locationId as string
-    const files = (req.files as Record<string, Express.Multer.File[]> | undefined) ?? {}
-    const invoice = files.invoice?.[0]
-    let invoiceUrl: string | null = null
-    if (invoice) {
-      if (!ALLOWED_DOCUMENT_TYPES.includes(invoice.mimetype)) {
-        throw new HttpError(400, 'The invoice must be a PDF, image, Word or Excel file')
-      }
-      if (invoice.size > MAX_DOCUMENT_BYTES) throw new HttpError(400, 'The invoice exceeds the 20 MB limit')
-      invoiceUrl = (await uploadFileToS3(invoice, `locations/${locationId}/service-payments`)).location
-    }
+    const invoiceUrl = await uploadInvoice(req, locationId, 'service-payments')
     const actor = await vendorPayments.resolveActor(userId)
     const input = req.body as RecordServicePaymentInput
     // Paid from petty cash and over a department's limit or available budget: held for approval.
@@ -363,7 +404,10 @@ export async function recordServicePayment(req: AuthenticatedRequest, res: Respo
       userId,
       sourceType: ExpenseSourceType.SERVICE_PAYMENT,
       amount: input.serviceAllocations.reduce((sum, a) => sum + Number(a.amount), 0),
-      summary: 'Asset service payment',
+      summary: await servicePayments.describeServices(
+        locationId,
+        input.serviceAllocations.map((a) => a.serviceLogId),
+      ),
       payload: { input, invoiceUrl },
       run: () => servicePayments.recordServicePayments(locationId, input, invoiceUrl, actor),
     })
