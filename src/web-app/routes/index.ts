@@ -42,6 +42,7 @@ import activityCalendarRouter from './activityCalendar.routes.js'
 import pettyCashRouter from './pettyCash.routes.js'
 import expenseApprovalRouter from './expenseApproval.routes.js'
 import vendorPaymentRouter from './vendorPayment.routes.js'
+import serviceBillingRouter from './serviceBilling.routes.js'
 
 export const apiRouter = Router()
 
@@ -110,6 +111,9 @@ apiRouter.use('/location/:locationId/reports', reportRouter)
 apiRouter.use('/location/:locationId/petty-cash', pettyCashRouter)
 apiRouter.use('/location/:locationId/expense-approvals', expenseApprovalRouter)
 apiRouter.use('/location/:locationId/vendor-payments', vendorPaymentRouter)
+
+// Repair & Maintenance and Concierge tickets: billing rules and their history
+apiRouter.use('/location/:locationId/service-billing', serviceBillingRouter)
 
 // Feedback & Advertisements
 apiRouter.use('/location/:locationId/advertisements', advertisementRouter)

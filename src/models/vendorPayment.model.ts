@@ -41,12 +41,20 @@ export enum VendorPaymentSourceType {
   PO = 'PO',
   PETTY_CASH = 'PETTY_CASH',
   ASSET = 'ASSET',
+  /** An outsourced person's ticket. The record has the id of its ticket_vendor_settlements row. */
+  TICKET = 'TICKET',
 }
 
 export enum VendorType {
   REGISTERED = 'REGISTERED',
   DIRECT = 'DIRECT',
 }
+
+/** The vendor name of an expense recorded without one (a paid small spend, say an auto fare). */
+export const NO_VENDOR_NAME = 'Direct expense'
+/** The same, on records mirrored from petty cash entries made before expenses had one form. */
+export const NO_VENDOR_NAME_PETTY_CASH = 'Direct / Petty Cash Expense'
+export const isNoVendorName = (name: string) => name === NO_VENDOR_NAME || name === NO_VENDOR_NAME_PETTY_CASH
 
 export interface VendorPaymentHistoryEntry {
   id: string

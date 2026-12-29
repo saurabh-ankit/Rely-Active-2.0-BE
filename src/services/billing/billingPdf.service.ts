@@ -1,4 +1,4 @@
-import { InvoiceDocumentType, RECURRING_SERVICE_TYPES, ServiceType } from '../../enums/billing.enum.js'
+import { InvoiceDocumentType, RECURRING_SERVICE_TYPES, ServiceType, coversPeriod } from '../../enums/billing.enum.js'
 import { uploadFileToS3 } from '../../middlewares/s3/index.js'
 import {
   Company,
@@ -221,8 +221,12 @@ function invoiceHtml(
     <div class="title">Invoice</div>
     <div class="salutation">Dear ${esc(billToName)},</div>
     <div class="intro">
-      Please find below the invoice for your stay from ${dmy(invoice.startDate)} to ${dmy(invoice.endDate)}
-      in ${monthName(String(invoice.startDate))}.${servicesMonth ? ` Please also find attached the details of services used in ${servicesMonth}.` : ''}
+      ${
+        coversPeriod(invoice)
+          ? `Please find below the invoice for your stay from ${dmy(invoice.startDate)} to ${dmy(invoice.endDate)}
+      in ${monthName(String(invoice.startDate))}.${servicesMonth ? ` Please also find attached the details of services used in ${servicesMonth}.` : ''}`
+          : 'Please find below the invoice for the service you requested.'
+      }
     </div>
 
     <table class="data">
@@ -337,7 +341,7 @@ function receiptHtml(
       <table class="data kv">
         <thead><tr><th colspan="2">Invoice ${esc(invoice.invoiceNumber)}</th></tr></thead>
         <tbody>
-          <tr><td>Billing Period</td><td>${dmy(invoice.startDate)} to ${dmy(invoice.endDate)}</td></tr>
+          ${coversPeriod(invoice) ? `<tr><td>Billing Period</td><td>${dmy(invoice.startDate)} to ${dmy(invoice.endDate)}</td></tr>` : `<tr><td>Invoice Date</td><td>${dmy(invoice.startDate)}</td></tr>`}
           <tr><td>Invoice Total</td><td class="r">${money(invoiceTotal)}</td></tr>
           <tr><td>Paid Earlier</td><td class="r">${money(paidBefore)}</td></tr>
           <tr class="row-got"><td>Received Now</td><td class="r">${money(received)}</td></tr>

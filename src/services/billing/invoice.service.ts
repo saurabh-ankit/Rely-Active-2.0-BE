@@ -1,4 +1,4 @@
-import { Op, UniqueConstraintError, type Transaction } from 'sequelize'
+import { DatabaseError, Op, Transaction, UniqueConstraintError } from 'sequelize'
 import sequelize from '../../config/db/index.js'
 import {
   BillingMode,
@@ -8,6 +8,7 @@ import {
   ServiceType,
   VOID_INVOICE_STATUSES,
   CARRIED_INVOICE_STATUSES,
+  coversPeriod,
 } from '../../enums/billing.enum.js'
 import {
   CarriedForwardInvoice,
@@ -17,16 +18,24 @@ import {
   PropertyUnit,
   Receipt,
   ReceiptAllocation,
+  Resident,
   ServicesInvoice,
+  Ticket,
+  TicketBilling,
+  TicketCharge,
 } from '../../models/index.js'
+import { ServiceBillingCycle } from '../../enums/serviceBilling.enum.js'
+import { TicketStatus } from '../../enums/ticket.enum.js'
 import { addDays, roundMoney, todayDay } from '../../utils/billing/dates.js'
 import { generateInvoiceNumber, generateReceiptNumber } from '../../utils/billing/numbering.js'
-import { BillingError } from './context.js'
+import { BillingError, loadUnitContext, resolveBillTo } from './context.js'
 import { getTaxConfig } from './tax.service.js'
-import { buildInvoicePreview, openInvoicesToCollect } from './invoiceBuilder.service.js'
+import { buildInvoicePreview, openInvoicesToCollect, unbilledTicketLines } from './invoiceBuilder.service.js'
 import type { InvoiceBillTo } from '../../models/invoice.model.js'
 import type { ServiceLine } from './types.js'
 import { PAUSE_REFUND } from './pauseRefunds.js'
+import { recoverFromReceipt } from '../ticketRecovery.service.js'
+import { lockBilledExpenses, recoverExpenses } from '../expenseRecovery.service.js'
 
 const DEFAULT_DUE_DAYS = 15
 
@@ -62,7 +71,31 @@ export interface RecordPaymentInput {
   imageUrl?: string | null | undefined
 }
 
-const isUniqueViolation = (err: unknown) => err instanceof UniqueConstraintError
+/** Lost a race for an invoice number, or MySQL ended it to resolve a deadlock: nothing was saved, so run it again. */
+const canRetry = (err: unknown) =>
+  err instanceof UniqueConstraintError ||
+  (err instanceof DatabaseError && (err.original as { code?: string }).code === 'ER_LOCK_DEADLOCK')
+
+/**
+ * Making a bill keeps one connection for its transaction and reads through others. If every
+ * connection of the pool (10) were held by a bill, none could go on: only a few run at a time.
+ */
+const MAX_BILLS_AT_ONCE = 3
+let billsRunning = 0
+const billsWaiting: (() => void)[] = []
+
+async function takeTurn<T>(work: () => Promise<T>): Promise<T> {
+  if (billsRunning >= MAX_BILLS_AT_ONCE) await new Promise<void>((resolve) => billsWaiting.push(resolve))
+  else billsRunning += 1
+  try {
+    return await work()
+  } finally {
+    // The next one takes over this turn, so the count only drops when nobody waits.
+    const next = billsWaiting.shift()
+    if (next) next()
+    else billsRunning -= 1
+  }
+}
 
 /** Serialises billing writes for one flat. */
 const lockUnit = (unitId: string, transaction: Transaction) =>
@@ -281,74 +314,146 @@ const billToColumns = (billTo: InvoiceBillTo) => ({
   billToUnitNumber: billTo.unitNumber || null,
 })
 
-export async function createInvoice(unitId: string, input: SaveInvoiceInput, userId: string | null): Promise<Invoice> {
+/** Runs `work` with the flat locked. Another flat's bill can get in the way: see canRetry. */
+async function withInvoiceNumber<T>(unitId: string, work: (transaction: Transaction) => Promise<T>): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
-      return await sequelize.transaction(async (transaction) => {
-        await lockUnit(unitId, transaction)
-        const preview = await buildInvoicePreview({
-          unitId,
-          billingMode: input.billingMode,
-          startDate: input.startDate,
-          endDate: input.endDate,
-          transaction,
-        })
-        if (preview.overlappingInvoice) {
-          throw new BillingError(
-            `Invoice ${preview.overlappingInvoice.invoiceNumber} already covers ${preview.overlappingInvoice.startDate} to ${preview.overlappingInvoice.endDate}`,
-            409,
-          )
-        }
-        // A month's bill is made in that month: next month's can be previewed but not generated yet.
-        if (input.billingMode === BillingMode.MONTHLY && preview.startDate.slice(0, 7) > todayDay().slice(0, 7)) {
-          const first = new Date(`${preview.startDate.slice(0, 7)}-01T00:00:00Z`)
-          const fmt = (opts: Intl.DateTimeFormatOptions) => first.toLocaleString('en-IN', { ...opts, timeZone: 'UTC' })
-          throw new BillingError(
-            `The ${fmt({ month: 'long', year: 'numeric' })} invoice can be generated from ${fmt({ day: '2-digit', month: 'short', year: 'numeric' })}`,
-          )
-        }
-        const { lines, misc, carried } = await assembleLines(
-          { unitId, startDate: preview.startDate },
-          preview.services,
-          input,
-          transaction,
-        )
-        if (!lines.length && !misc.length) throw new BillingError('Select at least one service to bill')
-
-        const totals = await invoiceTotals(lines, misc, input)
-        const invoice = await Invoice.create(
-          {
-            invoiceNumber: await generateInvoiceNumber(preview.unitNumber, transaction),
-            unitId,
-            propertyId: preview.propertyId,
-            ...billToColumns(preview.billTo),
-            startDate: preview.startDate,
-            endDate: preview.endDate,
-            ...totals,
-            ...openingBalance(totals.discountedAmount),
-            currency: 'INR',
-            billingMode: input.billingMode,
-            dueDate: input.dueDate || addDays(todayDay(), DEFAULT_DUE_DAYS),
-            paidAmount: 0,
-            notes: input.notes ?? null,
-            createdBy: userId,
-          },
-          { transaction },
-        )
-        await writeInvoiceContents(invoice, lines, misc, carried, userId, transaction)
-        return invoice
-      })
+      return await takeTurn(() =>
+        sequelize.transaction(async (transaction) => {
+          await lockUnit(unitId, transaction)
+          return work(transaction)
+        }),
+      )
     } catch (err) {
-      // Two flats with the same number in different properties can race for a sequence.
-      if (isUniqueViolation(err) && attempt < 2) continue
+      if (canRetry(err) && attempt < 4) continue
       throw err
     }
   }
 }
 
+interface NewInvoice {
+  unitId: string
+  unitNumber: string
+  propertyId: string
+  billTo: InvoiceBillTo
+  startDate: string
+  endDate: string
+}
+
+/** Saves a new invoice with its lines, totals and number. The flat must be locked. */
+async function insertInvoice(
+  bill: NewInvoice,
+  contents: { lines: ServiceLine[]; misc: MiscellaneousServiceInput[]; carried: Invoice[] },
+  input: SaveInvoiceInput,
+  userId: string | null,
+  transaction: Transaction,
+): Promise<Invoice> {
+  const { lines, misc, carried } = contents
+  const totals = await invoiceTotals(lines, misc, input)
+  const invoice = await Invoice.create(
+    {
+      invoiceNumber: await generateInvoiceNumber(bill.unitNumber, transaction),
+      unitId: bill.unitId,
+      propertyId: bill.propertyId,
+      ...billToColumns(bill.billTo),
+      startDate: bill.startDate,
+      endDate: bill.endDate,
+      ...totals,
+      ...openingBalance(totals.discountedAmount),
+      currency: 'INR',
+      billingMode: input.billingMode,
+      dueDate: input.dueDate || addDays(todayDay(), DEFAULT_DUE_DAYS),
+      paidAmount: 0,
+      notes: input.notes ?? null,
+      createdBy: userId,
+    },
+    { transaction },
+  )
+  await writeInvoiceContents(invoice, lines, misc, carried, userId, transaction)
+  return invoice
+}
+
+export async function createInvoice(unitId: string, input: SaveInvoiceInput, userId: string | null): Promise<Invoice> {
+  return withInvoiceNumber(unitId, async (transaction) => {
+    const preview = await buildInvoicePreview({
+      unitId,
+      billingMode: input.billingMode,
+      startDate: input.startDate,
+      endDate: input.endDate,
+      transaction,
+    })
+    if (preview.overlappingInvoice) {
+      throw new BillingError(
+        `Invoice ${preview.overlappingInvoice.invoiceNumber} already covers ${preview.overlappingInvoice.startDate} to ${preview.overlappingInvoice.endDate}`,
+        409,
+      )
+    }
+    // A month's bill is made in that month: next month's can be previewed but not generated yet.
+    if (input.billingMode === BillingMode.MONTHLY && preview.startDate.slice(0, 7) > todayDay().slice(0, 7)) {
+      const first = new Date(`${preview.startDate.slice(0, 7)}-01T00:00:00Z`)
+      const fmt = (opts: Intl.DateTimeFormatOptions) => first.toLocaleString('en-IN', { ...opts, timeZone: 'UTC' })
+      throw new BillingError(
+        `The ${fmt({ month: 'long', year: 'numeric' })} invoice can be generated from ${fmt({ day: '2-digit', month: 'short', year: 'numeric' })}`,
+      )
+    }
+    const { lines, misc, carried } = await assembleLines(
+      { unitId, startDate: preview.startDate },
+      preview.services,
+      input,
+      transaction,
+    )
+    if (!lines.length && !misc.length) throw new BillingError('Select at least one service to bill')
+
+    return insertInvoice(preview, { lines, misc, carried }, input, userId, transaction)
+  })
+}
+
+/**
+ * Bills one closed ticket on its own invoice, when its billing rule says IMMEDIATE: the charges the
+ * resident pays that are on no invoice yet. Nothing else goes on it: rent, other services, unpaid
+ * invoices and credit stay with the monthly bill. If it is left unpaid, a later bill carries it like
+ * any other invoice.
+ *
+ * Null when there is nothing to bill. That includes corrections that only lower the amount: the next
+ * monthly bill takes those off.
+ */
+export async function createTicketInvoice(ticketId: string, userId: string | null): Promise<Invoice | null> {
+  const [ticket, billing] = await Promise.all([
+    Ticket.findByPk(ticketId),
+    TicketBilling.findOne({ where: { ticketId }, attributes: ['billingCycle'] }),
+  ])
+  if (ticket?.status !== TicketStatus.CLOSED || billing?.billingCycle !== ServiceBillingCycle.IMMEDIATE) return null
+  // The flat the resident lives in now: they pay there, also for work done in an earlier one.
+  const resident = ticket.residentId ? await Resident.findByPk(ticket.residentId, { attributes: ['unitId'] }) : null
+  const unitId = resident?.unitId ?? ticket.unitId
+  if (!unitId) return null
+
+  return withInvoiceNumber(unitId, async (transaction) => {
+    const ctx = await loadUnitContext(unitId)
+    const charges = await TicketCharge.findAll({ where: { ticketId, isDeleted: false }, attributes: ['id'] })
+    const lines = await unbilledTicketLines(
+      ctx,
+      charges.map((c) => c.id),
+      transaction,
+    )
+    if (lines.reduce((sum, l) => sum + l.total, 0) <= 0) return null
+    const today = todayDay()
+    return insertInvoice(
+      { ...ctx, billTo: resolveBillTo(ctx), startDate: today, endDate: today },
+      { lines, misc: [], carried: [] },
+      { billingMode: BillingMode.IMMEDIATE, selectedServices: [] },
+      userId,
+      transaction,
+    )
+  })
+}
+
 async function findEditableInvoice(invoiceWhere: Record<string, unknown>, transaction: Transaction) {
   const invoice = await Invoice.findOne({ where: { ...invoiceWhere, isDeleted: false }, transaction })
   if (!invoice) throw new BillingError('Invoice not found', 404)
+  if (!coversPeriod(invoice)) {
+    throw new BillingError('This invoice was made from a ticket. Correct the charge on that ticket instead.', 409)
+  }
   const receipts = await Receipt.count({ where: { invoiceId: invoice.id, isDeleted: false }, transaction })
   if (Number(invoice.paidAmount) > 0 || receipts > 0) {
     throw new BillingError('An invoice with payments recorded against it cannot be changed')
@@ -527,7 +632,9 @@ export async function recordPayment(
   input: RecordPaymentInput,
   userId: string | null,
 ): Promise<{ invoice: Invoice; receipt: Receipt }> {
-  return sequelize.transaction(async (transaction) => {
+  // Read committed: what an expense was paid from is read as it is once its lock is ours.
+  const isolationLevel = Transaction.ISOLATION_LEVELS.READ_COMMITTED
+  return sequelize.transaction({ isolationLevel }, async (transaction) => {
     const invoice = await Invoice.findOne({
       where: { id: invoiceId, isDeleted: false, ...(propertyId ? { propertyId } : {}) },
       transaction,
@@ -594,6 +701,11 @@ export async function recordPayment(
       userId,
       transaction,
     )
+    const reached = allocations.map((a) => a.invoiceId)
+    // The expenses are locked before anything is written to petty cash, like every payment of an expense does.
+    const expenses = await lockBilledExpenses(reached, transaction)
+    await recoverFromReceipt(receipt, reached, userId, transaction)
+    await recoverExpenses(receipt, expenses, userId, transaction)
     return { invoice, receipt }
   })
 }

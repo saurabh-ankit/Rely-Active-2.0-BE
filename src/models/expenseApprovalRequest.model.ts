@@ -8,6 +8,8 @@ export enum ExpenseSourceType {
   VENDOR_PAYMENT = 'VENDOR_PAYMENT',
   PO_PAYMENT = 'PO_PAYMENT',
   SERVICE_PAYMENT = 'SERVICE_PAYMENT',
+  /** Paying an outsourced person for their tickets. */
+  TICKET_PAYMENT = 'TICKET_PAYMENT',
 }
 
 export enum ExpenseApprovalStatus {

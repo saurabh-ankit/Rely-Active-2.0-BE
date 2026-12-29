@@ -1,3 +1,5 @@
+import { Op } from 'sequelize'
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Flat billing (ported from Rely Assist). An invoice is computed live from the
 // source modules for a date range and saved as a snapshot of service lines.
@@ -36,6 +38,8 @@ export enum BillingMode {
   MONTHLY = 'MONTHLY',
   /** Any date range; rent and packages prorated by active days. */
   CUSTOM = 'CUSTOM',
+  /** One ticket's charges, billed the day it closed. Covers no days: see COVERS_PERIOD. */
+  IMMEDIATE = 'IMMEDIATE',
 }
 
 export enum ServiceType {
@@ -104,3 +108,12 @@ export enum InvoiceDocumentType {
   INVOICE = 'INVOICE',
   RECEIPT = 'RECEIPT',
 }
+
+/**
+ * A monthly or custom invoice bills a flat for a range of days. An IMMEDIATE one bills a single ticket
+ * on the day it closed: it covers no days, so it must never decide which days are billed, where the
+ * next bill starts, or whether a month is billed.
+ */
+export const COVERS_PERIOD = { billingMode: { [Op.ne]: BillingMode.IMMEDIATE } }
+
+export const coversPeriod = (inv: { billingMode: BillingMode }) => inv.billingMode !== BillingMode.IMMEDIATE

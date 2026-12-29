@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { Op, col, fn, where, type Transaction, type WhereOptions } from 'sequelize'
+import { Op, Transaction, col, fn, where, type WhereOptions } from 'sequelize'
 import sequelize from '../config/db/index.js'
 import { HttpError } from '../middlewares/error/http-error.js'
 import {
@@ -14,13 +14,23 @@ import {
 import { Department } from '../models/department.model.js'
 import { JobCategory } from '../models/jobCategory.model.js'
 import { PettyCashCategory } from '../models/pettyCashCategory.model.js'
-import { InventoryPurchaseOrder, PettyCashPoAllocation, Resident, User, UserDetail } from '../models/index.js'
+import {
+  InventoryPurchaseOrder,
+  PettyCashPoAllocation,
+  Resident,
+  User,
+  UserDetail,
+  VendorPayment,
+} from '../models/index.js'
+import { VendorPaymentSourceType } from '../models/vendorPayment.model.js'
 import { ServiceType } from '../enums/billing.enum.js'
 import { groupByDepartment, paginate, totalsFromRows, type BalanceRow } from './pettyCashBalances.js'
 import { allocateProportionally, splitByPercentage, splitEqually } from '../utils/pettyCashSplit.util.js'
 import { invoicedSourceIds } from './billing/invoicedSources.js'
 import { assertResidentAtProperty } from './residentPettyCash.service.js'
-import { enforceBudget, enforceEdit, type ApprovalBypass } from './expenseBudgetGuard.service.js'
+import { idsWithStatus, residentDuesOfEntries } from './residentDue.service.js'
+import { assertCashCovers } from './pettyCashBalance.service.js'
+import { checkSpend, enforceEdit, type ApprovalBypass } from './expenseBudgetGuard.service.js'
 import { ExpenseSourceType } from '../models/expenseApprovalRequest.model.js'
 import type {
   CreatePettyCashInput,
@@ -303,6 +313,10 @@ export async function listEntries(locationId: string, query: PettyCashListQuery)
     filters.push({ date: range })
   }
 
+  // Worked out from the invoices and payments, not stored on the entry.
+  const dues = await residentDuesOfEntries(locationId)
+  if (query.residentDue) filters.push({ id: { [Op.in]: idsWithStatus(dues, query.residentDue) } })
+
   const { count, rows } = await PettyCash.findAndCountAll({
     where: { [Op.and]: filters },
     include: entryInclude,
@@ -338,6 +352,8 @@ export async function listEntries(locationId: string, query: PettyCashListQuery)
     poNumbersByEntry.set(a.pettyCashId, list)
   }
 
+  const expenseOf = await expensesOfEntries(rows)
+
   // A spend billed to a resident is locked once it is on their invoice.
   const invoiced = await invoicedSourceIds(
     ServiceType.LOCATION_PETTY_CASH,
@@ -349,8 +365,35 @@ export async function listEntries(locationId: string, query: PettyCashListQuery)
       ...row.toJSON(),
       poNumbers: poNumbersByEntry.get(row.id) ?? [],
       invoiced: invoiced.has(row.id),
+      expense: expenseOf(row),
+      residentDue: dues.get(row.id) ?? null,
     })),
     pagination: { total: count, page, limit, totalPages: Math.ceil(count / limit) },
+  }
+}
+
+/** The expense behind each spend in the log: every spend is one, and is changed there. */
+async function expensesOfEntries(rows: Array<Pick<PettyCash, 'id' | 'allocationGroupId' | 'type' | 'sourceType'>>) {
+  const spends = rows.filter((r) => r.type === PettyCashType.DEDUCT && r.sourceType === PettyCashSourceType.MANUAL)
+  const groups = spends.map((r) => r.allocationGroupId).filter((v): v is string => !!v)
+  const expenses = spends.length
+    ? await VendorPayment.findAll({
+        where: {
+          isDeleted: false,
+          sourceType: [VendorPaymentSourceType.MANUAL, VendorPaymentSourceType.PETTY_CASH],
+          [Op.or]: [
+            { pettyCashId: { [Op.in]: spends.map((r) => r.id) } },
+            ...(groups.length ? [{ allocationGroupId: { [Op.in]: groups } }] : []),
+          ],
+        },
+        attributes: ['id', 'paymentNumber', 'pettyCashId', 'allocationGroupId', 'sourceType'],
+      })
+    : []
+  return (row: Pick<PettyCash, 'id' | 'allocationGroupId'>) => {
+    const found = expenses.find(
+      (e) => e.pettyCashId === row.id || (!!row.allocationGroupId && e.allocationGroupId === row.allocationGroupId),
+    )
+    return found ? { id: found.id, paymentNumber: found.paymentNumber, sourceType: found.sourceType } : null
   }
 }
 
@@ -395,6 +438,11 @@ async function assertNotInvoiced(ids: string[]): Promise<void> {
   }
 }
 
+/** Only cash and UPI spends come out of the box; other modes are written down but leave the balance alone. */
+const lowersBalance = (mode: PettyCashPaymentMode) => PETTY_CASH_BALANCE_MODES.includes(mode)
+
+const readCommitted = { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED }
+
 export async function createEntry(
   locationId: string,
   input: CreatePettyCashInput,
@@ -416,6 +464,8 @@ export async function createEntry(
   const paymentMode =
     input.paymentMode && !isAdd ? (input.paymentMode as PettyCashPaymentMode) : PettyCashPaymentMode.CASH
 
+  const takesCash = !isAdd && lowersBalance(paymentMode)
+
   const base = {
     locationId,
     date: new Date(input.date),
@@ -436,7 +486,7 @@ export async function createEntry(
     input.priceToResident ?? null,
   )
 
-  const ids = await sequelize.transaction(async (transaction) => {
+  const ids = await sequelize.transaction(readCommitted, async (transaction) => {
     if (isSplit) {
       if (categoryIds.length < 2) throw new HttpError(400, 'Split allocation requires at least two selected categories')
 
@@ -465,17 +515,14 @@ export async function createEntry(
       if (!split.length) throw new HttpError(400, 'No valid category distributions available for split')
 
       const allocationGroupId = randomUUID()
-      // Money spent is held for approval when it is over a department's limit or available budget.
       if (!isAdd) {
-        await enforceBudget({
+        await checkSpend({
           locationId,
           userId,
           bypass,
           transaction,
-          items: split.map((row) => ({
-            departmentId: categories.find((c) => c.id === row.id)?.departmentId ?? null,
-            amount: row.amount,
-          })),
+          takesCash,
+          splits: split.map((row) => ({ id: row.id, name: row.name, allocatedAmount: row.amount })),
         })
       }
       // The resident's price is spread over the rows, so the split entry bills the price once, not once per row.
@@ -524,12 +571,13 @@ export async function createEntry(
     }
     if (!category) throw new HttpError(400, 'Category is required')
     if (!isAdd) {
-      await enforceBudget({
+      await checkSpend({
         locationId,
         userId,
         bypass,
         transaction,
-        items: [{ departmentId, amount: input.amount }],
+        takesCash,
+        splits: [{ id: categoryId, name: category, allocatedAmount: input.amount }],
       })
     }
 
@@ -557,6 +605,27 @@ export async function createEntry(
   return entries.length === 1 ? entries[0]! : entries
 }
 
+/** Entries that follow something else are changed there, not in the log. */
+const SOURCE_LOCKS: Partial<Record<PettyCashSourceType, string>> = {
+  [PettyCashSourceType.PO_PAYMENT]: 'This entry was created by a purchase order payment. Void the PO payment instead.',
+  [PettyCashSourceType.SERVICE_PAYMENT]:
+    'This entry was created by an asset service payment. Void the service payment instead.',
+  [PettyCashSourceType.TICKET_PAYMENT]:
+    'This entry was created by paying an outsourced person for a ticket. Void that payment on the ticket instead.',
+  [PettyCashSourceType.TICKET_RECOVERY]:
+    'This entry is what a resident paid, put back into petty cash, so it cannot be changed here.',
+}
+
+async function assertOwnEntry(entry: PettyCash): Promise<void> {
+  const lock = SOURCE_LOCKS[entry.sourceType]
+  if (lock) throw new HttpError(400, lock)
+  // Changing the row alone would leave the expense saying something else than the cash log.
+  const expense = (await expensesOfEntries([entry]))(entry)
+  if (expense?.sourceType === VendorPaymentSourceType.MANUAL) {
+    throw new HttpError(400, `This entry belongs to expense ${expense.paymentNumber}. Change or delete that expense.`)
+  }
+}
+
 export async function updateEntry(
   locationId: string,
   id: string,
@@ -567,12 +636,7 @@ export async function updateEntry(
   const entry = await PettyCash.findOne({ where: { id, locationId, isDeleted: false } })
   if (!entry) throw new HttpError(404, 'Petty cash entry not found')
 
-  if (entry.sourceType === PettyCashSourceType.PO_PAYMENT) {
-    throw new HttpError(400, 'This entry was created by a purchase order payment. Void the PO payment instead.')
-  }
-  if (entry.sourceType === PettyCashSourceType.SERVICE_PAYMENT) {
-    throw new HttpError(400, 'This entry was created by an asset service payment. Void the service payment instead.')
-  }
+  await assertOwnEntry(entry)
 
   if (entry.allocationMode === PettyCashAllocationMode.SPLIT_BY_PERCENTAGE || entry.allocationGroupId) {
     throw new HttpError(
@@ -622,8 +686,9 @@ export async function updateEntry(
   const previousAmount = Number(entry.amount)
   const nextAmount = input.amount !== undefined ? Number(input.amount) : previousAmount
 
-  await sequelize.transaction(async (transaction) => {
-    // A higher spend is checked against the department's rules like a new expense of the difference.
+  const nextMode = (input.paymentMode as PettyCashPaymentMode | undefined) ?? entry.paymentMode
+  await sequelize.transaction(readCommitted, async (transaction) => {
+    // A higher spend is checked against the department's limit like a new one.
     await enforceEdit({
       locationId,
       userId,
@@ -632,6 +697,20 @@ export async function updateEntry(
         entry.type === PettyCashType.DEDUCT ? [{ departmentId: entry.departmentId, amount: previousAmount }] : [],
       next: nextType === PettyCashType.DEDUCT ? [{ departmentId, amount: nextAmount }] : [],
     })
+    if (nextType === PettyCashType.DEDUCT && lowersBalance(nextMode)) {
+      // The category's balance already counts this entry as it was: only what it takes on top has to be there.
+      const sameCategory = categoryId
+        ? categoryId === entry.categoryId
+        : !entry.categoryId && category === entry.category
+      let counted = 0
+      if (sameCategory && entry.type === PettyCashType.ADD) counted = -previousAmount
+      else if (sameCategory && lowersBalance(entry.paymentMode)) counted = previousAmount
+      await assertCashCovers(
+        locationId,
+        [{ id: categoryId, name: category, allocatedAmount: round2(nextAmount - counted) }],
+        transaction,
+      )
+    }
     await entry.update(
       {
         ...(input.date && { date: new Date(input.date) }),
@@ -668,12 +747,7 @@ export async function deleteEntry(locationId: string, id: string, reason: string
   const entry = await PettyCash.findOne({ where: { id, locationId, isDeleted: false } })
   if (!entry) throw new HttpError(404, 'Petty cash entry not found')
 
-  if (entry.sourceType === PettyCashSourceType.PO_PAYMENT) {
-    throw new HttpError(400, 'This entry was created by a purchase order payment. Void the PO payment instead.')
-  }
-  if (entry.sourceType === PettyCashSourceType.SERVICE_PAYMENT) {
-    throw new HttpError(400, 'This entry was created by an asset service payment. Void the service payment instead.')
-  }
+  await assertOwnEntry(entry)
 
   const target: WhereOptions<PettyCashAttributes> = entry.allocationGroupId
     ? { locationId, isDeleted: false, allocationGroupId: entry.allocationGroupId }
@@ -690,37 +764,7 @@ export async function deleteEntry(locationId: string, id: string, reason: string
   return deleted.length === 1 ? deleted[0]! : deleted
 }
 
-// ── Used by vendor payments funded from petty cash ───────────────────────────
-
-/**
- * The petty cash balance of one category (by id, or by the name entries were booked under):
- * every ADD, minus DEDUCTs paid in cash or UPI. Same rule as the summary.
- */
-export async function getCategoryBalance(
-  locationId: string,
-  category: { categoryId?: string | null; categoryName?: string | null },
-  transaction?: Transaction,
-): Promise<number> {
-  const match: WhereOptions<PettyCashAttributes>[] = []
-  if (category.categoryId) match.push({ categoryId: category.categoryId })
-  if (category.categoryName) match.push({ category: category.categoryName })
-  if (match.length === 0) return 0
-
-  const rows = await PettyCash.findAll({
-    where: { locationId, isDeleted: false, [Op.or]: match },
-    attributes: ['type', 'amount', 'paymentMode'],
-    raw: true,
-    ...(transaction ? { transaction } : {}),
-  })
-
-  let balance = 0
-  for (const row of rows) {
-    const amount = toNumber(row.amount)
-    if (row.type === PettyCashType.ADD) balance += amount
-    else if (PETTY_CASH_BALANCE_MODES.includes(row.paymentMode)) balance -= amount
-  }
-  return round2(balance)
-}
+// ── Used by payments funded from petty cash ──────────────────────────────────
 
 export interface DeductSplit {
   id: string | null

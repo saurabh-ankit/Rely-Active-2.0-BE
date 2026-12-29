@@ -1,3 +1,4 @@
+import type { Transaction } from 'sequelize'
 import { Department, Role, User, UserLocation } from '../models/index.js'
 import { flowOf } from '../utils/departmentFlow.util.js'
 
@@ -28,9 +29,16 @@ type UserWithRelations = User & {
 }
 
 export class AuthorizationService {
-  /** Resolves all active roles, permissions, and scopes for a user */
-  static async getUserAuthorizationContext(userId: string): Promise<UserAuthorizationContext> {
+  /**
+   * Resolves all active roles, permissions, and scopes for a user. Inside a transaction, pass it: a
+   * second connection taken while holding one can leave requests waiting on each other.
+   */
+  static async getUserAuthorizationContext(
+    userId: string,
+    transaction?: Transaction,
+  ): Promise<UserAuthorizationContext> {
     const user = (await User.findByPk(userId, {
+      ...(transaction ? { transaction } : {}),
       include: [
         {
           model: UserLocation,

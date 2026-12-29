@@ -1,5 +1,5 @@
 import type { Request, Response } from 'express'
-import { Op } from 'sequelize'
+import { Op, type Transaction } from 'sequelize'
 import sequelize from '../../config/db/index.js'
 import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
 import {
@@ -25,10 +25,27 @@ import {
 import { NotificationRecipientType } from '../../enums/notification.enum.js'
 import { ServiceType } from '../../enums/billing.enum.js'
 import { invoicedSourceIds } from '../../services/billing/invoicedSources.js'
+import {
+  addUsualChargeOnStart,
+  assertSingleAmountAllowed,
+  confirmOnClose,
+  confirmOnCompletion,
+  createTicketBilling,
+  getChargingOfTickets,
+  hasChargeRecords,
+  isOutsourcedTicket,
+  moveToMonthlyBill,
+  recordTicketCosts,
+  removeUsualCharge,
+  updateTicketRouting,
+  invoiceClosedTicket,
+} from '../../services/ticketCharge.service.js'
+import type { VerifyTicketInput } from '../../validations/serviceBilling.validation.js'
 import { TicketActivityType, TicketPriority, TicketStatus } from '../../enums/ticket.enum.js'
 import { uploadFileToS3 } from '../../middlewares/s3/index.js'
 import { resolveNotificationActor } from '../../services/notifications/notificationAudience.service.js'
 import { getShiftInfoForEmployees } from '../../services/staffShift.service.js'
+import { findOutsourcedPostings } from '../../services/serviceBilling.service.js'
 import {
   endAutoAssignOnManualAssignSafe,
   getAutoAssignLog,
@@ -36,6 +53,7 @@ import {
   saveAutoAssignSettings,
 } from '../../services/ticketAutoAssign.service.js'
 import { HttpError } from '../../middlewares/error/http-error.js'
+import { AuthorizationService } from '../../services/authorization.service.js'
 import {
   applyWorkDetails,
   getWorkDetailFiles,
@@ -63,11 +81,10 @@ async function isTicketInvoiced(ticketId: string): Promise<boolean> {
   return (await invoicedSourceIds(ServiceType.MAINTENANCE, [ticketId])).size > 0
 }
 
-/** Adds `isInvoiced` to each ticket, so the UI can lock the amount. */
-async function withInvoicedFlag(tickets: Ticket[]): Promise<Array<Record<string, unknown>>> {
-  const billable = tickets.filter((t) => Number(t.invoiceAmount) > 0).map((t) => t.id)
-  const invoiced = await invoicedSourceIds(ServiceType.MAINTENANCE, billable)
-  return tickets.map((t) => ({ ...t.toJSON(), isInvoiced: invoiced.has(t.id) }))
+/** Adds `isInvoiced` (the amount is locked), the billing terms and the charge lines to each ticket. */
+async function withCharging(tickets: Ticket[]): Promise<Array<Record<string, unknown>>> {
+  const charging = await getChargingOfTickets(tickets)
+  return tickets.map((t) => ({ ...t.toJSON(), ...charging.get(t.id) }))
 }
 
 /**
@@ -206,7 +223,11 @@ export async function getAssignableEmployees(req: Request, res: Response): Promi
       department: { id: string; name: string } | null
       jobCategory: { id: string; name: string } | null
       matchLevel: MatchLevel
+      /** Set when that posting is outsourced. */
+      outsourced: { agencyName: string | null } | null
     }
+
+    const outsourced = await findOutsourcedPostings(userLocations.map((ul) => ul.userId))
 
     // A user can hold several postings at the same property; keep the best match.
     const userMap = new Map<string, Candidate>()
@@ -238,6 +259,7 @@ export async function getAssignableEmployees(req: Request, res: Response): Promi
         department: department ? { id: department.id, name: department.name } : null,
         jobCategory: jobCategory ? { id: jobCategory.id, name: jobCategory.name } : null,
         matchLevel,
+        outsourced: outsourced.get(u.id, department?.id) ?? null,
       }
 
       const existing = userMap.get(u.id)
@@ -299,6 +321,7 @@ export async function getAssignableEmployees(req: Request, res: Response): Promi
           department: u.department,
           jobCategory: u.jobCategory,
           matchLevel: u.matchLevel,
+          outsourced: u.outsourced,
         }
       }),
     )
@@ -491,7 +514,7 @@ export async function getTickets(req: Request, res: Response): Promise<void> {
 
     res.status(200).json({
       success: true,
-      data: await withInvoicedFlag(tickets),
+      data: await withCharging(tickets),
       pagination: {
         total: count,
         page: pageNum,
@@ -667,7 +690,7 @@ export async function getTicketById(req: Request, res: Response): Promise<void> 
       return
     }
 
-    const [data] = await withInvoicedFlag([ticket])
+    const [data] = await withCharging([ticket])
     res.status(200).json({
       success: true,
       data,
@@ -759,7 +782,7 @@ export async function createTicket(req: AuthenticatedRequest, res: Response): Pr
       else if (pUpper === 'URGENT') finalPriority = TicketPriority.URGENT
     }
 
-    const ticket = await Ticket.create({
+    const values = {
       ticketNumber,
       title,
       description: description || null,
@@ -782,6 +805,11 @@ export async function createTicket(req: AuthenticatedRequest, res: Response): Pr
       dueDate: dueDate ? new Date(dueDate) : null,
       attachments: finalAttachments,
       createdBy: userId,
+    }
+    const ticket = await sequelize.transaction(async (transaction) => {
+      const created = await Ticket.create(values, { transaction })
+      await createTicketBilling(created, transaction)
+      return created
     })
 
     await TicketActivityLog.create({
@@ -817,6 +845,10 @@ export async function createTicket(req: AuthenticatedRequest, res: Response): Pr
       data: ticket,
     })
   } catch (error) {
+    if (error instanceof HttpError) {
+      res.status(error.status).json({ success: false, message: error.message })
+      return
+    }
     console.error('Error creating ticket:', error)
     res.status(500).json({ success: false, message: 'Failed to create ticket' })
   }
@@ -947,11 +979,35 @@ export async function updateTicketOptions(req: AuthenticatedRequest, res: Respon
         res.status(409).json({ success: false, message: INVOICED_AMOUNT_MESSAGE })
         return
       }
-      updatePayload.invoiceAmount = nextAmount
+      if (nextAmount !== toAmount(ticket.invoiceAmount)) updatePayload.invoiceAmount = nextAmount
     }
     if (resolutionNotes !== undefined) updatePayload.resolutionNotes = resolutionNotes
 
-    await ticket.update(updatePayload)
+    await sequelize.transaction(async (transaction) => {
+      await Ticket.findByPk(ticket.id, { attributes: ['id'], transaction, lock: transaction.LOCK.UPDATE })
+      if (updatePayload.departmentId !== undefined || updatePayload.jobCategoryId !== undefined) {
+        const { departmentId: toDepartment, jobCategoryId: toJobCategory } = updatePayload
+        await updateTicketRouting(
+          ticket,
+          {
+            ...(toDepartment !== undefined ? { departmentId: toDepartment } : {}),
+            ...(toJobCategory !== undefined ? { jobCategoryId: toJobCategory } : {}),
+          },
+          userId,
+          transaction,
+        )
+      }
+      if (updatePayload.invoiceAmount !== undefined) await assertSingleAmountAllowed(ticket, transaction)
+      if (status === TicketStatus.CLOSED && previousStatus !== TicketStatus.CLOSED) {
+        if (await isOutsourcedTicket(ticket, transaction)) {
+          throw new HttpError(409, 'Use Verify & Close, so the charges of the outsourced work are checked')
+        }
+        await confirmOnClose(ticket, userId, transaction)
+      }
+      await ticket.update(updatePayload, { transaction })
+    })
+    const closed = status === TicketStatus.CLOSED && previousStatus !== TicketStatus.CLOSED
+    const invoiceNote = closed ? await invoiceClosedTicket(ticket.id, userId) : ''
 
     await TicketActivityLog.create({
       ticketId: ticket.id,
@@ -1010,10 +1066,14 @@ export async function updateTicketOptions(req: AuthenticatedRequest, res: Respon
 
     res.status(200).json({
       success: true,
-      message: 'Ticket options updated successfully',
+      message: `Ticket options updated successfully${invoiceNote}`,
       data: ticket,
     })
   } catch (error) {
+    if (error instanceof HttpError) {
+      res.status(error.status).json({ success: false, message: error.message })
+      return
+    }
     console.error('Error updating ticket options:', error)
     res.status(500).json({ success: false, message: 'Failed to update ticket options' })
   }
@@ -1023,57 +1083,58 @@ export async function updateTicketOptions(req: AuthenticatedRequest, res: Respon
  * PATCH /tickets/:id/verify
  * Admin verification of a completed ticket: reviews the resident's request and the
  * staff completion report, then closes the ticket. RESOLVED -> CLOSED.
+ * Charges still to check are confirmed with it. An outsourced person is paid from those amounts, so
+ * their ticket needs `confirmCharges` and cannot be verified by themselves.
  */
 export async function verifyTicket(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const id = req.params.id as string
-    const ticket = await Ticket.findByPk(id)
-
-    if (!ticket) {
-      res.status(404).json({ success: false, message: 'Ticket not found' })
-      return
-    }
-
-    if (ticket.verifiedAt) {
-      res.status(409).json({ success: false, message: 'This ticket has already been verified' })
-      return
-    }
-    if (ticket.status !== TicketStatus.RESOLVED) {
-      res.status(409).json({
-        success: false,
-        message: `Only completed tickets can be verified. This ticket is ${ticket.status}.`,
-      })
-      return
-    }
-
     const userId = req.user?.id || null
     const verifierName = req.user?.email || 'Admin'
-    const { verificationNotes } = (req.body || {}) as { verificationNotes?: string }
-    const previousStatus = ticket.status
-    const verifiedAt = new Date()
+    const { verificationNotes, confirmCharges, addToMonthlyBill } = (req.body || {}) as VerifyTicketInput
+    const previousStatus = TicketStatus.RESOLVED
 
-    ticket.status = TicketStatus.CLOSED
-    ticket.closedAt = verifiedAt
-    ticket.verifiedAt = verifiedAt
-    ticket.verifiedByUserId = userId
-    if (verificationNotes && verificationNotes.trim()) {
-      ticket.verificationNotes = verificationNotes.trim()
-    }
-    ticket.updatedBy = userId
-    await ticket.save()
+    const ticket = await sequelize.transaction(async (transaction) => {
+      const t = await Ticket.findByPk(id, { transaction, lock: transaction.LOCK.UPDATE })
+      if (!t) throw new HttpError(404, 'Ticket not found')
+      if (t.verifiedAt) throw new HttpError(409, 'This ticket has already been verified')
+      if (t.status !== TicketStatus.RESOLVED) {
+        throw new HttpError(409, `Only completed tickets can be verified. This ticket is ${t.status}.`)
+      }
+      if (await isOutsourcedTicket(t, transaction)) {
+        if (t.assignedToUserId === userId) throw new HttpError(403, 'You cannot verify your own outsourced work')
+        if (!confirmCharges) throw new HttpError(409, 'Check and confirm the charges before closing this ticket')
+      }
+      if (addToMonthlyBill) await moveToMonthlyBill(t, userId, transaction)
+      await confirmOnClose(t, userId, transaction)
 
-    await TicketActivityLog.create({
-      ticketId: ticket.id,
-      performedByUserId: userId,
-      performedByName: verifierName,
-      activityType: TicketActivityType.STATUS_CHANGE,
-      fromStatus: previousStatus,
-      toStatus: TicketStatus.CLOSED,
-      comment: verificationNotes?.trim()
-        ? `Work verified by ${verifierName}: ${verificationNotes.trim()}`
-        : `Work verified by ${verifierName}`,
-      createdBy: userId,
+      const verifiedAt = new Date()
+      t.status = TicketStatus.CLOSED
+      t.closedAt = verifiedAt
+      t.verifiedAt = verifiedAt
+      t.verifiedByUserId = userId
+      if (verificationNotes) t.verificationNotes = verificationNotes
+      t.updatedBy = userId
+      await t.save({ transaction })
+
+      await TicketActivityLog.create(
+        {
+          ticketId: t.id,
+          performedByUserId: userId,
+          performedByName: verifierName,
+          activityType: TicketActivityType.STATUS_CHANGE,
+          fromStatus: previousStatus,
+          toStatus: TicketStatus.CLOSED,
+          comment: verificationNotes
+            ? `Work verified by ${verifierName}: ${verificationNotes}`
+            : `Work verified by ${verifierName}`,
+          createdBy: userId,
+        },
+        { transaction },
+      )
+      return t
     })
+    const invoiceNote = await invoiceClosedTicket(ticket.id, userId)
 
     await publishTicketNotificationSafe({
       ticket,
@@ -1095,12 +1156,11 @@ export async function verifyTicket(req: AuthenticatedRequest, res: Response): Pr
 
     res.status(200).json({
       success: true,
-      message: 'Ticket verified and closed successfully',
-      data: ticket,
+      message: `Ticket verified and closed${invoiceNote}`,
+      data: (await withCharging([ticket]))[0],
     })
   } catch (error) {
-    console.error('Error verifying ticket:', error)
-    res.status(500).json({ success: false, message: 'Failed to verify ticket' })
+    sendTicketError(res, error, 'Error verifying ticket:')
   }
 }
 
@@ -1112,29 +1172,30 @@ export async function assignTicket(req: AuthenticatedRequest, res: Response): Pr
     const id = req.params.id as string
     const { assignedToUserId, departmentId, jobCategoryId, vendorId } = req.body
 
-    const ticket = await Ticket.findByPk(id)
-    if (!ticket) {
-      res.status(404).json({ success: false, message: 'Ticket not found' })
-      return
-    }
-
     const userId = req.user?.id || null
     const userName = req.user?.email || 'User'
-
     const assignTarget = assignedToUserId || userId
-    const previousStatus = ticket.status
 
     // Assigning does not start the work: the ticket stays OPEN until the
     // assigned staff member taps "Start Work" in the L3 app.
-    await ticket.update({
-      assignedToUserId: assignTarget,
-      approvedByUserId: userId,
-      approvedAt: new Date(),
-      departmentId: departmentId !== undefined ? departmentId : ticket.departmentId,
-      jobCategoryId: jobCategoryId !== undefined ? jobCategoryId : ticket.jobCategoryId,
-      vendorId: vendorId !== undefined ? vendorId : ticket.vendorId,
-      updatedBy: userId,
+    const ticket = await sequelize.transaction(async (transaction) => {
+      const t = await Ticket.findByPk(id, { transaction, lock: transaction.LOCK.UPDATE })
+      if (!t) throw new HttpError(404, 'Ticket not found')
+      await updateTicketRouting(t, { departmentId, jobCategoryId, assignTo: assignTarget }, userId, transaction)
+      return t.update(
+        {
+          assignedToUserId: assignTarget,
+          approvedByUserId: userId,
+          approvedAt: new Date(),
+          departmentId: departmentId !== undefined ? departmentId : t.departmentId,
+          jobCategoryId: jobCategoryId !== undefined ? jobCategoryId : t.jobCategoryId,
+          vendorId: vendorId !== undefined ? vendorId : t.vendorId,
+          updatedBy: userId,
+        },
+        { transaction },
+      )
     })
+    const previousStatus = ticket.status
 
     // A manual assign withdraws any open auto-assign offer
     await endAutoAssignOnManualAssignSafe(ticket.id, userId)
@@ -1199,8 +1260,7 @@ export async function assignTicket(req: AuthenticatedRequest, res: Response): Pr
       data: ticket,
     })
   } catch (error) {
-    console.error('Error assigning ticket:', error)
-    res.status(500).json({ success: false, message: 'Failed to assign ticket' })
+    sendTicketError(res, error, 'Error assigning ticket:')
   }
 }
 
@@ -1270,6 +1330,11 @@ export async function deleteTicket(req: AuthenticatedRequest, res: Response): Pr
     const ticket = await Ticket.findByPk(id)
     if (!ticket) {
       res.status(404).json({ success: false, message: 'Ticket not found' })
+      return
+    }
+
+    if (await hasChargeRecords(id)) {
+      res.status(409).json({ success: false, message: 'This ticket has charge records, so it cannot be deleted' })
       return
     }
 
@@ -1387,6 +1452,12 @@ async function getUserDisplayName(userId: string | null | undefined, fallback: s
   )
 }
 
+/** A Super Admin, or an Admin of this property. */
+async function isAdminOf(userId: string, locationId: string, transaction: Transaction): Promise<boolean> {
+  const { isSuperAdmin, scopes } = await AuthorizationService.getUserAuthorizationContext(userId, transaction)
+  return isSuperAdmin || scopes.some((s) => s.roleCode === 'ADMIN' && s.locationId === locationId)
+}
+
 function sendTicketError(res: Response, err: unknown, logLabel: string): void {
   if (err instanceof HttpError) {
     res.status(err.status).json({ success: false, message: err.message })
@@ -1405,7 +1476,7 @@ function assertWorkableStatus(ticket: Ticket, action: string): void {
 /**
  * POST /tickets/:id/start-work
  * The admin starts work on a ticket assigned to themselves, the same step staff
- * take with "Start Work" in the L3 app.
+ * take with "Start Work" in the L3 app, or for an outsourced person, who does not use the app.
  */
 export async function startTicketWork(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
@@ -1417,8 +1488,12 @@ export async function startTicketWork(req: AuthenticatedRequest, res: Response):
     const { ticket, previousStatus } = await sequelize.transaction(async (transaction) => {
       const t = await Ticket.findByPk(id, { transaction, lock: transaction.LOCK.UPDATE })
       if (!t) throw new HttpError(404, 'Ticket not found')
-      if (t.assignedToUserId !== userId) {
+      const isSelf = t.assignedToUserId === userId
+      if (!isSelf && !(await isOutsourcedTicket(t, transaction))) {
         throw new HttpError(403, 'Only the assigned person can start work on this ticket')
+      }
+      if (!isSelf && !(await isAdminOf(userId, t.locId, transaction))) {
+        throw new HttpError(403, 'Only an admin of this property can start work for an outsourced person')
       }
       if (t.workStartedAt) throw new HttpError(409, 'Work has already started on this ticket')
       assertWorkableStatus(t, 'start work on')
@@ -1429,7 +1504,11 @@ export async function startTicketWork(req: AuthenticatedRequest, res: Response):
       t.workStartedByUserId = userId
       t.updatedBy = userId
       await t.save({ transaction })
+      await addUsualChargeOnStart(t, userId, transaction)
 
+      const onBehalf = isSelf
+        ? ''
+        : ` on behalf of ${await getUserDisplayName(t.assignedToUserId!, 'the assigned staff')}`
       await TicketActivityLog.create(
         {
           ticketId: t.id,
@@ -1438,7 +1517,7 @@ export async function startTicketWork(req: AuthenticatedRequest, res: Response):
           activityType: TicketActivityType.STATUS_CHANGE,
           fromStatus,
           toStatus: TicketStatus.IN_PROGRESS,
-          comment: `Work started by ${actorName}`,
+          comment: `Work started by ${actorName}${onBehalf}`,
           createdBy: userId,
         },
         { transaction },
@@ -1460,7 +1539,7 @@ export async function startTicketWork(req: AuthenticatedRequest, res: Response):
       },
     })
 
-    res.status(200).json({ success: true, message: 'Work started', data: ticket })
+    res.status(200).json({ success: true, message: 'Work started', data: (await withCharging([ticket]))[0] })
   } catch (err: unknown) {
     sendTicketError(res, err, 'Error starting ticket work:')
   }
@@ -1468,9 +1547,9 @@ export async function startTicketWork(req: AuthenticatedRequest, res: Response):
 
 /**
  * POST /tickets/:id/complete  (JSON or multipart/form-data)
- * Fields: notes (required), invoiceAmount?, close?; files: photos[] (max 10), voiceNotes[] (max 5).
+ * Fields: notes (required), charges? (JSON, the whole list) or invoiceAmount?, close?; files: photos[] (max 10), voiceNotes[] (max 5).
  * The same details staff submit from L3.
- * - Own ticket: closed straight away (no point verifying your own work).
+ * - Own ticket: closed straight away (no point verifying your own work), unless the work is outsourced.
  * - Someone else's ticket: Completed, logged as done on their behalf, and still needs
  *   Verify & Close, unless `close` is set (the admin picked "Closed").
  * Work that was never started is marked started at completion.
@@ -1480,7 +1559,7 @@ export async function completeTicketWork(req: AuthenticatedRequest, res: Respons
     const userId = req.user?.id
     if (!userId) throw new HttpError(401, 'Authentication required')
     const id = req.params.id as string
-    const { notes, invoiceAmount, close } = req.body as AdminCompleteTicketInput
+    const { notes, invoiceAmount, charges, close, addToMonthlyBill } = req.body as AdminCompleteTicketInput
     const actorName = await getUserDisplayName(userId, req.user?.email || 'Admin')
     const actor = { userId, staffName: actorName }
 
@@ -1504,7 +1583,8 @@ export async function completeTicketWork(req: AuthenticatedRequest, res: Respons
 
       const isSelf = t.assignedToUserId === userId
       const assigneeName = isSelf ? actorName : await getUserDisplayName(t.assignedToUserId, 'the assigned staff')
-      const closeNow = isSelf || close === true
+      const ownOutsourcedWork = isSelf && (await isOutsourcedTicket(t, transaction))
+      const closeNow = !ownOutsourcedWork && (isSelf || close === true)
       const fromStatus = t.status
       const now = new Date()
 
@@ -1526,7 +1606,10 @@ export async function completeTicketWork(req: AuthenticatedRequest, res: Respons
         )
       }
 
-      await applyWorkDetails(t, actor, { invoiceAmount, photos, voiceNotes }, transaction)
+      const singleAmount = await recordTicketCosts(t, { charges, invoiceAmount }, userId, transaction)
+      if (closeNow && addToMonthlyBill) await moveToMonthlyBill(t, userId, transaction)
+      await confirmOnCompletion(t, closeNow, userId, transaction)
+      await applyWorkDetails(t, actor, { invoiceAmount: singleAmount, photos, voiceNotes }, transaction)
 
       t.status = closeNow ? TicketStatus.CLOSED : TicketStatus.RESOLVED
       t.completedAt = now
@@ -1559,6 +1642,7 @@ export async function completeTicketWork(req: AuthenticatedRequest, res: Respons
     })
 
     const { ticket, closeNow, fromStatus } = result
+    const invoiceNote = closeNow ? await invoiceClosedTicket(ticket.id, userId) : ''
     await publishTicketNotificationSafe({
       ticket,
       eventCode: closeNow ? 'TICKET_VERIFIED' : 'TICKET_RESOLVED',
@@ -1583,8 +1667,8 @@ export async function completeTicketWork(req: AuthenticatedRequest, res: Respons
 
     res.status(200).json({
       success: true,
-      message: closeNow ? 'Ticket completed and closed' : 'Ticket completed',
-      data: ticket,
+      message: closeNow ? `Ticket completed and closed${invoiceNote}` : 'Ticket completed',
+      data: (await withCharging([ticket]))[0],
     })
   } catch (err: unknown) {
     sendTicketError(res, err, 'Error completing ticket:')
@@ -1677,6 +1761,7 @@ export async function editTicketWorkDetails(req: AuthenticatedRequest, res: Resp
 
       const previousAmount = toAmount(t.invoiceAmount)
       if (invoiceAmount !== undefined && invoiceAmount !== previousAmount) {
+        await assertSingleAmountAllowed(t, transaction)
         t.invoiceAmount = invoiceAmount
         changes.push(
           `invoice amount ${previousAmount === null ? 'none' : previousAmount} → ${invoiceAmount === null ? 'none' : invoiceAmount}`,
@@ -1745,6 +1830,7 @@ export async function closeTicketWithoutCompletion(req: AuthenticatedRequest, re
       t.closeReason = reason
       t.updatedBy = userId
       await t.save({ transaction })
+      await removeUsualCharge(t, userId, transaction)
 
       await TicketActivityLog.create(
         {

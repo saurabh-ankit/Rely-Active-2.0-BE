@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { ticketChargesSchema } from './serviceBilling.validation.js'
 
 // Multipart fields arrive as strings; treat blank values as "not provided".
 const blankToUndefined = (value: unknown) => (typeof value === 'string' && value.trim() === '' ? undefined : value)
@@ -67,6 +68,7 @@ const invoiceAmountSchema = z.preprocess(
 
 export const addTicketWorkDetailsSchema = z.object({
   invoiceAmount: invoiceAmountSchema,
+  charges: ticketChargesSchema,
 })
 
 // Everything on completion is optional, so the request may arrive without a body at all.
@@ -78,6 +80,7 @@ export const completeTicketSchema = z.preprocess(
       z.string().trim().max(2000, 'Notes must be 2000 characters or fewer').optional(),
     ),
     invoiceAmount: invoiceAmountSchema,
+    charges: ticketChargesSchema,
   }),
 )
 
@@ -97,7 +100,10 @@ export const adminCompleteTicketSchema = z.preprocess(
         .max(2000, 'Notes must be 2000 characters or fewer'),
     ),
     invoiceAmount: invoiceAmountSchema,
+    charges: ticketChargesSchema,
     close: z.preprocess((value) => value === true || value === 'true', z.boolean()).optional(),
+    /** When this closes the ticket: put it on the next monthly bill instead of a bill of its own. */
+    addToMonthlyBill: z.preprocess((value) => value === true || value === 'true', z.boolean()).optional(),
   }),
 )
 

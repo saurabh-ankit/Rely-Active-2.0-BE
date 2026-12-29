@@ -1,5 +1,5 @@
 import { Op, type Transaction } from 'sequelize'
-import { InvoiceStatus, OPEN_INVOICE_STATUSES } from '../../enums/billing.enum.js'
+import { InvoiceStatus, OPEN_INVOICE_STATUSES, coversPeriod } from '../../enums/billing.enum.js'
 import { Invoice, PropertyUnit, ResidentUnitMove } from '../../models/index.js'
 
 /**
@@ -16,23 +16,39 @@ export interface MoveWindow {
   after: string | null
   /** …and before the move day. */
   before: string
+  /** When those two moves were recorded, for a ticket's invoice made on the day of a move. */
+  afterAt: Date | null
+  beforeAt: Date
 }
 
-type MoveRow = Pick<ResidentUnitMove, 'residentId' | 'fromUnitId' | 'moveDate'>
+type MoveRow = Pick<ResidentUnitMove, 'residentId' | 'fromUnitId' | 'moveDate' | 'createdAt'>
 
 export const moveWindows = (moves: MoveRow[]): MoveWindow[] =>
   moves.map((m) => {
     const before = String(m.moveDate)
     const earlier = moves
       .filter((o) => o.fromUnitId === m.fromUnitId && String(o.moveDate) < before)
-      .map((o) => String(o.moveDate))
-      .sort()
+      .sort((a, b) => String(a.moveDate).localeCompare(String(b.moveDate)))
       .at(-1)
-    return { residentId: m.residentId, fromUnitId: m.fromUnitId, after: earlier ?? null, before }
+    return {
+      residentId: m.residentId,
+      fromUnitId: m.fromUnitId,
+      after: earlier ? String(earlier.moveDate) : null,
+      before,
+      afterAt: earlier?.createdAt ?? null,
+      beforeAt: m.createdAt,
+    }
   })
 
-export const inWindow = (inv: Pick<Invoice, 'unitId' | 'startDate'>, w: MoveWindow) => {
+export const inWindow = (inv: Pick<Invoice, 'unitId' | 'startDate' | 'billingMode' | 'createdAt'>, w: MoveWindow) => {
   const start = String(inv.startDate)
+  // A bill starting on the move day is the next household's. A ticket's invoice belongs to whoever
+  // lived there when it was made, which can be earlier that same day.
+  if (!coversPeriod(inv)) {
+    const beforeMove = start < w.before || (start === w.before && inv.createdAt < w.beforeAt)
+    const afterEarlier = !w.after || start > w.after || (start === w.after && !!w.afterAt && inv.createdAt >= w.afterAt)
+    return inv.unitId === w.fromUnitId && beforeMove && afterEarlier
+  }
   return inv.unitId === w.fromUnitId && start < w.before && (!w.after || start >= w.after)
 }
 
@@ -100,7 +116,7 @@ export async function movedAwayInvoiceIds(unitId: string, transaction?: Transact
   if (!windows.length) return new Set()
   const invoices = await Invoice.findAll({
     where: { unitId, isDeleted: false },
-    attributes: ['id', 'unitId', 'startDate'],
+    attributes: ['id', 'unitId', 'startDate', 'billingMode', 'createdAt'],
     transaction: transaction ?? null,
   })
   return new Set(invoices.filter((inv) => windows.some((w) => inWindow(inv, w))).map((inv) => inv.id))

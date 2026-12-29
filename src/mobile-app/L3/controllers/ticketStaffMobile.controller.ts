@@ -26,6 +26,14 @@ import {
   uploadWorkFiles,
   type WorkDetailsInput,
 } from '../../../services/ticketWork.service.js'
+import { TicketChargeType } from '../../../enums/serviceBilling.enum.js'
+import {
+  addUsualChargeOnStart,
+  confirmOnCompletion,
+  getChargingOfTickets,
+  recordTicketCosts,
+  type TicketCharging,
+} from '../../../services/ticketCharge.service.js'
 import { AuthorizationService } from '../../../services/authorization.service.js'
 import { resolveNotificationActor } from '../../../services/notifications/notificationAudience.service.js'
 import { buildTatUpdatedNotificationContent } from '../../../services/notifications/ticketNotificationContent.service.js'
@@ -313,8 +321,31 @@ const ticketIncludes = [
   { model: User, as: 'completedByUser', include: [{ model: UserDetail, as: 'profile' }], required: false },
 ]
 
+/**
+ * What the staff app needs to enter costs: whether a service charge or resident-paid materials are
+ * allowed, and the lines entered so far. Null for a ticket that has no charge lines.
+ */
+function formatStaffCharging(charging: TicketCharging | undefined) {
+  const billing = charging?.billing
+  return {
+    billing: billing
+      ? {
+          serviceChargeType: billing.serviceChargeType,
+          defaultServiceAmount: charging?.charges.some((c) => c.chargeType === TicketChargeType.SERVICE)
+            ? null
+            : billing.defaultServiceAmount,
+          materialChargeType: billing.materialChargeType,
+          isOutsourced: billing.outsourced !== null,
+        }
+      : null,
+    charges: charging?.charges ?? [],
+  }
+}
+
+const chargesOf = async (ticket: Ticket) => formatStaffCharging((await getChargingOfTickets([ticket])).get(ticket.id))
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function formatStaffTicket(t: any) {
+function formatStaffTicket(t: any, charging?: TicketCharging) {
   const unitNumber = t.unit?.unit_number || t.unit?.unitNumber || t.unit?.name || null
   const blockNumber = t.unit?.block_number || t.unit?.blockNumber || t.unit?.block || null
   const unit = unitNumber
@@ -363,6 +394,7 @@ function formatStaffTicket(t: any) {
       ? { userId: t.completedByUserId, name: getDisplayName(t.completedByUser, 'Staff') }
       : null,
     invoiceAmount: toAmount(t.invoiceAmount),
+    ...formatStaffCharging(charging),
     workDetails: getWorkDetails(t.attachments),
     requestMedia: getRequestMedia(t.attachments),
     resolvedAt: t.resolvedAt || null,
@@ -458,10 +490,11 @@ export async function getStaffTickets(req: AuthenticatedRequest, res: Response):
       summary[row.status] = Number(row.count)
     }
 
+    const charging = await getChargingOfTickets(rows)
     res.status(200).json({
       success: true,
       message: 'Assigned tickets retrieved successfully',
-      data: rows.map(formatStaffTicket),
+      data: rows.map((t) => formatStaffTicket(t, charging.get(t.id))),
       pagination: { page, limit, total: count, totalPages: Math.ceil(count / limit) },
       summary,
     })
@@ -497,7 +530,8 @@ export async function getStaffTicketById(req: AuthenticatedRequest, res: Respons
       assertTicketAccess(ticket, ctx)
     }
 
-    const [tatHistory, activityLogs] = await Promise.all([
+    const [charging, tatHistory, activityLogs] = await Promise.all([
+      getChargingOfTickets([ticket]),
       TicketTatHistory.findAll({ where: { ticketId: id }, order: [['changedAt', 'DESC']] }),
       TicketActivityLog.findAll({ where: { ticketId: id }, order: [['createdAt', 'DESC']] }),
     ])
@@ -505,7 +539,7 @@ export async function getStaffTicketById(req: AuthenticatedRequest, res: Respons
     res.status(200).json({
       success: true,
       data: {
-        ...formatStaffTicket(ticket),
+        ...formatStaffTicket(ticket, charging.get(ticket.id)),
         tatHistory: tatHistory.map(formatTatHistory),
         activityLogs,
         // Set while the ticket is waiting for this staff member to accept (with a TAT) or reject
@@ -541,6 +575,7 @@ export async function startWork(req: AuthenticatedRequest, res: Response): Promi
       t.workStartedByUserId = ctx.userId
       t.updatedBy = ctx.userId
       await t.save({ transaction })
+      await addUsualChargeOnStart(t, ctx.userId, transaction)
 
       await TicketActivityLog.create(
         {
@@ -763,18 +798,20 @@ async function uploadWorkDetailFiles(
 
 /**
  * POST /api/v1/mobile/l3/tickets/:id/work-details  (multipart/form-data)
- * Fields: invoiceAmount?; files: photos[] (images, max 10), voiceNotes[] (audio, max 5).
+ * Fields: charges? (JSON, the whole list of service and material lines) or invoiceAmount?;
+ * files: photos[] (images, max 10), voiceNotes[] (audio, max 5).
  * Only allowed while the ticket is IN_PROGRESS. Files are appended to existing work details.
  */
 export async function addTicketWorkDetails(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const ctx = await getStaffTicketContext(req)
     const id = req.params.id as string
-    const { invoiceAmount } = req.body as AddTicketWorkDetailsInput
+    const { invoiceAmount, charges } = req.body as AddTicketWorkDetailsInput
 
     const { photoFiles, voiceNoteFiles } = getWorkDetailFiles(req)
-    if (invoiceAmount === undefined && photoFiles.length === 0 && voiceNoteFiles.length === 0) {
-      throw new HttpError(400, 'Provide an invoice amount, photos or voice notes')
+    const hasCosts = invoiceAmount !== undefined || charges !== undefined
+    if (!hasCosts && photoFiles.length === 0 && voiceNoteFiles.length === 0) {
+      throw new HttpError(400, 'Provide charges, photos or voice notes')
     }
 
     const uploaded = await uploadWorkDetailFiles(req, ctx, WORK_DETAILS_ALLOWED, 'add work details to')
@@ -783,7 +820,8 @@ export async function addTicketWorkDetails(req: AuthenticatedRequest, res: Respo
       const t = await findAssignedTicketForUpdate(id, ctx, transaction)
       assertStatus(t, WORK_DETAILS_ALLOWED, 'add work details to')
 
-      await applyWorkDetails(t, ctx, { invoiceAmount, ...uploaded }, transaction)
+      const singleAmount = await recordTicketCosts(t, { charges, invoiceAmount }, ctx.userId, transaction)
+      await applyWorkDetails(t, ctx, { invoiceAmount: singleAmount, ...uploaded }, transaction)
       t.updatedBy = ctx.userId
       await t.save({ transaction })
       return t
@@ -809,6 +847,7 @@ export async function addTicketWorkDetails(req: AuthenticatedRequest, res: Respo
         id: ticket.id,
         status: ticket.status,
         invoiceAmount: toAmount(ticket.invoiceAmount),
+        ...(await chargesOf(ticket)),
         workDetails: getWorkDetails(ticket.attachments),
       },
     })
@@ -819,14 +858,14 @@ export async function addTicketWorkDetails(req: AuthenticatedRequest, res: Respo
 
 /**
  * POST /api/v1/mobile/l3/tickets/:id/complete  (JSON or multipart/form-data)
- * Fields: notes?, invoiceAmount?; files: photos[] (images, max 10), voiceNotes[] (audio, max 5).
+ * Fields: notes?, charges? (JSON, the whole list) or invoiceAmount?; files: photos[] (images, max 10), voiceNotes[] (audio, max 5).
  * IN_PROGRESS → RESOLVED. Work details and completion are saved together, recording who completed the work and when.
  */
 export async function completeTicket(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const ctx = await getStaffTicketContext(req)
     const id = req.params.id as string
-    const { notes, invoiceAmount } = req.body as CompleteTicketInput
+    const { notes, invoiceAmount, charges } = req.body as CompleteTicketInput
 
     const uploaded = await uploadWorkDetailFiles(req, ctx, COMPLETE_FROM, 'complete')
 
@@ -835,7 +874,9 @@ export async function completeTicket(req: AuthenticatedRequest, res: Response): 
       assertStatus(t, COMPLETE_FROM, 'complete')
       assertWorkStarted(t)
 
-      await applyWorkDetails(t, ctx, { invoiceAmount, ...uploaded }, transaction)
+      const singleAmount = await recordTicketCosts(t, { charges, invoiceAmount }, ctx.userId, transaction)
+      await confirmOnCompletion(t, false, ctx.userId, transaction)
+      await applyWorkDetails(t, ctx, { invoiceAmount: singleAmount, ...uploaded }, transaction)
 
       // Written resolution notes are required; voice notes are optional.
       if (!notes?.trim()) {
@@ -895,6 +936,7 @@ export async function completeTicket(req: AuthenticatedRequest, res: Response): 
         completedBy: { userId: ctx.userId, name: ctx.staffName },
         resolutionNotes: ticket.resolutionNotes,
         invoiceAmount: toAmount(ticket.invoiceAmount),
+        ...(await chargesOf(ticket)),
         workDetails: getWorkDetails(ticket.attachments),
       },
     })

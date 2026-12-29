@@ -1,15 +1,24 @@
+import { isDeepStrictEqual } from 'node:util'
 import { Op, type WhereOptions } from 'sequelize'
 import { HttpError } from '../middlewares/error/http-error.js'
-import { Department, ExpenseApprovalRequest, User, UserDetail, UserLocation } from '../models/index.js'
-import { ExpenseSourceType } from '../models/expenseApprovalRequest.model.js'
 import {
+  Department,
+  ExpenseApprovalRequest,
+  User,
+  UserDetail,
+  UserLocation,
+  Ticket,
+  TicketVendorSettlement,
+} from '../models/index.js'
+import {
+  ExpenseSourceType,
   ExpenseApprovalReason,
   ExpenseApprovalStatus,
   type ExpenseApprovalRequestAttributes,
 } from '../models/expenseApprovalRequest.model.js'
 import type { CreatePettyCashInput } from '../validations/pettyCash.validation.js'
 import type { CreateVendorPaymentInput } from '../validations/vendorPayment.validation.js'
-import type { RecordPoPaymentInput } from '../validations/poPayment.validation.js'
+import type { RecordBillPaymentInput, RecordPoPaymentInput } from '../validations/poPayment.validation.js'
 import type { RecordServicePaymentInput } from '../validations/assetServicePayment.validation.js'
 import { locationManagerIds } from '../utils/reportingAdmin.util.js'
 import { loadUserNames, round2 } from './departmentBudget.service.js'
@@ -21,10 +30,20 @@ import {
 } from './notifications/expenseNotification.service.js'
 import { createEntry } from './pettyCash.service.js'
 import { recordPoPayments } from './poPayment.service.js'
+import { recordBillPayments } from './billPayment.service.js'
 import { recordServicePayments } from './assetServicePayment.service.js'
 import { isUserSuperAdmin } from './superAdmin.service.js'
 import { syncPettyCashEntryToVendorPayment } from './vendorPaymentSync.service.js'
+import {
+  type TicketPaymentPayload,
+  payTicketVendor,
+  pendingPaymentsOf,
+  type SettlementParams,
+} from './ticketSettlement.service.js'
+import { settleVendor, type VendorParams } from './vendorLedger.service.js'
 import { createVendorPayment, resolveActor, type UploadedDocument } from './vendorPayment.service.js'
+import { ticketList } from '../utils/serviceBilling.util.js'
+import type { PayTicketVendorInput, SettleVendorInput } from '../validations/serviceBilling.validation.js'
 
 /**
  * Expense approvals. An expense over a department's per-expense limit or available budget is not
@@ -47,6 +66,14 @@ export interface VendorPaymentRequestPayload {
   violations: BudgetViolation[]
 }
 
+/** Paying bills already entered as expenses; asked for as a VENDOR_PAYMENT too, and told apart by its kind. */
+export interface BillPaymentRequestPayload {
+  kind: 'BILL_PAYMENT'
+  input: RecordBillPaymentInput
+  invoiceUrl: string | null
+  violations: BudgetViolation[]
+}
+
 export interface PoPaymentRequestPayload {
   input: RecordPoPaymentInput
   invoiceUrl: string | null
@@ -59,13 +86,22 @@ export interface ServicePaymentRequestPayload {
   violations: BudgetViolation[]
 }
 
+export type TicketPaymentRequestPayload = TicketPaymentPayload & { violations: BudgetViolation[] }
+
 export type ExpenseRequestPayload =
-  PettyCashRequestPayload | VendorPaymentRequestPayload | PoPaymentRequestPayload | ServicePaymentRequestPayload
+  | TicketPaymentRequestPayload
+  | PettyCashRequestPayload
+  | VendorPaymentRequestPayload
+  | BillPaymentRequestPayload
+  | PoPaymentRequestPayload
+  | ServicePaymentRequestPayload
 
 /** The payload as the controller builds it: the violations are added when the request is raised. */
 export type NewExpenseRequestPayload =
+  | TicketPaymentPayload
   | Omit<PettyCashRequestPayload, 'violations'>
   | Omit<VendorPaymentRequestPayload, 'violations'>
+  | Omit<BillPaymentRequestPayload, 'violations'>
   | Omit<PoPaymentRequestPayload, 'violations'>
   | Omit<ServicePaymentRequestPayload, 'violations'>
 
@@ -113,28 +149,45 @@ export interface ApproverChoice {
 /**
  * The requester's Reports to at the property (user_locations.reportingToId; every role they hold there
  * carries the same one). Without one, or if that person is no longer active, the property's Admins and
- * Super Admins are asked instead and any of them can decide.
+ * Super Admins are asked instead and any of them can decide. The person being paid is never asked.
  */
-export async function resolveApprover(requesterId: string, locationId: string): Promise<ApproverChoice> {
+export async function resolveApprover(
+  requesterId: string,
+  locationId: string,
+  payeeId: string | null = null,
+): Promise<ApproverChoice> {
   const row = await UserLocation.findOne({
     where: { userId: requesterId, locId: locationId, isDeleted: false, reportingToId: { [Op.ne]: null } },
     attributes: ['reportingToId'],
   })
   const reportsTo = row?.reportingToId ?? null
-  if (reportsTo && reportsTo !== requesterId) {
+  if (reportsTo && reportsTo !== requesterId && reportsTo !== payeeId) {
     const active = await User.count({ where: { id: reportsTo, isDeleted: false, isActive: true } })
     if (active > 0) return { approverId: reportsTo, notifyIds: [reportsTo] }
   }
-  const pool = await locationManagerIds(locationId, ['ADMIN', 'SUPER_ADMIN'], [requesterId])
+  const pool = await locationManagerIds(
+    locationId,
+    ['ADMIN', 'SUPER_ADMIN'],
+    [requesterId, ...(payeeId ? [payeeId] : [])],
+  )
   return { approverId: null, notifyIds: pool }
 }
 
-/** Can this person decide the request? Not their own; the assigned approver; a Super Admin; or, with no approver, an Admin of the property. */
+/** The outsourced person a held payment goes to. */
+const payeeOf = (request: Pick<ExpenseApprovalRequestAttributes, 'sourceType' | 'payload'>): string | null =>
+  request.sourceType === ExpenseSourceType.TICKET_PAYMENT
+    ? (request.payload as unknown as TicketPaymentPayload).vendorUserId
+    : null
+
+/** Can this person decide the request? Not their own, nor money they are paid; the assigned approver; a Super Admin; or, with no approver, an Admin of the property. */
 async function canDecide(
-  request: Pick<ExpenseApprovalRequestAttributes, 'requestedBy' | 'approverId' | 'locationId'>,
+  request: Pick<
+    ExpenseApprovalRequestAttributes,
+    'requestedBy' | 'approverId' | 'locationId' | 'sourceType' | 'payload'
+  >,
   userId: string,
 ): Promise<boolean> {
-  if (request.requestedBy === userId) return false
+  if (request.requestedBy === userId || payeeOf(request) === userId) return false
   if (await isUserSuperAdmin(userId)) return true
   if (request.approverId) return request.approverId === userId
   return (await locationManagerIds(request.locationId, ['ADMIN'])).includes(userId)
@@ -142,6 +195,9 @@ async function canDecide(
 
 async function assertCanDecide(request: ExpenseApprovalRequest, userId: string): Promise<void> {
   if (request.requestedBy === userId) throw new HttpError(403, 'You cannot approve or reject your own request.')
+  if (payeeOf(request) === userId) {
+    throw new HttpError(403, 'You are the one being paid, so someone else has to decide this.')
+  }
   if (!(await canDecide(request, userId))) {
     throw new HttpError(403, 'Only the person this expense was sent to, or a Super Admin, can decide it.')
   }
@@ -154,6 +210,14 @@ export type GuardOutcome<T> =
 
 /** A repeated submit within this long, of the very same expense, returns the request already raised. */
 const DUPLICATE_WINDOW_MS = 30_000
+
+/** The expense itself: uploads get a new URL on every submit, so they cannot tell two submits apart. */
+function expenseDetails(payload: unknown): Record<string, unknown> {
+  // Through JSON, as the stored payload went: dates become text and undefined fields go away.
+  const details = JSON.parse(JSON.stringify(payload)) as Record<string, unknown>
+  for (const key of ['violations', 'receiptUrl', 'invoiceUrl', 'billUrl', 'docs']) delete details[key]
+  return details
+}
 
 async function toNotice(request: ExpenseApprovalRequest): Promise<ExpenseRequestNotice> {
   const [department, names] = await Promise.all([
@@ -204,7 +268,7 @@ async function raiseRequest(
   const summary = args.summary.trim().slice(0, 500) || 'Expense'
   const amount = round2(args.amount)
 
-  const repeat = await ExpenseApprovalRequest.findOne({
+  const recent = await ExpenseApprovalRequest.findAll({
     where: {
       requestedBy: args.userId,
       locationId: args.locationId,
@@ -215,9 +279,14 @@ async function raiseRequest(
       createdAt: { [Op.gt]: new Date(Date.now() - DUPLICATE_WINDOW_MS) },
     },
   })
+  // Two purchase orders of the same amount are two expenses: only the same details make a repeated submit.
+  const details = expenseDetails(args.payload)
+  const repeat = recent.find((r) => isDeepStrictEqual(expenseDetails(r.payload), details))
   if (repeat) return (await viewOf([repeat], args.userId))[0]!
 
-  const approver = await resolveApprover(args.userId, args.locationId)
+  const payload = { ...args.payload, violations } as unknown as Record<string, unknown>
+  const payee = payeeOf({ sourceType: args.sourceType, payload })
+  const approver = await resolveApprover(args.userId, args.locationId, payee)
   const reasons = [...new Set(violations.flatMap((v) => v.reasons))]
   const request = await ExpenseApprovalRequest.create({
     locationId: args.locationId,
@@ -227,7 +296,7 @@ async function raiseRequest(
     reasons,
     limitSnapshot: first.limit,
     availableSnapshot: first.available,
-    payload: { ...args.payload, violations } as unknown as Record<string, unknown>,
+    payload,
     summary,
     requestedBy: args.userId,
     approverId: approver.approverId,
@@ -471,6 +540,40 @@ export async function approveRequest(locationId: string, id: string, deciderId: 
   return (await viewOf([approved ?? request], deciderId, true))[0]!
 }
 
+/**
+ * Pays the outsourced person as it was requested. What they are owed may have changed since: any reason
+ * it cannot be paid is told to the approver as one, unless the request itself was decided meanwhile.
+ */
+async function replayTicketPayment(
+  { locationId, requestedBy: userId }: ExpenseApprovalRequest,
+  payload: TicketPaymentPayload,
+  bypass: ApprovalBypass,
+): Promise<void> {
+  let paid = false
+  const pass: ApprovalBypass = {
+    ...bypass,
+    onCreated: (transaction, created) => {
+      paid = true
+      return bypass.onCreated(transaction, created)
+    },
+  }
+  try {
+    if (payload.kind === 'ONE_TICKET') {
+      await payTicketVendor({ ticketId: payload.ticketId, locationId, userId }, payload.input, payload.billUrl, pass)
+    } else {
+      await settleVendor(
+        { locationId, vendorUserId: payload.vendorUserId, userId },
+        payload.input,
+        payload.billUrl,
+        pass,
+      )
+    }
+  } catch (err) {
+    if (paid || !(err instanceof HttpError)) throw err
+    throw decisionFailure(err.message.replace(/ Refresh and try again\.$/, '').replace(/\.$/, ''))
+  }
+}
+
 /** Records the stored expense again, as the requester, with the budget check skipped. */
 async function replay(request: ExpenseApprovalRequest, bypass: ApprovalBypass): Promise<void> {
   const payload = request.payload as unknown as ExpenseRequestPayload
@@ -492,8 +595,12 @@ async function replay(request: ExpenseApprovalRequest, bypass: ApprovalBypass): 
       return
     }
     case ExpenseSourceType.VENDOR_PAYMENT: {
-      const { input, docs } = payload as VendorPaymentRequestPayload
       const actor = await resolveActor(request.requestedBy)
+      if ('kind' in payload && payload.kind === 'BILL_PAYMENT') {
+        await recordBillPayments(locationId, payload.input, payload.invoiceUrl ?? null, actor, bypass)
+        return
+      }
+      const { input, docs } = payload as VendorPaymentRequestPayload
       await createVendorPayment(locationId, input, docs ?? [], actor, bypass)
       return
     }
@@ -513,6 +620,8 @@ async function replay(request: ExpenseApprovalRequest, bypass: ApprovalBypass): 
       )
       return
     }
+    case ExpenseSourceType.TICKET_PAYMENT:
+      return replayTicketPayment(request, payload as TicketPaymentRequestPayload, bypass)
     default:
       throw new HttpError(400, 'This kind of expense cannot be approved.')
   }
@@ -562,7 +671,7 @@ const rupees = (value: number) => `₹${value.toLocaleString('en-IN', { maximumF
 export function approvalPendingResponse(request: ExpenseRequestView) {
   const why = [
     request.reasons.includes(ExpenseApprovalReason.LIMIT_EXCEEDED) &&
-      `it is more than the ${request.limitSnapshot == null ? '' : `${rupees(request.limitSnapshot)} `}per-expense limit`,
+      `it is more than the ${request.limitSnapshot == null ? '' : `${rupees(request.limitSnapshot)} `}spending limit`,
     request.reasons.includes(ExpenseApprovalReason.BUDGET_EXCEEDED) &&
       `it is more than the ${rupees(request.availableSnapshot)} available`,
   ]
@@ -574,4 +683,93 @@ export function approvalPendingResponse(request: ExpenseRequestView) {
     message: `Not recorded yet: ${why} in ${request.department.name}. Sent to ${to}.`,
     data: { approvalRequired: true as const, request },
   }
+}
+
+// ── Paying outsourced staff ─────────────────────────────────────────────────
+// Held when it is over the department's spending limit. The payment itself is in ticketSettlement.service
+// (one ticket) and vendorLedger.service (many).
+
+async function guardStaffPayment<T>(
+  { locationId, userId, amount }: { locationId: string; userId: string; amount: number },
+  payload: TicketPaymentPayload,
+  pay: () => Promise<T>,
+): Promise<GuardOutcome<T>> {
+  const { tickets, vendorName } = payload
+  return withApprovalGuard({
+    locationId,
+    userId,
+    sourceType: ExpenseSourceType.TICKET_PAYMENT,
+    amount,
+    summary: `Payment to ${vendorName} for ${ticketList(tickets.map((t) => t.ticketNumber))}`,
+    payload,
+    run: async () => {
+      try {
+        return await pay()
+      } catch (error) {
+        if (error instanceof ApprovalRequiredError) {
+          // Approving two requests for the same work would pay it twice, or fail on the second.
+          const pending = await pendingPaymentsOf(
+            locationId,
+            tickets.map((t) => t.settlementId),
+          )
+          const waiting = tickets.filter((t) => pending.has(t.settlementId))
+          if (waiting.length > 0) {
+            throw new HttpError(
+              409,
+              `A payment is already waiting for approval for ${ticketList(waiting.map((t) => t.ticketNumber))}.`,
+            )
+          }
+        }
+        throw error
+      }
+    },
+  })
+}
+
+export async function payTicketOrAsk(
+  params: SettlementParams,
+  input: PayTicketVendorInput,
+  billUrl: string | null,
+): Promise<GuardOutcome<void>> {
+  const pay = () => payTicketVendor(params, input, billUrl)
+  const [ticket, settlement] = await Promise.all([
+    Ticket.findByPk(params.ticketId, { attributes: ['id', 'ticketNumber', 'locId'] }),
+    TicketVendorSettlement.findOne({ where: { ticketId: params.ticketId }, attributes: ['id', 'vendorUserId'] }),
+  ])
+  // Nothing to pay here: paying says why.
+  if (!ticket || !settlement) return { approvalRequired: false, result: await pay() }
+  return guardStaffPayment(
+    { locationId: ticket.locId, userId: params.userId, amount: input.amount },
+    {
+      kind: 'ONE_TICKET',
+      ticketId: ticket.id,
+      vendorUserId: settlement.vendorUserId,
+      vendorName: (await resolveActor(settlement.vendorUserId)).name,
+      tickets: [{ settlementId: settlement.id, ticketNumber: ticket.ticketNumber }],
+      input,
+      billUrl,
+    },
+    pay,
+  )
+}
+
+export async function settleVendorOrAsk(params: VendorParams, input: SettleVendorInput, billUrl: string | null) {
+  const { locationId, vendorUserId, userId } = params
+  const settlements = (await TicketVendorSettlement.findAll({
+    where: { id: input.settlementIds, locationId, vendorUserId },
+    attributes: ['id'],
+    include: [{ model: Ticket, as: 'ticket', attributes: ['ticketNumber'] }],
+  })) as (TicketVendorSettlement & { ticket: Ticket })[]
+  return guardStaffPayment(
+    { locationId, userId, amount: input.total },
+    {
+      kind: 'MANY_TICKETS',
+      vendorUserId,
+      vendorName: (await resolveActor(vendorUserId)).name,
+      tickets: settlements.map((s) => ({ settlementId: s.id, ticketNumber: s.ticket.ticketNumber })),
+      input,
+      billUrl,
+    },
+    () => settleVendor(params, input, billUrl),
+  )
 }

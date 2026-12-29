@@ -1,4 +1,4 @@
-import { Op, type Transaction } from 'sequelize'
+import { Op, Transaction } from 'sequelize'
 import sequelize from '../config/db/index.js'
 import { HttpError } from '../middlewares/error/http-error.js'
 import {
@@ -28,7 +28,7 @@ import {
 import { VendorDocumentType } from '../models/vendorPaymentDocument.model.js'
 import type { RecordPoPaymentInput } from '../validations/poPayment.validation.js'
 import { createDeductEntries } from './pettyCash.service.js'
-import { enforceBudget, itemsFromCategorySplits, type ApprovalBypass } from './expenseBudgetGuard.service.js'
+import { checkSpend, type ApprovalBypass } from './expenseBudgetGuard.service.js'
 import { ExpenseSourceType } from '../models/expenseApprovalRequest.model.js'
 import {
   generateVendorPaymentNumber,
@@ -159,6 +159,13 @@ export async function listPoPayments(locationId: string, poId: string) {
   }
 }
 
+/** What a payment is for, as an approver reads it: "Purchase order PO-0001 (Fresh Foods)". */
+export async function describePurchaseOrders(locationId: string, poIds: string[]): Promise<string> {
+  const snapshots = await loadSnapshots(locationId, poIds)
+  const numbers = snapshots.map((s) => s.po.poNumber).join(', ')
+  return `Purchase order ${numbers} (${snapshots[0]?.supplier?.name ?? 'Vendor'})`
+}
+
 // ── Payment numbers ──────────────────────────────────────────────────────────
 
 /** POPAY-YYMMDD-0001: the next number of the day. */
@@ -225,7 +232,8 @@ export async function recordPoPayments(
   const bankName = input.bankName?.trim() || null
 
   const created = await withPaymentNumberRetry(() =>
-    sequelize.transaction(async (transaction) => {
+    // Read committed: a category's balance must be read as it is once its lock is ours.
+    sequelize.transaction({ isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED }, async (transaction) => {
       // Lock the orders so two payments cannot both spend the same outstanding balance.
       await InventoryPurchaseOrder.findAll({
         where: { id: { [Op.in]: poIds }, locationId },
@@ -266,28 +274,18 @@ export async function recordPoPayments(
       const total = round2([...wanted.values()].reduce((a, b) => a + b, 0))
       const supplier = snapshots[0]!.supplier
 
-      // Where the money comes from: petty cash needs a category (or a split) with enough balance.
-      let deducted: Awaited<ReturnType<typeof createDeductEntries>> | null = null
-      let plan: Awaited<ReturnType<typeof resolveCategoryPlan>> | null = null
-      if (fromPettyCash) {
-        plan = await resolveCategoryPlan({
-          locationId,
-          categoryId: input.categoryId || null,
-          categoryName: input.categoryName,
-          categoryIds: input.categoryIds,
-          categoryDistributions: input.categoryDistributions,
-          totalAmount: total,
-          validateBalance: isCashOrUpiMode(mode),
-          transaction,
-        })
-        if (plan.splits.length === 0)
-          throw new HttpError(400, 'A petty cash category is required when paying from petty cash')
-      }
-
-      // Only a petty cash payment names a category, so only it belongs to a department's budget.
-      // It is held for approval when over a department's limit or available budget.
-      const budgetItems = plan ? await itemsFromCategorySplits(plan.splits, transaction) : []
-      await enforceBudget({ locationId, userId, bypass, transaction, items: budgetItems })
+      // Every payment is booked to a category (or a split), from petty cash or the bank: its department's limit applies.
+      const plan = await resolveCategoryPlan({
+        locationId,
+        categoryId: input.categoryId || null,
+        categoryName: input.categoryName,
+        categoryIds: input.categoryIds,
+        categoryDistributions: input.categoryDistributions,
+        totalAmount: total,
+        required: true,
+        transaction,
+      })
+      await checkSpend({ locationId, userId, bypass, transaction, takesCash: fromPettyCash, splits: plan.splits })
 
       const payments: PoPayment[] = []
       for (const s of snapshots) {
@@ -312,10 +310,10 @@ export async function recordPoPayments(
         )
       }
 
-      if (fromPettyCash && plan) {
+      if (fromPettyCash) {
         const poNumbers = snapshots.map((s) => s.po.poNumber).join(', ')
         const description = `Amount deducted for supplier ${supplier?.name ?? 'Vendor'} against the following POs: ${poNumbers}`
-        deducted = await createDeductEntries({
+        const deducted = await createDeductEntries({
           locationId,
           date: paymentDate,
           paymentMode: mapToPettyCashPaymentMode(mode),
@@ -377,6 +375,7 @@ export async function recordPoPayments(
           ...(input.paymentStatus ? { paymentStatus: input.paymentStatus } : {}),
           ...(input.acknowledgementChannel ? { acknowledgementChannel: input.acknowledgementChannel } : {}),
           actorName: actor.name,
+          category: { id: plan.singleCategoryId, name: plan.joinedCategoryName },
         })
       }
       if (bypass && payments[0]) {
@@ -440,6 +439,8 @@ interface SyncOptions {
   paymentDate?: Date | null
   acknowledgementChannel?: VendorAcknowledgementChannel
   actorName?: string | null
+  /** What the payment being recorded was booked to (a split has no single id). */
+  category?: { id: string | null; name: string | null }
   /** The status chosen on the payment being recorded; otherwise it follows what is paid. */
   paymentStatus?: VendorPaymentStatus
 }
@@ -564,8 +565,16 @@ export async function syncPurchaseOrderToVendorPayment(
   const fields = {
     expenseDate: existing?.expenseDate ?? new Date(po.createdAt),
     paymentDate,
-    categoryId: ledgerRows.length === 1 ? ledgerRows[0]!.categoryId : (existing?.categoryId ?? null),
-    categoryName: categoryNames.length ? categoryNames.join(', ') : (existing?.categoryName ?? 'Inventory / PO'),
+    categoryId: options.category
+      ? options.category.id
+      : ledgerRows.length === 1
+        ? ledgerRows[0]!.categoryId
+        : (existing?.categoryId ?? null),
+    categoryName: options.category?.name
+      ? options.category.name
+      : categoryNames.length
+        ? categoryNames.join(', ')
+        : (existing?.categoryName ?? 'Inventory / PO'),
     vendorType: VendorType.REGISTERED,
     supplierId: po.supplierId,
     vendorName: supplier?.name ?? existing?.vendorName ?? 'Registered Vendor',

@@ -35,22 +35,19 @@ const toSnapshot = (row: DepartmentBudget): BudgetSnapshot => ({
 
 /**
  * Why an expense of `amount` needs approval (none = it goes straight through). No budget (or a switched-off
- * one) is not checked. Pure, so the rule is easy to test.
+ * one) is not checked. Whether petty cash holds enough is a separate check, which refuses the payment
+ * (`assertCashCovers`): approval cannot add money. Pure, so the rule is easy to test.
  */
 export function evaluateBudgetRules(
   budget: Pick<BudgetSnapshot, 'expenseLimit' | 'isActive'> | null,
   amount: number,
-  available: number,
 ): ExpenseApprovalReason[] {
   if (!budget || !budget.isActive) return []
   const spend = round2(amount)
   if (spend <= 0) return []
-  const reasons: ExpenseApprovalReason[] = []
-  if (budget.expenseLimit != null && spend > round2(budget.expenseLimit)) {
-    reasons.push(ExpenseApprovalReason.LIMIT_EXCEEDED)
-  }
-  if (spend > round2(available)) reasons.push(ExpenseApprovalReason.BUDGET_EXCEEDED)
-  return reasons
+  return budget.expenseLimit != null && spend > round2(budget.expenseLimit)
+    ? [ExpenseApprovalReason.LIMIT_EXCEEDED]
+    : []
 }
 
 // ── Available amount: the department's petty cash balance ────────────────────
@@ -70,10 +67,7 @@ function balanceOf(rows: BalanceRow[]): number {
 
 const MODES = [...PETTY_CASH_BALANCE_MODES]
 
-/**
- * What a department has available at a property right now: its petty cash balance. Inside an expense's
- * transaction it reads the latest committed rows and holds them, so two expenses cannot both count the same money.
- */
+/** What a department has available at a property right now: its petty cash balance. */
 export async function getDepartmentAvailable(
   departmentId: string,
   locationId: string,
@@ -83,7 +77,7 @@ export async function getDepartmentAvailable(
     `SELECT type, SUM(amount) AS total FROM petty_cash
       WHERE locationId = :locationId AND departmentId = :departmentId AND isDeleted = 0
         AND (type = 'ADD' OR paymentMode IN (:modes))
-      GROUP BY type${transaction ? ' LOCK IN SHARE MODE' : ''}`,
+      GROUP BY type`,
     {
       replacements: { locationId, departmentId, modes: MODES },
       type: QueryTypes.SELECT,
@@ -117,20 +111,6 @@ export async function findBudget(
   const row = await DepartmentBudget.findOne({
     where: { departmentId, locationId },
     ...(transaction && { transaction }),
-  })
-  return row ? toSnapshot(row) : null
-}
-
-/** The budget, locked until the caller's transaction ends, so two expenses of a department are checked one at a time. */
-export async function findBudgetForUpdate(
-  departmentId: string,
-  locationId: string,
-  transaction: Transaction,
-): Promise<BudgetSnapshot | null> {
-  const row = await DepartmentBudget.findOne({
-    where: { departmentId, locationId },
-    lock: transaction.LOCK.UPDATE,
-    transaction,
   })
   return row ? toSnapshot(row) : null
 }

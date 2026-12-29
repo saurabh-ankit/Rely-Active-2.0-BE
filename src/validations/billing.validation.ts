@@ -3,9 +3,11 @@ import { BillingMode, PaymentMethod } from '../enums/billing.enum.js'
 
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD')
 const money = z.coerce.number().finite()
+/** IMMEDIATE invoices are only made from a ticket. */
+const periodBillingMode = z.enum([BillingMode.MONTHLY, BillingMode.CUSTOM])
 
 export const invoicePreviewQuerySchema = z.object({
-  billingMode: z.nativeEnum(BillingMode).default(BillingMode.MONTHLY),
+  billingMode: periodBillingMode.default(BillingMode.MONTHLY),
   startDate: day.optional(),
   endDate: day.optional(),
   /** Invoice being edited: preview as if it did not exist yet. */
@@ -53,7 +55,7 @@ const miscellaneousServiceSchema = z.object({
 
 export const saveInvoiceSchema = z
   .object({
-    billingMode: z.nativeEnum(BillingMode),
+    billingMode: periodBillingMode,
     startDate: day.optional(),
     endDate: day.optional(),
     selectedServices: z.array(z.string()).default([]),
