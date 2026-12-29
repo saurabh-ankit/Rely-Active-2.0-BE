@@ -56,6 +56,7 @@ import {
 } from '../../services/crmIntegration.service.js'
 import type { WeekDay } from '../../enums/roster.enum.js'
 import {
+  DEFAULT_PASSWORD,
   currentDesignationIds,
   currentRoleInputs,
   groupUserRoles,
@@ -533,7 +534,7 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
     const fName = firstName || first_name
     const lName = lastName || last_name
     const empCode = employeeCode || employee_code
-    const uName = username ? username.trim() : null
+    let uName = username ? username.trim() : null
     const jCategoryId = jobCategoryId || job_category_id || null
     const mgrId = managerId || manager_id || null
 
@@ -607,6 +608,9 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
           email ? String(email).trim().toLowerCase() : null,
         )
       : null
+    // Outsourced staff do not use the app: no username or password is kept for them.
+    const hasNoLogin = resolvedRoles.length > 0 && resolvedRoles.every((r) => r.outsourced)
+    if (hasNoLogin) uName = null
     const allLocIds = Array.from(new Set(resolvedRoles.flatMap((r) => r.locIds)))
     // Consultant fee follows the Doctor role's job category (Visiting needs a fee).
     const feeJobCatId = feeJobCategoryOf(resolvedRoles)
@@ -683,7 +687,7 @@ export async function createUser(req: AuthenticatedRequest, res: Response): Prom
 
     const normalizedEmail = await normalizeAndEnsureUniqueEmail(email)
 
-    const passwordHash = password ? await bcrypt.hash(password, 10) : await bcrypt.hash('Password@123', 10)
+    const passwordHash = hasNoLogin ? null : await bcrypt.hash(password || DEFAULT_PASSWORD, 10)
     const operatingUserId = (req as AuthenticatedRequest).user?.id || null
 
     let photoUrl: string | null = req.body.photoUrl || req.body.photo_url || null
