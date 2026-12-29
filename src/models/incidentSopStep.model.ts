@@ -1,12 +1,13 @@
 import { DataTypes, Optional } from 'sequelize'
 import sequelize from '../config/db/index.js'
-import { IncidentSopStepKey, IncidentType } from '../enums/incident.enum.js'
+import { IncidentType } from '../enums/incident.enum.js'
 import { BaseAttributes, BaseModel, baseModelColumns } from './base.model.js'
 
-/** A Standard Operating Procedure step definition for an incident type. */
+/** A Standard Operating Procedure step definition for an incident type (managed in Global Settings). */
 export interface IncidentSopStepAttributes extends BaseAttributes {
   incidentType: IncidentType
-  stepKey: IncidentSopStepKey
+  /** Stable key, unique per incident type; generated from the title when the step is added. */
+  stepKey: string
   title: string
   isMandatory: boolean
   sortOrder: number
@@ -23,7 +24,7 @@ export class IncidentSopStep
   implements IncidentSopStepAttributes
 {
   declare incidentType: IncidentType
-  declare stepKey: IncidentSopStepKey
+  declare stepKey: string
   declare title: string
   declare isMandatory: boolean
   declare sortOrder: number
@@ -38,7 +39,7 @@ IncidentSopStep.init(
       allowNull: false,
     },
     stepKey: {
-      type: DataTypes.ENUM(...Object.values(IncidentSopStepKey)),
+      type: DataTypes.STRING(80),
       allowNull: false,
     },
     title: {
