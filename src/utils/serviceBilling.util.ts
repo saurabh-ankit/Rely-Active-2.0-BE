@@ -10,7 +10,8 @@ import {
   CommissionType,
   VendorSettlementStatus,
 } from '../enums/serviceBilling.enum.js'
-import type { ServiceBillingTerms, OutsourcedDetails } from '../models/serviceBilling.model.js'
+import type { ServiceBillingTerms } from '../models/serviceBillingRule.model.js'
+import type { OutsourcedDetails } from '../models/outsourcedVendor.model.js'
 import { TicketStatus } from '../enums/ticket.enum.js'
 import { HttpError } from '../middlewares/error/http-error.js'
 import { roundMoney } from './billing/dates.js'

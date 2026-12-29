@@ -12,7 +12,7 @@ import { HttpError } from '../middlewares/error/http-error.js'
 import {
   Department,
   JobCategory,
-  OutsourcedStaff,
+  OutsourcedVendor,
   PettyCash,
   PettyCashCategory,
   Ticket,
@@ -370,7 +370,7 @@ const assertTicketAt = (ticket: Ticket | null, locationId: string | null): Ticke
 export async function vendorDetails(vendorUserId: string, departmentId: string | null) {
   const [vendor, roles, flowDepartments] = await Promise.all([
     resolveActor(vendorUserId),
-    OutsourcedStaff.findAll({ where: { userId: vendorUserId } }),
+    OutsourcedVendor.findAll({ where: { userId: vendorUserId } }),
     departmentId ? sameFlowDepartmentIds(departmentId) : ([] as string[]),
   ])
   const role =

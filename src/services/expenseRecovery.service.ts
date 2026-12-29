@@ -10,7 +10,7 @@ import {
   Invoice,
   ReceiptAllocation,
 } from '../models/index.js'
-import { ExpenseRecoveryType } from '../models/serviceBilling.model.js'
+import { ExpenseRecoveryType } from '../models/expenseRecoveryEntry.model.js'
 import {
   PETTY_CASH_BALANCE_MODES,
   PettyCashPaymentMode,
