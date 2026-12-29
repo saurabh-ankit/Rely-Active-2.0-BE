@@ -1,3 +1,4 @@
+import bcrypt from 'bcryptjs'
 import { Op, type Transaction } from 'sequelize'
 import {
   Department,
@@ -7,6 +8,7 @@ import {
   Role,
   Shift,
   ShiftAssignment,
+  User,
   UserLocation,
   UserLocationPermission,
 } from '../models/index.js'
@@ -15,7 +17,7 @@ import { RETIRED_ROLE_CODES, retiredRoleMessage } from '../utils/reportingAdmin.
 import { DEPARTMENT_FLOWS, flowOf, isAdminOnlyDepartment } from '../utils/departmentFlow.util.js'
 import { businessClock } from '../utils/roster.util.js'
 import { syncStaffAmenities } from './staffAmenity.service.js'
-import { syncOutsourcedStaff } from './serviceBilling.service.js'
+import { isOutsourcedOnly, syncOutsourcedStaff } from './serviceBilling.service.js'
 import { outsourcedInputSchema, type OutsourcedInput } from '../validations/serviceBilling.validation.js'
 
 /**
@@ -266,6 +268,9 @@ export function readRolesInput(body: Record<string, unknown>): RoleInput[] | und
     }
   })
 }
+
+/** First password of an employee added without one. */
+export const DEFAULT_PASSWORD = 'Password@123'
 
 /* ------------------------------------------------------------------ validation (all roles) */
 
@@ -691,6 +696,7 @@ export async function syncUserRoles(params: {
   transaction: Transaction
 }): Promise<SyncResult> {
   const { userId, roles, companyId, operatingUserId, transaction } = params
+  const hadNoLogin = await isOutsourcedOnly(userId, transaction)
   const existing = await UserLocation.findAll({ where: { userId }, transaction, lock: transaction.LOCK.UPDATE })
   const byKey = new Map(existing.map((r) => [keyOf(r.locId, r.departmentId), r]))
   // Rows are updated in place below.
@@ -809,6 +815,13 @@ export async function syncUserRoles(params: {
     if (departmentId) heldBefore.set(departmentId, [...(heldBefore.get(departmentId) || []), row.locId])
   }
   await syncOutsourcedStaff({ userId, roles, heldBefore, operatingUserId, transaction })
+  // Now also in-house: they log in from here on, with the usual first password when none was set.
+  if (hadNoLogin && !(await isOutsourcedOnly(userId, transaction))) {
+    await User.update(
+      { passwordHash: await bcrypt.hash(DEFAULT_PASSWORD, 10) },
+      { where: { id: userId, passwordHash: null }, transaction },
+    )
+  }
 
   await assertRoleRowsConsistent(userId, transaction)
   return { created, updated, deleted: toDelete.length }

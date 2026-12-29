@@ -11,6 +11,7 @@ import {
   OutsourcedStaff,
   User,
   UserDetail,
+  UserLocation,
 } from '../models/index.js'
 import type { ServiceBillingTerms, OutsourcedDetails } from '../models/serviceBilling.model.js'
 import { TICKET_FLOWS, flowOf } from '../utils/departmentFlow.util.js'
@@ -302,6 +303,15 @@ export async function findOutsourcedPostings(userIds: string[]) {
   return {
     get: (userId: string, departmentId: string | null | undefined) => byKey.get(postingKey(userId, departmentId)),
   }
+}
+
+/** Whether every role of this person is outsourced: they do not use the app, so they have no login. */
+export async function isOutsourcedOnly(userId: string, transaction?: Transaction): Promise<boolean> {
+  const tx = transaction ? { transaction } : {}
+  const outsourced = await OutsourcedStaff.findAll({ where: { userId }, attributes: ['departmentId'], ...tx })
+  if (outsourced.length === 0) return false
+  const roles = await UserLocation.findAll({ where: { userId, isDeleted: false }, attributes: ['departmentId'], ...tx })
+  return roles.length > 0 && roles.every((r) => outsourced.some((o) => o.departmentId === r.departmentId))
 }
 
 export interface OutsourcedRole {
