@@ -20,6 +20,8 @@ import { AmenitySlotBlock } from './amenitySlotBlock.model.js'
 import { StaffAmenityAssignment } from './staffAmenityAssignment.model.js'
 import { AmenityArrivalLog } from './amenityArrivalLog.model.js'
 import { PettyCash } from './pettyCash.model.js'
+import { DepartmentBudget } from './departmentBudget.model.js'
+import { ExpenseApprovalRequest } from './expenseApprovalRequest.model.js'
 import { PettyCashCategory } from './pettyCashCategory.model.js'
 import { PettyCashPoAllocation } from './pettyCashPoAllocation.model.js'
 import { PoPayment } from './poPayment.model.js'
@@ -250,6 +252,11 @@ import {
   type ResidentFluidBalanceCreationAttributes,
 } from './residentFluidBalance.model.js'
 import {
+  ResidentHandoffNote,
+  type ResidentHandoffNoteAttributes,
+  type ResidentHandoffNoteCreationAttributes,
+} from './residentHandoffNote.model.js'
+import {
   ResidentIncident,
   type ResidentIncidentAttributes,
   type ResidentIncidentCreationAttributes,
@@ -473,6 +480,16 @@ ResidentFluidBalance.belongsTo(Resident, { foreignKey: 'residentId', as: 'reside
 Property.hasMany(ResidentFluidBalance, { foreignKey: 'locationId', as: 'residentFluidBalances' })
 ResidentFluidBalance.belongsTo(Property, { foreignKey: 'locationId', as: 'location' })
 ResidentFluidBalance.belongsTo(User, { foreignKey: 'createdBy', as: 'creator' })
+
+// ── Resident Handoff Note associations ──────────────────────────────────────
+Resident.hasMany(ResidentHandoffNote, { foreignKey: 'residentId', as: 'handoffNotes', constraints: false })
+ResidentHandoffNote.belongsTo(Resident, { foreignKey: 'residentId', as: 'resident', constraints: false })
+ResidentHandoffNote.belongsTo(User, { foreignKey: 'authorUserId', as: 'author', constraints: false })
+ResidentHandoffNote.belongsTo(ResidentFamilyMember, {
+  foreignKey: 'familyMemberId',
+  as: 'familyMember',
+  constraints: false,
+})
 
 // ── Resident Incident associations ──────────────────────────────────────────
 Resident.hasMany(ResidentServicePause, { foreignKey: 'residentId', as: 'servicePauses' })
@@ -1467,6 +1484,9 @@ export {
   ResidentFluidBalance,
   type ResidentFluidBalanceAttributes,
   type ResidentFluidBalanceCreationAttributes,
+  ResidentHandoffNote,
+  type ResidentHandoffNoteAttributes,
+  type ResidentHandoffNoteCreationAttributes,
   ResidentInOutLog,
   type ResidentInOutLogAttributes,
   type ResidentInOutLogCreationAttributes,
@@ -1561,6 +1581,19 @@ PettyCash.belongsTo(User, { foreignKey: 'createdBy', as: 'createdByUser', constr
 PettyCash.belongsTo(User, { foreignKey: 'deletedBy', as: 'deletedByUser', constraints: false })
 
 export { PettyCash, PettyCashCategory }
+
+// Department budgets and expense approvals
+Department.hasMany(DepartmentBudget, { foreignKey: 'departmentId', as: 'budgets' })
+DepartmentBudget.belongsTo(Department, { foreignKey: 'departmentId', as: 'department' })
+Property.hasMany(DepartmentBudget, { foreignKey: 'locationId', as: 'departmentBudgets' })
+DepartmentBudget.belongsTo(Property, { foreignKey: 'locationId', as: 'location' })
+ExpenseApprovalRequest.belongsTo(Department, { foreignKey: 'departmentId', as: 'department' })
+ExpenseApprovalRequest.belongsTo(Property, { foreignKey: 'locationId', as: 'location' })
+ExpenseApprovalRequest.belongsTo(User, { foreignKey: 'requestedBy', as: 'requester', constraints: false })
+ExpenseApprovalRequest.belongsTo(User, { foreignKey: 'approverId', as: 'approver', constraints: false })
+ExpenseApprovalRequest.belongsTo(User, { foreignKey: 'decidedBy', as: 'decider', constraints: false })
+
+export { DepartmentBudget, ExpenseApprovalRequest }
 
 // Purchase order payments
 PoPayment.belongsTo(Property, { foreignKey: 'locationId', as: 'location' })
@@ -1683,6 +1716,7 @@ for (const model of [
   ResidentVital,
   ResidentAllergy,
   ResidentFluidBalance,
+  ResidentHandoffNote,
   ResidentIncident,
   ResidentLabReport,
   ResidentDocument,

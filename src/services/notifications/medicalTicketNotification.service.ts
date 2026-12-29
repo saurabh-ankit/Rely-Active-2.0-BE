@@ -155,15 +155,20 @@ export const notifyMedicalTicketRaised = (ctx: TicketContext) =>
   })
 
 export const notifyMedicalTicketAssigned = (
-  ctx: TicketContext & { assigneeName: string; roleLabel: string; previousAssigneeId?: string | null },
+  ctx: TicketContext & {
+    assigneeName: string
+    roleLabel: string
+    previousAssigneeId?: string | null
+    instruction?: string | null
+  },
 ) =>
   safely('assigned', async () => {
-    const { ticket } = ctx
+    const { ticket, instruction } = ctx
     const stamp = ticket.assignedAt?.getTime() ?? Date.now()
     await publish(ctx, {
       eventCode: 'MEDICAL_TICKET_ASSIGNED',
       title: `Medical emergency assigned to you: ${emergencyLabel(ticket)}`,
-      message: `Please attend ${who(ctx)} now (${ticket.ticketNumber}).`,
+      message: `Please attend ${who(ctx)} now (${ticket.ticketNumber}).${instruction ? ` Instruction: ${instruction}` : ''}`,
       recipients: users([ticket.assignedToUserId]),
       severity: NotificationSeverity.CRITICAL,
       dedupeKey: `medical-ticket:${ticket.id}:assigned:${ticket.assignedToUserId}:${stamp}`,
@@ -171,7 +176,7 @@ export const notifyMedicalTicketAssigned = (
     await publish(ctx, {
       eventCode: 'MEDICAL_TICKET_ASSIGNED_RESIDENT',
       title: `${ctx.roleLabel} assigned`,
-      message: `${ctx.assigneeName} is coming to help with your request (${ticket.ticketNumber}).`,
+      message: `${ctx.assigneeName} is coming to help with your request (${ticket.ticketNumber}).${instruction ? ` Note: ${instruction}` : ''}`,
       recipients: household(ticket),
       severity: NotificationSeverity.INFO,
       dedupeKey: `medical-ticket:${ticket.id}:assigned-resident:${stamp}`,

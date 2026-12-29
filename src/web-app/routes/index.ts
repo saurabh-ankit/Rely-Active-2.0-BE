@@ -40,6 +40,7 @@ import amenitySlotRouter from './amenitySlot.routes.js'
 import medicalTicketRouter from './medicalTicket.routes.js'
 import activityCalendarRouter from './activityCalendar.routes.js'
 import pettyCashRouter from './pettyCash.routes.js'
+import expenseApprovalRouter from './expenseApproval.routes.js'
 import vendorPaymentRouter from './vendorPayment.routes.js'
 import taskChecklistRouter from './taskChecklist.routes.js'
 
@@ -108,6 +109,7 @@ apiRouter.use('/location/:locationId/reports', reportRouter)
 
 // Department Budget & Expense: petty cash
 apiRouter.use('/location/:locationId/petty-cash', pettyCashRouter)
+apiRouter.use('/location/:locationId/expense-approvals', expenseApprovalRouter)
 apiRouter.use('/location/:locationId/vendor-payments', vendorPaymentRouter)
 
 // Task checklists: recurring checklists assigned to departments, admins, teams and staff

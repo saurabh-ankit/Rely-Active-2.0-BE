@@ -189,6 +189,13 @@ export const RESOURCE_CATALOG = [
         name: 'Vendor Payments & Expenses',
         description: 'Register of vendor bills and payments, with documents and export',
       },
+      {
+        key: 'EXPENSES.APPROVALS',
+        name: 'Expense approvals',
+        description:
+          "Expenses over a department limit or available budget, held for the approver (the requester's Reports to)",
+        grant: 'admins',
+      },
     ],
   },
   {

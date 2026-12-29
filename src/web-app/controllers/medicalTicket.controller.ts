@@ -111,15 +111,16 @@ export async function getMedicalTicketAssignees(req: Request, res: Response) {
   }
 }
 
-/** POST /:id/assign { assigneeUserId, confirmOffShift? } */
+/** POST /:id/assign { assigneeUserId, confirmOffShift?, instruction? } */
 export async function assignMedicalTicketHandler(req: Request, res: Response) {
   try {
-    const body = req.body as { assigneeUserId: string; confirmOffShift: boolean }
+    const body = req.body as { assigneeUserId: string; confirmOffShift: boolean; instruction?: string | null }
     const ticket = await assignMedicalTicket({
       ticketId: String(req.params.id),
       locId: locationOf(req),
       assigneeUserId: body.assigneeUserId,
       confirmOffShift: !!body.confirmOffShift,
+      instruction: body.instruction ?? null,
       actor: await staffActor(adminIdOf(req)),
     })
     const view = formatMedicalTicket(ticket)

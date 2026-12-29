@@ -38,6 +38,7 @@ export interface MedicalTicketAttributes extends BaseAttributes {
   assignedRole: MedicalTicketAssigneeRole | null
   assignedAt: Date | null
   assignedByUserId: string | null
+  assignmentInstruction: string | null
   acknowledgedAt: Date | null
   workStartedAt: Date | null
   closedAt: Date | null
@@ -67,6 +68,7 @@ export type MedicalTicketCreationAttributes = Optional<
   | 'assignedRole'
   | 'assignedAt'
   | 'assignedByUserId'
+  | 'assignmentInstruction'
   | 'acknowledgedAt'
   | 'workStartedAt'
   | 'closedAt'
@@ -104,6 +106,7 @@ export class MedicalTicket
   declare assignedRole: MedicalTicketAssigneeRole | null
   declare assignedAt: Date | null
   declare assignedByUserId: string | null
+  declare assignmentInstruction: string | null
   declare acknowledgedAt: Date | null
   declare workStartedAt: Date | null
   declare closedAt: Date | null
@@ -146,6 +149,7 @@ MedicalTicket.init(
     assignedRole: { type: DataTypes.ENUM(...Object.values(MedicalTicketAssigneeRole)), allowNull: true },
     assignedAt: { type: DataTypes.DATE, allowNull: true },
     assignedByUserId: { type: DataTypes.UUID, allowNull: true },
+    assignmentInstruction: { type: DataTypes.TEXT, allowNull: true },
     acknowledgedAt: { type: DataTypes.DATE, allowNull: true },
     workStartedAt: { type: DataTypes.DATE, allowNull: true },
     closedAt: { type: DataTypes.DATE, allowNull: true },

@@ -233,6 +233,7 @@ export function formatMedicalTicket(ticket: LoadedTicket) {
     raisedByName: ticket.raisedByName,
     assignee: assigneeOf(ticket),
     assignedAt: iso(ticket.assignedAt),
+    assignmentInstruction: ticket.assignmentInstruction ?? null,
     acknowledgedAt: iso(ticket.acknowledgedAt),
     workStartedAt: iso(ticket.workStartedAt),
     closedAt: iso(ticket.closedAt),
@@ -611,6 +612,7 @@ export async function assignMedicalTicket(input: {
   locId: string
   assigneeUserId: string
   confirmOffShift: boolean
+  instruction?: string | null
   actor: MedicalTicketActor
 }): Promise<LoadedTicket> {
   const current = await MedicalTicket.findByPk(input.ticketId, { attributes: ['id', 'locId', 'unitId'] })
@@ -651,6 +653,7 @@ export async function assignMedicalTicket(input: {
         assignedRole: candidate.role,
         assignedAt: new Date(),
         assignedByUserId: input.actor.userId,
+        assignmentInstruction: input.instruction ?? null,
         acknowledgedAt: null,
         workStartedAt: null,
         status: MedicalTicketStatus.ASSIGNED,
@@ -659,12 +662,15 @@ export async function assignMedicalTicket(input: {
       },
       { transaction },
     )
+    const logComment = `${candidate.roleLabel}: ${candidate.name}${candidate.onShift ? '' : ' (off shift)'}${
+      input.instruction ? `\nInstruction: ${input.instruction}` : ''
+    }`
     await writeLog(
       t,
       previousAssigneeId ? MedicalTicketAction.REASSIGNED : MedicalTicketAction.ASSIGNED,
       input.actor,
       fromStatus,
-      `${candidate.roleLabel}: ${candidate.name}${candidate.onShift ? '' : ' (off shift)'}`,
+      logComment,
       transaction,
     )
   })
@@ -674,6 +680,7 @@ export async function assignMedicalTicket(input: {
     assigneeName: candidate.name,
     roleLabel: candidate.roleLabel,
     previousAssigneeId,
+    instruction: input.instruction ?? null,
   })
   return ticket
 }

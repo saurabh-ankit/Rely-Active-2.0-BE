@@ -69,6 +69,7 @@ function toNotificationItem(row: {
     entityType: string
     entityId: string
     entityLabel?: string | null
+    locationId?: string | null
     title: string
     message: string
     severity: string
@@ -102,6 +103,7 @@ function toNotificationItem(row: {
           entityType: event.entityType,
           entityId: event.entityId,
           entityLabel: event.entityLabel || null,
+          locationId: event.locationId || null,
           title: event.title,
           message: event.message,
           severity: event.severity,
