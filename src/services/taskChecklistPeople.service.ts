@@ -1,6 +1,7 @@
 import { Op } from 'sequelize'
 import { TaskAssignmentTarget } from '../enums/taskChecklist.enum.js'
 import { Designation, Role, User, UserDetail, UserLocation } from '../models/index.js'
+import { SEEDED_SUPER_ADMIN_EMAIL, SEEDED_SUPER_ADMIN_USERNAME, SUPER_ADMIN_ROLE_CODE } from './superAdmin.service.js'
 
 /**
  * Who a task checklist reaches: the people behind an assignment, a person's department(s), their
@@ -159,6 +160,29 @@ export async function departmentAdminIds(locId: string, departmentId: string): P
     include: [activeUser, { model: Role, as: 'role', attributes: [], where: { code: 'ADMIN' }, required: true }],
   })
   return [...new Set(rows.map((r) => r.userId))]
+}
+
+/** Active Super Admins: who approves when there is no reporting or department admin to. */
+export async function superAdminIds(): Promise<string[]> {
+  const [posted, seeded] = await Promise.all([
+    UserLocation.findAll({
+      where: { isActive: true, isDeleted: false },
+      attributes: ['userId'],
+      include: [
+        activeUser,
+        { model: Role, as: 'role', attributes: [], where: { code: SUPER_ADMIN_ROLE_CODE }, required: true },
+      ],
+    }),
+    User.findAll({
+      where: {
+        isActive: true,
+        isDeleted: false,
+        [Op.or]: [{ username: SEEDED_SUPER_ADMIN_USERNAME }, { email: SEEDED_SUPER_ADMIN_EMAIL }],
+      },
+      attributes: ['id'],
+    }),
+  ])
+  return [...new Set([...posted.map((r) => r.userId), ...seeded.map((u) => u.id)])]
 }
 
 /** Is this person one of the people the assignment reaches? Cheaper than resolving the whole group. */

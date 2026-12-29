@@ -3,6 +3,7 @@ import sequelize from '../config/db/index.js'
 import { TaskItemStatus } from '../enums/taskChecklist.enum.js'
 import { BaseAttributes, BaseModel, baseModelColumns } from './base.model.js'
 
+import type { User } from './user.model.js'
 import type { TaskChecklistItem } from './taskChecklistItem.model.js'
 import type { TaskOccurrence } from './taskOccurrence.model.js'
 
@@ -29,6 +30,10 @@ export interface TaskOccurrenceItemAttributes extends BaseAttributes {
   attachments?: TaskItemAttachments | null
   completedAt?: Date | null
   completedBy?: string | null
+  approvalStatus?: 'PENDING' | 'APPROVED' | 'REJECTED' | null
+  reviewedBy?: string | null
+  reviewedAt?: Date | null
+  rejectionReason?: string | null
 }
 
 export type TaskOccurrenceItemCreationAttributes = Optional<
@@ -40,6 +45,10 @@ export type TaskOccurrenceItemCreationAttributes = Optional<
   | 'attachments'
   | 'completedAt'
   | 'completedBy'
+  | 'approvalStatus'
+  | 'reviewedBy'
+  | 'reviewedAt'
+  | 'rejectionReason'
   | 'createdBy'
   | 'updatedBy'
   | 'createdAt'
@@ -58,9 +67,15 @@ export class TaskOccurrenceItem
   declare attachments: TaskItemAttachments | null
   declare completedAt: Date | null
   declare completedBy: string | null
+  declare approvalStatus: 'PENDING' | 'APPROVED' | 'REJECTED' | null
+  declare reviewedBy: string | null
+  declare reviewedAt: Date | null
+  declare rejectionReason: string | null
 
   declare occurrence?: TaskOccurrence
   declare checklistItem?: TaskChecklistItem
+  declare completedByUser?: User | null
+  declare reviewedByUser?: User | null
 }
 
 TaskOccurrenceItem.init(
@@ -78,6 +93,10 @@ TaskOccurrenceItem.init(
     attachments: { type: DataTypes.JSON, allowNull: true },
     completedAt: { type: DataTypes.DATE, allowNull: true },
     completedBy: { type: DataTypes.UUID, allowNull: true },
+    approvalStatus: { type: DataTypes.ENUM('PENDING', 'APPROVED', 'REJECTED'), allowNull: true },
+    reviewedBy: { type: DataTypes.UUID, allowNull: true },
+    reviewedAt: { type: DataTypes.DATE, allowNull: true },
+    rejectionReason: { type: DataTypes.TEXT, allowNull: true },
   },
   { sequelize, tableName: 'task_occurrence_items', timestamps: true },
 )

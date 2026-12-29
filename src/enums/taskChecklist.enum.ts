@@ -44,6 +44,8 @@ export enum TaskOccurrenceStatus {
   /** Its window closed without completion; locked. */
   MISSED = 'MISSED',
   CANCELLED = 'CANCELLED',
+  /** Everything is done; the reporting admin has not approved it all yet. */
+  AWAITING_APPROVAL = 'AWAITING_APPROVAL',
 }
 
 /** Statuses that still count as open work. */
@@ -51,6 +53,7 @@ export const OPEN_OCCURRENCE_STATUSES = [
   TaskOccurrenceStatus.PENDING,
   TaskOccurrenceStatus.IN_PROGRESS,
   TaskOccurrenceStatus.OVERDUE,
+  TaskOccurrenceStatus.AWAITING_APPROVAL,
 ] as const
 
 export enum TaskItemStatus {
@@ -71,4 +74,7 @@ export enum TaskOccurrenceLogAction {
   CANCELLED = 'CANCELLED',
   HANDED_OFF = 'HANDED_OFF',
   HANDOFF_REVOKED = 'HANDOFF_REVOKED',
+  SUBMITTED = 'SUBMITTED',
+  APPROVED = 'APPROVED',
+  REJECTED = 'REJECTED',
 }

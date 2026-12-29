@@ -1733,6 +1733,8 @@ TaskOccurrence.belongsTo(User, { foreignKey: 'completedBy', as: 'completedByUser
 TaskOccurrence.hasMany(TaskOccurrenceItem, { foreignKey: 'occurrenceId', as: 'items' })
 TaskOccurrenceItem.belongsTo(TaskOccurrence, { foreignKey: 'occurrenceId', as: 'occurrence' })
 TaskOccurrenceItem.belongsTo(TaskChecklistItem, { foreignKey: 'checklistItemId', as: 'checklistItem' })
+TaskOccurrenceItem.belongsTo(User, { foreignKey: 'completedBy', as: 'completedByUser', constraints: false })
+TaskOccurrenceItem.belongsTo(User, { foreignKey: 'reviewedBy', as: 'reviewedByUser', constraints: false })
 TaskChecklistItem.hasMany(TaskOccurrenceItem, { foreignKey: 'checklistItemId', as: 'occurrenceItems' })
 
 TaskOccurrence.hasMany(TaskOccurrenceLog, { foreignKey: 'occurrenceId', as: 'logs' })

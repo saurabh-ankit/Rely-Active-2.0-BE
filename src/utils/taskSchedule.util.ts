@@ -167,6 +167,49 @@ export function occurrencesForDay(schedule: ChecklistSchedule, ymd: string): Pla
   }
 }
 
+/**
+ * The occurrences due on `dueYmd` that open after `todayYmd`, so have not been generated yet. A task
+ * with a window of several days opens before the day it is due, so every such opening day is checked.
+ */
+export function upcomingDueOn(schedule: ChecklistSchedule, dueYmd: string, todayYmd: string): PlannedOccurrence[] {
+  const dayStart = localToUtc(dueYmd, '00:00').getTime()
+  const dayEnd = localToUtc(addDays(dueYmd, 1), '00:00').getTime()
+  const planned: PlannedOccurrence[] = []
+  // 366 is the longest window a schedule can have
+  for (let back = 0; back < 366; back += 1) {
+    const opens = addDays(dueYmd, -back)
+    if (opens <= todayYmd) break
+    planned.push(
+      ...occurrencesForDay(schedule, opens).filter((p) => p.dueAt.getTime() >= dayStart && p.dueAt.getTime() < dayEnd),
+    )
+  }
+  return planned
+}
+
+/**
+ * The occurrences not generated yet (they open after `todayYmd`) that run on some day of `from`..`to`:
+ * opened on or before `to` and due on or after `from`. Either end may be left open.
+ */
+export function upcomingRunning(
+  schedule: ChecklistSchedule,
+  range: { from?: string | undefined; to?: string | undefined },
+  todayYmd: string,
+): PlannedOccurrence[] {
+  const { from, to } = range
+  const latest = (a: string, b: string) => (a > b ? a : b)
+  let opens = latest(addDays(todayYmd, 1), schedule.startDate)
+  // 366 is the longest window a schedule can have, and no schedule repeats less often than yearly
+  if (from) opens = latest(opens, addDays(from, -365))
+  const last = to ?? addDays(latest(opens, from ?? opens), 366)
+  const fromTime = from ? localToUtc(from, '00:00').getTime() : 0
+
+  const planned: PlannedOccurrence[] = []
+  for (; opens <= last; opens = addDays(opens, 1)) {
+    planned.push(...occurrencesForDay(schedule, opens).filter((p) => p.dueAt.getTime() >= fromTime))
+  }
+  return planned
+}
+
 /** A problem with a schedule's settings, or null when they are usable. */
 export function validateSchedule(
   type: TaskScheduleType | `${TaskScheduleType}`,
@@ -192,6 +235,10 @@ export function validateSchedule(
   }
   if (c.month !== undefined && (!Number.isInteger(c.month) || c.month < 1 || c.month > 12)) {
     return 'Month must be 1 to 12'
+  }
+  const oneDay = (c.windowDays ?? DEFAULT_WINDOW_DAYS[type as TaskScheduleType]) === 1
+  if (type !== TaskScheduleType.MULTIPLE_DAILY && oneDay && c.time && c.dueTime && c.dueTime <= c.time) {
+    return 'Due time must be after the opening time'
   }
   if (c.windowDays !== undefined && (!Number.isInteger(c.windowDays) || c.windowDays < 1 || c.windowDays > 366)) {
     return 'Days to complete must be 1 to 366'

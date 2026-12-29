@@ -24,7 +24,7 @@ import {
 import { NotificationActorType } from '../enums/notification.enum.js'
 import { getPermissionSet } from './permission.service.js'
 import { notifyTaskAssigned } from './notifications/taskChecklistNotification.service.js'
-import { generateOccurrences } from './taskOccurrence.service.js'
+import { generateOccurrences, settleOccurrence } from './taskOccurrence.service.js'
 import {
   isAssignmentMember,
   resolveAssigneeIds,
@@ -38,7 +38,15 @@ import type {
   UpdateChecklistInput,
 } from '../validations/taskChecklist.validation.js'
 import { todayYmdLocal } from '../utils/roster.util.js'
-import { addDays, localToUtc } from '../utils/taskSchedule.util.js'
+import { addDays, localToUtc, occurrencesForDay, upcomingRunning } from '../utils/taskSchedule.util.js'
+import { sqlUtc } from './dashboardQuery.service.js'
+import {
+  departmentsOf,
+  inDepartments,
+  nameDepartments,
+  sharesDepartment,
+  type Departmental,
+} from './taskChecklistDepartments.js'
 
 export const CHECKLISTS_RESOURCE = 'TASK_CHECKLIST.CHECKLISTS' as const
 
@@ -73,27 +81,37 @@ export async function getTaskScope(actor: TaskActor): Promise<{
   return { all: false, departments: rows.map((d) => ({ id: d.id, name: d.name })) }
 }
 
-const canSee = (actor: TaskActor, checklist: { departmentId: string | null }): boolean =>
-  actor.seeAll || (!!checklist.departmentId && actor.departmentIds.includes(checklist.departmentId))
+const canSee = (actor: TaskActor, checklist: Departmental): boolean =>
+  actor.seeAll || sharesDepartment(checklist, actor.departmentIds)
+
+/** The departments a request names: the list, else the single one; undefined when it names neither. */
+const requestedDepartments = (input: {
+  departmentId?: string | null | undefined
+  departmentIds?: string[] | undefined
+}): string[] | undefined => {
+  if (input.departmentIds) return [...new Set(input.departmentIds)]
+  if (input.departmentId === undefined) return undefined
+  return input.departmentId ? [input.departmentId] : []
+}
 
 /** A non-Super-Admin may only manage checklists of their own departments. */
-function assertCanManage(actor: TaskActor, checklist: { departmentId: string | null }): void {
+function assertCanManage(actor: TaskActor, checklist: Departmental): void {
   if (!canSee(actor, checklist)) throw new HttpError(403, 'You can only manage checklists of your own department')
 }
 
-/** A department admin's checklists, and everyone they are given to, stay inside their department. */
+/** What a department admin assigns stays inside their own departments among the checklist's. */
 async function assertAssignmentsInDepartment(
   inputs: AssignmentInput[],
-  departmentId: string,
+  departmentIds: string[],
   locationId: string,
 ): Promise<void> {
   for (const a of inputs) {
     const inside =
       a.targetType === TaskAssignmentTarget.DEPARTMENT
-        ? a.departmentId === departmentId
+        ? departmentIds.includes(a.departmentId)
         : (
             await userDepartmentIds(a.targetType === TaskAssignmentTarget.TEAM ? a.managerUserId : a.userId, locationId)
-          ).includes(departmentId)
+          ).some((id) => departmentIds.includes(id))
     if (!inside) throw new HttpError(403, 'You can only assign to people of your own department')
   }
 }
@@ -138,8 +156,8 @@ export interface ListChecklistsQuery {
   status?: string | undefined
   scheduleType?: string | undefined
   taskStatus?: string | undefined
-  createdFrom?: string | undefined
-  createdTo?: string | undefined
+  taskFrom?: string | undefined
+  taskTo?: string | undefined
   departmentId?: string | undefined
   search?: string | undefined
 }
@@ -150,28 +168,26 @@ export async function listChecklists(locationId: string, actor: TaskActor, query
     isDeleted: false,
     ...(query.status ? { status: query.status } : {}),
     ...(query.scheduleType ? { scheduleType: query.scheduleType } : {}),
-    ...(query.departmentId ? { departmentId: query.departmentId } : {}),
     ...(query.search ? { title: { [Op.like]: `%${query.search}%` } } : {}),
-    ...(query.createdFrom || query.createdTo
-      ? {
-          createdAt: {
-            ...(query.createdFrom ? { [Op.gte]: localToUtc(query.createdFrom, '00:00') } : {}),
-            ...(query.createdTo ? { [Op.lt]: localToUtc(addDays(query.createdTo, 1), '00:00') } : {}),
-          },
-        }
-      : {}),
-    ...(actor.seeAll ? {} : { departmentId: { [Op.in]: actor.departmentIds } }),
   }
-  let finalWhere: WhereOptions = where
+  const range = query.taskFrom || query.taskTo ? { from: query.taskFrom, to: query.taskTo } : undefined
+  const narrow: WhereOptions[] = [where]
+  if (query.departmentId) narrow.push(inDepartments('TaskChecklist', [query.departmentId]))
+  if (!actor.seeAll) narrow.push(inDepartments('TaskChecklist', actor.departmentIds))
+  if (range) narrow.push({ id: { [Op.in]: await checklistsRunningIn(where, range) } })
   if (query.taskStatus) {
     // The status of the latest task is worked out from the tasks, so find the matching checklists first
-    const candidates = await TaskChecklist.findAll({ where, attributes: ['id'] })
-    const progress = await progressOf(candidates.map((c) => c.id))
+    const candidates = await TaskChecklist.findAll({ where: { [Op.and]: narrow }, attributes: ['id'] })
+    const progress = await progressOf(
+      candidates.map((c) => c.id),
+      range,
+    )
     const matching = candidates
       .filter((c) => (progress.get(c.id)?.latest?.status ?? 'NONE') === query.taskStatus)
       .map((c) => c.id)
-    finalWhere = { [Op.and]: [where, { id: { [Op.in]: matching } }] }
+    narrow.push({ id: { [Op.in]: matching } })
   }
+  const finalWhere: WhereOptions = { [Op.and]: narrow }
   const { rows, count } = await TaskChecklist.findAndCountAll({
     where: finalWhere,
     include: checklistInclude,
@@ -183,14 +199,19 @@ export async function listChecklists(locationId: string, actor: TaskActor, query
     limit: query.limit,
     offset: (query.page - 1) * query.limit,
   })
-  const progress = await progressOf(rows.map((r) => r.id))
+  await nameDepartments(rows)
+  const ids = rows.map((r) => r.id)
+  const progress = await progressOf(ids)
+  // The totals cover the whole run; "latest" follows the chosen days
+  const inRange = range ? await progressOf(ids, range) : progress
   return {
     items: rows.map((row) => {
       const p = progress.get(row.id) ?? null
       // The list already holds the numbers, so no extra query: done = a one-time checklist with nothing left open
       const completed =
         row.scheduleType === TaskScheduleType.ONCE && !!p && p.completed > 0 && p.open === 0 && p.overdue === 0
-      return { ...row.toJSON(), progress: p, completed }
+      const latest = inRange.get(row.id)?.latest ?? null
+      return { ...row.toJSON(), progress: p && { ...p, latest }, completed }
     }),
     pagination: { page: query.page, limit: query.limit, total: count, totalPages: Math.ceil(count / query.limit) },
   }
@@ -229,16 +250,81 @@ export interface ChecklistProgress {
   } | null
 }
 
-async function progressOf(checklistIds: string[]): Promise<Map<string, ChecklistProgress>> {
+type DayRange = { from?: string | undefined; to?: string | undefined }
+
+/** The bounds of a task running on a day of the range: opened before `end`, due from `start`. */
+const rangeBounds = ({ from, to }: DayRange) => ({
+  start: from ? localToUtc(from, '00:00') : null,
+  end: to ? localToUtc(addDays(to, 1), '00:00') : null,
+})
+
+/**
+ * Checklists with a task running on a day of the range: one that was generated, or one an active
+ * checklist will generate on a later day.
+ */
+async function checklistsRunningIn(where: WhereOptions, range: DayRange): Promise<string[]> {
+  const candidates = await TaskChecklist.findAll({
+    where,
+    include: [
+      {
+        model: TaskChecklistItem,
+        as: 'items',
+        attributes: ['id'],
+        where: { isDeleted: false, isActive: true },
+        required: false,
+      },
+      {
+        model: TaskChecklistAssignment,
+        as: 'assignments',
+        attributes: ['id'],
+        where: { isDeleted: false, isActive: true },
+        required: false,
+      },
+    ],
+  })
+  if (candidates.length === 0) return []
+
+  const { start, end } = rangeBounds(range)
+  const generated = await TaskOccurrence.findAll({
+    where: {
+      checklistId: { [Op.in]: candidates.map((c) => c.id) },
+      status: { [Op.ne]: TaskOccurrenceStatus.CANCELLED },
+      ...(start ? { dueAt: { [Op.gte]: start } } : {}),
+      ...(end ? { scheduledFor: { [Op.lt]: end } } : {}),
+    },
+    attributes: ['checklistId'],
+    group: ['checklistId'],
+  })
+  const ids = new Set(generated.map((o) => o.checklistId))
+
+  const today = todayYmdLocal()
+  for (const c of candidates) {
+    const willGenerate =
+      c.status === TaskChecklistStatus.ACTIVE && c.isActive && !!c.items?.length && !!c.assignments?.length
+    if (willGenerate && upcomingRunning(c, range, today).length > 0) ids.add(c.id)
+  }
+  return [...ids]
+}
+
+/** `range` limits `latest` to the tasks running on those days. */
+async function progressOf(checklistIds: string[], range?: DayRange): Promise<Map<string, ChecklistProgress>> {
   const result = new Map<string, ChecklistProgress>()
   if (checklistIds.length === 0) return result
-  const replacements = { ids: checklistIds, now: new Date() }
+  const { start, end } = rangeBounds(range ?? {})
+  const replacements = {
+    ids: checklistIds,
+    now: sqlUtc(new Date()),
+    start: start && sqlUtc(start),
+    end: end && sqlUtc(end),
+  }
   const opened = `o.checklistId IN (:ids) AND o.status <> 'CANCELLED' AND o.scheduledFor <= :now`
+  const within = (t: string) =>
+    `${start ? ` AND ${t}.dueAt >= :start` : ''}${end ? ` AND ${t}.scheduledFor < :end` : ''}`
   const [totals, latestRows] = await Promise.all([
     sequelize.query<Record<string, string | number>>(
       `SELECT o.checklistId, COUNT(*) AS total,
          SUM(o.status = 'COMPLETED') AS completed, SUM(o.status = 'MISSED') AS missed,
-         SUM(o.status = 'OVERDUE') AS overdue, SUM(o.status IN ('PENDING', 'IN_PROGRESS')) AS open
+         SUM(o.status = 'OVERDUE') AS overdue, SUM(o.status IN ('PENDING', 'IN_PROGRESS', 'AWAITING_APPROVAL')) AS open
        FROM task_occurrences o WHERE ${opened} GROUP BY o.checklistId`,
       { replacements, type: QueryTypes.SELECT },
     ),
@@ -252,9 +338,9 @@ async function progressOf(checklistIds: string[]): Promise<Map<string, Checklist
     }>(
       `SELECT o.checklistId, o.status, o.scheduledFor, o.dueAt, o.completedAt
        FROM task_occurrences o
-       WHERE ${opened} AND o.scheduledFor = (
+       WHERE ${opened}${within('o')} AND o.scheduledFor = (
          SELECT MAX(x.scheduledFor) FROM task_occurrences x
-         WHERE x.checklistId = o.checklistId AND x.status <> 'CANCELLED' AND x.scheduledFor <= :now)`,
+         WHERE x.checklistId = o.checklistId AND x.status <> 'CANCELLED' AND x.scheduledFor <= :now${within('x')})`,
       { replacements, type: QueryTypes.SELECT },
     ),
   ])
@@ -278,13 +364,15 @@ async function progressOf(checklistIds: string[]): Promise<Map<string, Checklist
     const status =
       completed.length === group.length
         ? TaskOccurrenceStatus.COMPLETED
-        : has(TaskOccurrenceStatus.OVERDUE)
-          ? TaskOccurrenceStatus.OVERDUE
-          : has(TaskOccurrenceStatus.IN_PROGRESS)
-            ? TaskOccurrenceStatus.IN_PROGRESS
-            : has(TaskOccurrenceStatus.PENDING)
-              ? TaskOccurrenceStatus.PENDING
-              : TaskOccurrenceStatus.MISSED
+        : has(TaskOccurrenceStatus.AWAITING_APPROVAL)
+          ? TaskOccurrenceStatus.AWAITING_APPROVAL
+          : has(TaskOccurrenceStatus.OVERDUE)
+            ? TaskOccurrenceStatus.OVERDUE
+            : has(TaskOccurrenceStatus.IN_PROGRESS)
+              ? TaskOccurrenceStatus.IN_PROGRESS
+              : has(TaskOccurrenceStatus.PENDING)
+                ? TaskOccurrenceStatus.PENDING
+                : TaskOccurrenceStatus.MISSED
     const finishedAt = completed.map((g) => g.completedAt?.getTime() ?? 0)
     entry.latest = {
       status,
@@ -306,6 +394,7 @@ async function loadChecklist(locationId: string, id: string, transaction?: Trans
     ...(transaction ? { transaction } : {}),
   })
   if (!checklist) throw new HttpError(404, 'Checklist not found')
+  await nameDepartments([checklist])
   return checklist
 }
 
@@ -372,6 +461,25 @@ const itemValues = (item: ChecklistItemInput, index: number, userId: string) => 
 
 // ── Create ────────────────────────────────────────────────────────────────────
 
+/** What makes two assignments the same: a person counts once, whether picked as admin or staff. */
+const assignmentKey = (a: { departmentId?: string | null; userId?: string | null; managerUserId?: string | null }) =>
+  a.departmentId ? `d:${a.departmentId}` : a.managerUserId ? `t:${a.managerUserId}` : `u:${a.userId}`
+
+const uniqueAssignments = (inputs: AssignmentInput[]) => [
+  ...new Map(inputs.map((a) => [assignmentKey(a as Parameters<typeof assignmentKey>[0]), a])).values(),
+]
+
+/** A new checklist cannot start in the past, and a one-time one must still be possible. */
+function assertCanStillRun(input: CreateChecklistInput): void {
+  const today = todayYmdLocal()
+  if (input.startDate < today) throw new HttpError(400, 'Start date cannot be in the past')
+  if (input.scheduleType !== TaskScheduleType.ONCE || input.startDate !== today) return
+  const planned = occurrencesForDay(input, today)
+  if (planned.every((p) => p.dueAt.getTime() <= Date.now())) {
+    throw new HttpError(400, 'The due time has already passed today')
+  }
+}
+
 /** Creates the checklist at each chosen property (one checklist per property). */
 export async function createChecklists(
   input: CreateChecklistInput,
@@ -379,14 +487,17 @@ export async function createChecklists(
   actor: TaskActor,
 ): Promise<TaskChecklist[]> {
   const userId = actor.userId
+  assertCanStillRun(input)
+  const assignments = uniqueAssignments(input.assignments)
+  const departmentIds = requestedDepartments(input) ?? []
   if (!actor.seeAll) {
-    if (!input.departmentId || !actor.departmentIds.includes(input.departmentId)) {
+    if (!departmentIds.length || !departmentIds.every((id) => actor.departmentIds.includes(id))) {
       throw new HttpError(403, 'You can only create checklists for your own department')
     }
     if (input.locationIds?.some((id) => id !== defaultLocationId)) {
       throw new HttpError(403, 'Only a Super Admin can create a checklist at other properties')
     }
-    await assertAssignmentsInDepartment(input.assignments, input.departmentId, defaultLocationId)
+    await assertAssignmentsInDepartment(input.assignments, departmentIds, defaultLocationId)
   }
   const locationIds = [...new Set(input.locationIds ?? [defaultLocationId])]
   const properties = await Property.findAll({
@@ -394,7 +505,7 @@ export async function createChecklists(
     attributes: ['id', 'property_name'],
   })
   if (properties.length !== locationIds.length) throw new HttpError(400, 'One of the selected properties was not found')
-  if (input.departmentId) await assertDepartment(input.departmentId)
+  for (const id of departmentIds) await assertDepartment(id)
   for (const property of properties) await assertAssignmentsFit(input.assignments, property.id, property.property_name)
 
   const created: TaskChecklist[] = []
@@ -403,7 +514,8 @@ export async function createChecklists(
       const row = await TaskChecklist.create(
         {
           locationId,
-          departmentId: input.departmentId ?? null,
+          departmentId: departmentIds[0] ?? null,
+          departmentIds,
           title: input.title,
           description: input.description ?? null,
           scheduleType: input.scheduleType,
@@ -426,7 +538,7 @@ export async function createChecklists(
         { transaction },
       )
       await TaskChecklistAssignment.bulkCreate(
-        input.assignments.map((a) => assignmentRow(row.id, a, userId)),
+        assignments.map((a) => assignmentRow(row.id, a, userId)),
         { transaction },
       )
       return row
@@ -491,7 +603,11 @@ async function syncItems(checklistId: string, items: ChecklistItemInput[], userI
  * added to them, and an item that was removed is taken off unless someone has already worked on it. Finished,
  * missed and cancelled tasks keep the items they had, so history does not change.
  */
-export async function syncOpenOccurrenceItems(checklistId: string, transaction?: Transaction): Promise<void> {
+export async function syncOpenOccurrenceItems(
+  checklistId: string,
+  userId: string,
+  transaction?: Transaction,
+): Promise<void> {
   const current = await TaskChecklistItem.findAll({
     where: { checklistId, isDeleted: false, isActive: true },
     attributes: ['id'],
@@ -500,7 +616,7 @@ export async function syncOpenOccurrenceItems(checklistId: string, transaction?:
   const wanted = new Set(current.map((item) => item.id))
   const open = await TaskOccurrence.findAll({
     where: { checklistId, status: { [Op.in]: [...OPEN_OCCURRENCE_STATUSES] } },
-    attributes: ['id'],
+    attributes: ['id', 'dueAt', 'updatedBy'],
     include: [{ model: TaskOccurrenceItem, as: 'items', required: false }],
     ...(transaction ? { transaction } : {}),
   })
@@ -513,6 +629,17 @@ export async function syncOpenOccurrenceItems(checklistId: string, transaction?:
         missing.map((checklistItemId) => ({ occurrenceId: occurrence.id, checklistItemId })),
         { ...(transaction ? { transaction } : {}) },
       )
+      // There is something left to do again
+      await TaskOccurrence.update(
+        {
+          status:
+            occurrence.dueAt.getTime() < Date.now() ? TaskOccurrenceStatus.OVERDUE : TaskOccurrenceStatus.IN_PROGRESS,
+        },
+        {
+          where: { id: occurrence.id, status: TaskOccurrenceStatus.AWAITING_APPROVAL },
+          ...(transaction ? { transaction } : {}),
+        },
+      )
     }
     const untouchedRemoved = rows
       .filter((row) => !wanted.has(row.checklistItemId))
@@ -523,6 +650,8 @@ export async function syncOpenOccurrenceItems(checklistId: string, transaction?:
         where: { id: { [Op.in]: untouchedRemoved.map((row) => row.id) } },
         ...(transaction ? { transaction } : {}),
       })
+      // What is left may all be done already
+      await settleOccurrence(occurrence.id, userId, transaction)
     }
   }
 }
@@ -536,10 +665,27 @@ export async function updateChecklist(
   const checklist = await loadChecklist(locationId, id)
   assertCanManage(actor, checklist)
   await assertNotCompleted(checklist)
-  if (!actor.seeAll && input.departmentId !== undefined && !actor.departmentIds.includes(input.departmentId ?? '')) {
-    throw new HttpError(403, 'You can only keep a checklist in your own department')
+  const current = departmentsOf(checklist)
+  const requested = requestedDepartments(input)
+  // The first department stays the first for as long as it is still chosen
+  const departmentIds = requested && [
+    ...current.filter((d) => requested.includes(d)),
+    ...requested.filter((d) => !current.includes(d)),
+  ]
+  if (departmentIds && !actor.seeAll) {
+    // A department admin adds and removes only their own departments, and keeps at least one
+    const changed = [
+      ...current.filter((d) => !departmentIds.includes(d)),
+      ...departmentIds.filter((d) => !current.includes(d)),
+    ]
+    if (
+      !changed.every((d) => actor.departmentIds.includes(d)) ||
+      !departmentIds.some((d) => actor.departmentIds.includes(d))
+    ) {
+      throw new HttpError(403, 'You can only add or remove your own department')
+    }
   }
-  if (input.departmentId) await assertDepartment(input.departmentId)
+  for (const d of departmentIds ?? []) await assertDepartment(d)
 
   const startDate = input.startDate ?? checklist.startDate
   const endDate = input.endDate === undefined ? checklist.endDate : input.endDate
@@ -550,7 +696,7 @@ export async function updateChecklist(
       {
         ...(input.title !== undefined ? { title: input.title } : {}),
         ...(input.description !== undefined ? { description: input.description } : {}),
-        ...(input.departmentId !== undefined ? { departmentId: input.departmentId } : {}),
+        ...(departmentIds ? { departmentId: departmentIds[0] ?? null, departmentIds } : {}),
         ...(input.scheduleType !== undefined ? { scheduleType: input.scheduleType } : {}),
         ...(input.scheduleConfig !== undefined ? { scheduleConfig: input.scheduleConfig } : {}),
         startDate,
@@ -562,14 +708,14 @@ export async function updateChecklist(
     )
     if (input.items) {
       await syncItems(checklist.id, input.items, actor.userId, transaction)
-      await syncOpenOccurrenceItems(checklist.id, transaction)
+      await syncOpenOccurrenceItems(checklist.id, actor.userId, transaction)
     }
     // A task keeps a snapshot of the department it was generated under, so reports survive reorganisation. When the
     // checklist is moved to another department, its still-open tasks (and any that never had a department) follow it;
     // finished tasks keep the department they were done under.
-    if (input.departmentId !== undefined) {
+    if (departmentIds) {
       await TaskOccurrence.update(
-        { departmentId: input.departmentId, updatedBy: actor.userId },
+        { departmentId: departmentIds[0] ?? null, departmentIds, updatedBy: actor.userId },
         {
           where: {
             checklistId: checklist.id,
@@ -732,7 +878,11 @@ export async function addAssignments(
 
   let parentAssignmentId: string | null = null
   if (!actor.seeAll) {
-    await assertAssignmentsInDepartment(inputs, checklist.departmentId!, locationId)
+    await assertAssignmentsInDepartment(
+      inputs,
+      departmentsOf(checklist).filter((d) => actor.departmentIds.includes(d)),
+      locationId,
+    )
     // Remember which assignment made this checklist theirs
     for (const parent of checklist.assignments ?? []) {
       if (await isAssignmentMember(parent, actor.userId, locationId)) {
@@ -742,8 +892,11 @@ export async function addAssignments(
     }
   }
 
+  const taken = new Set((checklist.assignments ?? []).map(assignmentKey))
   await TaskChecklistAssignment.bulkCreate(
-    inputs.map((a) => assignmentRow(checklist.id, a, actor.userId, parentAssignmentId)),
+    uniqueAssignments(inputs)
+      .filter((a) => !taken.has(assignmentKey(a as Parameters<typeof assignmentKey>[0])))
+      .map((a) => assignmentRow(checklist.id, a, actor.userId, parentAssignmentId)),
   )
   await afterChecklistChange(await loadChecklist(locationId, checklistId), actor.userId)
   return loadChecklist(locationId, checklistId)
@@ -763,6 +916,23 @@ export async function removeAssignment(locationId: string, assignmentId: string,
     throw new HttpError(403, 'You can only remove assignments you made')
   }
   await assignment.update({ isDeleted: true, isActive: false, updatedBy: actor.userId })
+  // The shared tasks stay with whoever else is on the checklist
+  const remaining = await TaskChecklistAssignment.findOne({
+    where: { checklistId: assignment.checklistId, isDeleted: false, isActive: true },
+    order: [['createdAt', 'ASC']],
+  })
+  if (remaining) {
+    await TaskOccurrence.update(
+      { assignmentId: remaining.id },
+      {
+        where: {
+          assignmentId: assignment.id,
+          assigneeUserId: null,
+          status: { [Op.in]: [...OPEN_OCCURRENCE_STATUSES] },
+        },
+      },
+    )
+  }
   await cancelOpenOccurrences(
     { checklistId: assignment.checklistId, assignmentId: assignment.id },
     actor.userId,

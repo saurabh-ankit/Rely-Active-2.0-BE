@@ -107,6 +107,8 @@ const checklistFields = {
   title: z.string().trim().min(1, 'Title is required').max(200, 'Title cannot exceed 200 characters'),
   description: optionalText(5000, 'Description'),
   departmentId: z.union([uuid('department'), z.null()]).optional(),
+  /** The departments it belongs to (replaces `departmentId` when given). */
+  departmentIds: z.array(uuid('department')).max(50).optional(),
   scheduleType: z.enum(TaskScheduleType),
   scheduleConfig: scheduleConfigSchema.default({}),
   startDate: ymd('Start date'),
@@ -178,12 +180,14 @@ export const listChecklistsQuerySchema = z.object({
   status: z.enum(CHECKLIST_STATUSES).optional(),
   scheduleType: z.enum(TaskScheduleType).optional(),
   /** How the checklist's latest task stands; NONE = no task has opened yet. */
-  taskStatus: z.enum(['PENDING', 'IN_PROGRESS', 'OVERDUE', 'COMPLETED', 'MISSED', 'NONE']).optional(),
+  taskStatus: z
+    .enum(['PENDING', 'IN_PROGRESS', 'AWAITING_APPROVAL', 'OVERDUE', 'COMPLETED', 'MISSED', 'NONE'])
+    .optional(),
   departmentId: uuid('department').optional(),
   search: z.string().trim().max(100).optional(),
-  /** Created on or after / on or before this day (IST). */
-  createdFrom: ymd('Created from').optional(),
-  createdTo: ymd('Created to').optional(),
+  /** Only checklists with a task running on a day of this range (IST). */
+  taskFrom: ymd('Task from').optional(),
+  taskTo: ymd('Task to').optional(),
 })
 
 // ── Occurrences ───────────────────────────────────────────────────────────────
@@ -205,11 +209,20 @@ export const listOccurrencesQuerySchema = z.object({
   bucket: z.enum(['open', 'history', 'all']).default('all'),
   from: ymd('From').optional(),
   to: ymd('To').optional(),
+  /** `scheduled` (default): `from` / `to` mean the opening date. `active`: the task runs on a day between them. */
+  dateField: z.enum(['scheduled', 'active']).optional(),
   departmentId: uuid('department').optional(),
   userId: uuid('user').optional(),
   checklistId: uuid('checklist').optional(),
   /** Only the tasks assigned to me (default for the staff app). */
   mine: z.enum(['true', 'false']).optional(),
+})
+
+/** Staff app: the future day to preview. */
+export const upcomingTasksQuerySchema = z.object({ date: ymd('Date') })
+
+export const adminUpcomingQuerySchema = upcomingTasksQuerySchema.extend({
+  departmentId: uuid('department').optional(),
 })
 
 const submitItemSchema = z.object({
@@ -222,21 +235,39 @@ const submitItemSchema = z.object({
   keepPhotoUrls: z.array(z.string()).max(20).optional(),
 })
 
-/** Saving or finishing a task: multipart, so `items` arrives as a JSON string. */
+/** Saving or finishing a task: multipart, so `items` (only those changed) arrives as a JSON string. */
 export const submitOccurrenceSchema = z.object({
-  items: z.preprocess(looseJson, z.array(submitItemSchema).min(1, 'Update at least one item').max(100)),
+  items: z.preprocess(looseJson, z.array(submitItemSchema).max(100)),
   remarks: optionalText(2000, 'Remarks'),
 })
+
+export const taskItemReviewParamsSchema = taskOccurrenceParamsSchema.extend({ itemId: uuid('task item id') })
+
+export const reviewItemSchema = z
+  .object({
+    decision: z.enum(['APPROVE', 'REJECT']),
+    reason: optionalText(500, 'Reason'),
+  })
+  .refine((value) => value.decision === 'APPROVE' || !!value.reason, {
+    path: ['reason'],
+    message: 'Give a reason for rejecting',
+  })
 
 export const reopenOccurrenceSchema = z.object({
   note: optionalText(500, 'Note'),
 })
 
-/** `userId` null takes the task back from whoever it was handed to. */
-export const handOffOccurrenceSchema = z.object({
-  userId: uuid('person').nullable(),
-  note: optionalText(500, 'Note'),
-})
+/** `userIds` hands the task to those people; `userId` null takes it back from whoever it was handed to. */
+export const handOffOccurrenceSchema = z
+  .object({
+    userId: uuid('person').nullable().optional(),
+    userIds: z.array(uuid('person')).min(1, 'Choose who to hand it to').max(50).optional(),
+    note: optionalText(500, 'Note'),
+  })
+  .refine((value) => value.userIds || value.userId !== undefined, {
+    path: ['userIds'],
+    message: 'Choose who to hand it to',
+  })
 
 // ── Dashboards ────────────────────────────────────────────────────────────────
 

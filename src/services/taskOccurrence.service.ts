@@ -1,9 +1,8 @@
-import { Op, UniqueConstraintError, type Transaction, type WhereOptions } from 'sequelize'
+import { Op, type Transaction, type WhereOptions } from 'sequelize'
 import sequelize from '../config/db/index.js'
 import {
   OPEN_OCCURRENCE_STATUSES,
   TaskChecklistStatus,
-  TaskCompletionMode,
   TaskItemStatus,
   TaskOccurrenceLogAction,
   TaskOccurrenceStatus,
@@ -26,6 +25,8 @@ import {
   notifyTaskCompleted,
   notifyTaskDueSoon,
   notifyTaskHandedOff,
+  notifyTaskItemRejected,
+  notifyTaskNeedsApproval,
   notifyTaskOverdue,
 } from './notifications/taskChecklistNotification.service.js'
 import {
@@ -34,9 +35,20 @@ import {
   isAssignmentMember,
   reportingToOf,
   resolveAssigneeIds,
+  superAdminIds,
   userDepartmentIds,
 } from './taskChecklistPeople.service.js'
-import { addDays, localToUtc, occurrencesForDay } from '../utils/taskSchedule.util.js'
+import { departmentsOf, inDepartments, nameDepartments, sharesDepartment } from './taskChecklistDepartments.js'
+import { heldBy, holdersOf } from './taskChecklistHolders.js'
+import {
+  addDays,
+  localToUtc,
+  occurrencesForDay,
+  upcomingDueOn,
+  upcomingRunning,
+  type PlannedOccurrence,
+} from '../utils/taskSchedule.util.js'
+import { approvalState } from '../utils/taskApproval.util.js'
 import type { ListOccurrencesQuery, SubmitOccurrenceInput } from '../validations/taskChecklist.validation.js'
 
 /** Who is looking at tasks, and how much of the property's they may see. */
@@ -52,6 +64,9 @@ const MAX_PHOTOS_PER_ITEM = 10
 const ALLOWED_EVIDENCE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif', 'application/pdf']
 
 const OPEN = [...OPEN_OCCURRENCE_STATUSES]
+/** Open and still with staff: what the clock can turn into missed. */
+const WITH_STAFF = [TaskOccurrenceStatus.PENDING, TaskOccurrenceStatus.IN_PROGRESS, TaskOccurrenceStatus.OVERDUE]
+const REDO_AFTER_REJECT_MS = 24 * 60 * 60_000
 const CLOSED = [TaskOccurrenceStatus.COMPLETED, TaskOccurrenceStatus.MISSED, TaskOccurrenceStatus.CANCELLED]
 
 const clock = (value: Date) =>
@@ -63,6 +78,18 @@ const clock = (value: Date) =>
     minute: '2-digit',
     hour12: true,
   })
+
+const namesOf = async (userIds: string[]) => (await Promise.all(userIds.map(displayName))).filter(Boolean).join(', ')
+
+/** Makes `handedOffTo` name everyone a task was handed to, when that is more than one. */
+async function nameHolders(rows: TaskOccurrence[]): Promise<void> {
+  for (const row of rows) {
+    const holders = holdersOf(row)
+    if (holders.length < 2 || !row.handedOffTo) continue
+    row.handedOffTo.setDataValue('username', await namesOf(holders))
+    row.handedOffTo.setDataValue('profile' as never, null as never)
+  }
+}
 
 async function displayName(userId: string): Promise<string | null> {
   const user = await User.findByPk(userId, {
@@ -88,7 +115,7 @@ export interface GenerateOptions {
 
 /**
  * Creates the tasks that come due on a day for every active checklist. Safe to run any number of
- * times: a task already generated is skipped (unique per assignment, person and period). A slot that is
+ * times: there is one task per checklist and period, shared by everyone the checklist is assigned to. A slot that is
  * already past due when a checklist is created is not generated, so a new checklist never starts overdue.
  */
 export async function generateOccurrences(options: GenerateOptions): Promise<number> {
@@ -120,56 +147,53 @@ export async function generateOccurrences(options: GenerateOptions): Promise<num
     const planned = occurrencesForDay(checklist, ymd).filter((p) => p.dueAt.getTime() > now.getTime())
     if (planned.length === 0) continue
 
-    for (const assignment of checklist.assignments ?? []) {
-      const people = await resolveAssigneeIds(assignment, checklist.locationId)
-      if (people.length === 0) continue
-      const assignees: Array<string | null> = assignment.completionMode === TaskCompletionMode.SHARED ? [null] : people
+    const assignments = checklist.assignments ?? []
+    const anchor = await firstWithPeople(assignments, checklist.locationId)
+    if (!anchor) continue
 
-      const existing = await TaskOccurrence.findAll({
-        where: { assignmentId: assignment.id, periodKey: { [Op.in]: planned.map((p) => p.periodKey) } },
-        attributes: ['assigneeUserId', 'periodKey'],
+    for (const plan of planned) {
+      await sequelize.transaction(async (transaction) => {
+        // MySQL does not enforce the unique index on a null assignee: the lock stops two runs creating one each
+        await TaskChecklist.findByPk(checklist.id, { transaction, lock: transaction.LOCK.UPDATE })
+        const existing = await TaskOccurrence.count({
+          where: {
+            checklistId: checklist.id,
+            periodKey: plan.periodKey,
+            status: { [Op.ne]: TaskOccurrenceStatus.CANCELLED },
+          },
+          transaction,
+        })
+        if (existing > 0) return
+
+        const occurrence = await TaskOccurrence.create(
+          {
+            checklistId: checklist.id,
+            assignmentId: anchor.id,
+            locationId: checklist.locationId,
+            departmentId: checklist.departmentId,
+            departmentIds: departmentsOf(checklist),
+            assigneeUserId: null,
+            periodKey: plan.periodKey,
+            scheduledFor: plan.scheduledFor,
+            dueAt: plan.dueAt,
+            missedAt: plan.missedAt,
+          },
+          { transaction },
+        )
+        await TaskOccurrenceItem.bulkCreate(
+          (checklist.items ?? []).map((item) => ({ occurrenceId: occurrence.id, checklistItemId: item.id })),
+          { transaction },
+        )
+        await TaskOccurrenceLog.create(
+          {
+            occurrenceId: occurrence.id,
+            action: TaskOccurrenceLogAction.GENERATED,
+            toStatus: TaskOccurrenceStatus.PENDING,
+          },
+          { transaction },
+        )
+        created += 1
       })
-      const have = new Set(existing.map((o) => `${o.assigneeUserId ?? ''}|${o.periodKey}`))
-
-      for (const plan of planned) {
-        for (const assigneeUserId of assignees) {
-          if (have.has(`${assigneeUserId ?? ''}|${plan.periodKey}`)) continue
-          try {
-            await sequelize.transaction(async (transaction) => {
-              const occurrence = await TaskOccurrence.create(
-                {
-                  checklistId: checklist.id,
-                  assignmentId: assignment.id,
-                  locationId: checklist.locationId,
-                  departmentId: checklist.departmentId,
-                  assigneeUserId,
-                  periodKey: plan.periodKey,
-                  scheduledFor: plan.scheduledFor,
-                  dueAt: plan.dueAt,
-                  missedAt: plan.missedAt,
-                },
-                { transaction },
-              )
-              await TaskOccurrenceItem.bulkCreate(
-                (checklist.items ?? []).map((item) => ({ occurrenceId: occurrence.id, checklistItemId: item.id })),
-                { transaction },
-              )
-              await TaskOccurrenceLog.create(
-                {
-                  occurrenceId: occurrence.id,
-                  action: TaskOccurrenceLogAction.GENERATED,
-                  toStatus: TaskOccurrenceStatus.PENDING,
-                },
-                { transaction },
-              )
-            })
-            created += 1
-          } catch (error) {
-            // Another run created it first: fine
-            if (!(error instanceof UniqueConstraintError)) throw error
-          }
-        }
-      }
     }
   }
   return created
@@ -213,7 +237,7 @@ export async function sweepOccurrences(now = new Date()): Promise<SweepResult> {
 
   // 1. Missed: the window closed and it is still undone
   const toMiss = await TaskOccurrence.findAll({
-    where: { status: { [Op.in]: OPEN }, missedAt: { [Op.lte]: now } },
+    where: { status: { [Op.in]: WITH_STAFF }, missedAt: { [Op.lte]: now } },
     attributes: ['id', 'status'],
     include: [{ ...activeChecklist, attributes: [] }],
   })
@@ -264,16 +288,17 @@ export async function sweepOccurrences(now = new Date()): Promise<SweepResult> {
             occurrence.handedOffToUserId ? occurrence.assigneeUserId : null,
             await reportingToOf(occurrence.assigneeUserId, occurrence.locationId),
           ]
-        : occurrence.departmentId
-          ? await departmentAdminIds(occurrence.locationId, occurrence.departmentId)
-          : []
+        : [
+            ...(await adminsOfTask(occurrence)),
+            ...(await Promise.all(assigneeUserIds.map((id) => reportingToOf(id, occurrence.locationId)))),
+          ]
     await notifyTaskOverdue({
       checklist: occurrence.checklist!,
       occurrence,
       assigneeUserIds,
       escalateToUserIds: escalate,
       assigneeName: occurrence.assigneeUserId
-        ? await displayName(occurrence.handedOffToUserId ?? occurrence.assigneeUserId)
+        ? await namesOf(occurrence.handedOffToUserId ? holdersOf(occurrence) : [occurrence.assigneeUserId])
         : null,
     })
     await occurrence.update({ overdueNotifiedAt: now })
@@ -306,20 +331,51 @@ export async function sweepOccurrences(now = new Date()): Promise<SweepResult> {
   return result
 }
 
-/** Who does a task: the person it was handed off to, else its assignee, or the whole group for a shared task. */
+/** Who does a task: the person it was handed off to, else its assignee, or everyone on a shared task. */
 async function recipientsOf(occurrence: TaskOccurrence): Promise<string[]> {
-  if (occurrence.handedOffToUserId) return [occurrence.handedOffToUserId]
+  if (occurrence.handedOffToUserId) return holdersOf(occurrence)
   if (occurrence.assigneeUserId) return [occurrence.assigneeUserId]
-  const assignment = occurrence.assignment ?? (await TaskChecklistAssignment.findByPk(occurrence.assignmentId))
-  return assignment ? resolveAssigneeIds(assignment, occurrence.locationId) : []
+  return checklistPeople(occurrence.checklistId, occurrence.locationId)
+}
+
+/** The admins of every department of the task, each once. */
+async function adminsOfTask(occurrence: TaskOccurrence): Promise<string[]> {
+  const admins = await Promise.all(departmentsOf(occurrence).map((d) => departmentAdminIds(occurrence.locationId, d)))
+  return [...new Set(admins.flat())]
+}
+
+/** The people of every department of the task, each once. */
+async function peopleOfTask(occurrence: TaskOccurrence) {
+  const members = await Promise.all(departmentsOf(occurrence).map((d) => departmentMembers(occurrence.locationId, d)))
+  return [...new Map(members.flat().map((m) => [m.id, m])).values()]
+}
+
+const activeAssignments = (checklistId: string) =>
+  TaskChecklistAssignment.findAll({
+    where: { checklistId, isDeleted: false, isActive: true },
+    order: [['createdAt', 'ASC']],
+  })
+
+/** Everyone a checklist is assigned to, each once. */
+export async function checklistPeople(checklistId: string, locationId: string): Promise<string[]> {
+  const assignments = await activeAssignments(checklistId)
+  const people = await Promise.all(assignments.map((a) => resolveAssigneeIds(a, locationId)))
+  return [...new Set(people.flat())]
+}
+
+async function firstWithPeople(assignments: TaskChecklistAssignment[], locationId: string) {
+  for (const assignment of assignments) {
+    if ((await resolveAssigneeIds(assignment, locationId)).length > 0) return assignment
+  }
+  return null
 }
 
 // ── Reads ─────────────────────────────────────────────────────────────────────
 
-/** Shared tasks this person can take: their assignments of the group kind, found without resolving the group. */
-async function sharedAssignmentIdsFor(userId: string, locationId: string): Promise<string[]> {
+/** Checklists this person is assigned to (by name or through a group), found without resolving the groups. */
+async function myChecklistIds(userId: string, locationId: string): Promise<string[]> {
   const assignments = await TaskChecklistAssignment.findAll({
-    where: { completionMode: TaskCompletionMode.SHARED, isDeleted: false, isActive: true },
+    where: { isDeleted: false, isActive: true },
     include: [
       {
         model: TaskChecklist,
@@ -335,24 +391,24 @@ async function sharedAssignmentIdsFor(userId: string, locationId: string): Promi
     userDepartmentIds(userId, locationId),
     reportingToOf(userId, locationId),
   ])
-  return assignments
-    .filter((a) => {
-      if (a.departmentId) return departmentIds.includes(a.departmentId)
-      if (a.managerUserId) return a.managerUserId === reportingToId
-      return a.userId === userId
-    })
-    .map((a) => a.id)
+  const mine = assignments.filter((a) => {
+    if (a.departmentId) return departmentIds.includes(a.departmentId)
+    if (a.managerUserId) return a.managerUserId === reportingToId
+    return a.userId === userId
+  })
+  return [...new Set(mine.map((a) => a.checklistId))]
 }
 
-/** The tasks that are mine: assigned to me, or shared with a group I am in. */
+/** The tasks that are mine: shared tasks of my checklists, and any given or handed to me alone. */
 async function mineCondition(userId: string, locationId: string): Promise<WhereOptions> {
-  const shared = await sharedAssignmentIdsFor(userId, locationId)
+  const shared = await myChecklistIds(userId, locationId)
   return {
     [Op.or]: [
       // What I was given, and what I was handed; what I handed on is tracked, not worked, by me
       { assigneeUserId: userId, handedOffToUserId: null },
-      { handedOffToUserId: userId },
-      ...(shared.length ? [{ assigneeUserId: null, handedOffToUserId: null, assignmentId: { [Op.in]: shared } }] : []),
+      heldBy(userId),
+      // A shared task stays visible to everyone on it, also while one person has been handed it
+      ...(shared.length ? [{ assigneeUserId: null, checklistId: { [Op.in]: shared } }] : []),
     ],
   }
 }
@@ -381,7 +437,7 @@ export async function getMyTaskSummary(locationId: string, userId: string, today
   return { open, overdue, completedToday }
 }
 
-function personInclude(as: 'handedOffTo') {
+function personInclude(as: 'handedOffTo' | 'completedByUser' | 'reviewedByUser') {
   return {
     model: User,
     as,
@@ -416,22 +472,26 @@ export async function listOccurrences(
   locationId: string,
   query: ListOccurrencesQuery,
   viewer: TaskViewer,
-  options: { mineOnly?: boolean } = {},
+  /** dateField: the task date that `from` / `to` filter and sort on. */
+  options: { mineOnly?: boolean; dateField?: 'scheduledFor' | 'dueAt' } = {},
 ) {
+  const dateField = options.dateField ?? 'scheduledFor'
+  // A task running on a day has opened by its end and is not due before its start
+  const running = query.dateField === 'active'
   const and: WhereOptions[] = [{ locationId }]
 
   const mine = options.mineOnly || query.mine === 'true'
   if (mine) and.push(await mineCondition(viewer.userId, locationId))
-  else if (!viewer.seeAll) and.push({ departmentId: { [Op.in]: viewer.departmentIds } })
+  else if (!viewer.seeAll) and.push(inDepartments('TaskOccurrence', viewer.departmentIds))
 
   if (query.status?.length) and.push({ status: { [Op.in]: query.status } })
   else if (query.bucket === 'open') and.push({ status: { [Op.in]: OPEN } })
   else if (query.bucket === 'history') and.push({ status: { [Op.in]: CLOSED } })
 
-  if (query.from) and.push({ scheduledFor: { [Op.gte]: fromBound(query.from) } })
-  if (query.to) and.push({ scheduledFor: { [Op.lt]: toBound(query.to) } })
-  if (query.departmentId) and.push({ departmentId: query.departmentId })
-  if (query.userId) and.push({ [Op.or]: [{ assigneeUserId: query.userId }, { handedOffToUserId: query.userId }] })
+  if (query.from) and.push({ [running ? 'dueAt' : dateField]: { [Op.gte]: fromBound(query.from) } })
+  if (query.to) and.push({ [dateField]: { [Op.lt]: toBound(query.to) } })
+  if (query.departmentId) and.push(inDepartments('TaskOccurrence', [query.departmentId]))
+  if (query.userId) and.push({ [Op.or]: [{ assigneeUserId: query.userId }, heldBy(query.userId)] })
   if (query.checklistId) and.push({ checklistId: query.checklistId })
 
   const { rows, count } = await TaskOccurrence.findAndCountAll({
@@ -439,16 +499,124 @@ export async function listOccurrences(
     include: listInclude,
     distinct: true,
     order: [
-      ['scheduledFor', 'DESC'],
+      [dateField, 'DESC'],
       ['createdAt', 'DESC'],
     ],
     limit: query.limit,
     offset: (query.page - 1) * query.limit,
   })
+  await nameDepartments(rows)
+  await nameHolders(rows)
+  const names = await sharedNames(rows)
   return {
-    items: rows,
+    items: rows.map((row) => ({
+      ...row.toJSON(),
+      sharedWith: row.assigneeUserId ? [] : (names.get(row.checklistId) ?? []),
+    })),
     pagination: { page: query.page, limit: query.limit, total: count, totalPages: Math.ceil(count / query.limit) },
   }
+}
+
+/** Active checklists that will create tasks matching `plan`, with when each opens and is due. */
+async function upcomingChecklists(where: WhereOptions, plan: (checklist: TaskChecklist) => PlannedOccurrence[]) {
+  const checklists = await TaskChecklist.findAll({
+    where: { [Op.and]: [where, { isDeleted: false, isActive: true, status: TaskChecklistStatus.ACTIVE }] },
+    include: [
+      // Required, as in generation: a checklist with no items makes no tasks
+      {
+        model: TaskChecklistItem,
+        as: 'items',
+        attributes: ['id'],
+        where: { isDeleted: false, isActive: true },
+        required: true,
+      },
+      {
+        model: TaskChecklistAssignment,
+        as: 'assignments',
+        where: { isDeleted: false, isActive: true },
+        required: true,
+      },
+      { model: Department, as: 'department', attributes: ['id', 'name'], required: false },
+    ],
+  })
+  await nameDepartments(checklists)
+  return checklists.flatMap((checklist) => {
+    const planned = plan(checklist)
+    if (planned.length === 0) return []
+    const { department } = checklist as TaskChecklist & { department?: Department | null }
+    return [{ checklist, planned, department: department ? { id: department.id, name: department.name } : null }]
+  })
+}
+
+const byDueAt = (a: { dueAt: Date }, b: { dueAt: Date }) => a.dueAt.getTime() - b.dueAt.getTime()
+
+/**
+ * My tasks due on a future day, worked out from the schedules. A preview only: the tasks themselves are
+ * created by generateOccurrences on the day they open.
+ */
+export async function listUpcomingTasks(locationId: string, userId: string, dueYmd: string, todayYmd: string) {
+  if (dueYmd <= todayYmd) return []
+  const upcoming = []
+  const found = await upcomingChecklists({ locationId }, (c) => upcomingDueOn(c, dueYmd, todayYmd))
+  for (const { checklist, planned, department } of found) {
+    if (!(await isOnChecklist(checklist.assignments ?? [], userId, locationId))) continue
+    upcoming.push(
+      ...planned.map((plan) => ({
+        id: `${checklist.id}|${plan.periodKey}`,
+        scheduledFor: plan.scheduledFor,
+        dueAt: plan.dueAt,
+        checklist: { id: checklist.id, title: checklist.title },
+        department,
+      })),
+    )
+  }
+  return upcoming.sort(byDueAt)
+}
+
+/** The same preview for an admin: one row per checklist and time slot, with how many tasks it will create. */
+export async function listUpcomingForAdmin(
+  locationId: string,
+  viewer: TaskViewer,
+  query: { date: string; departmentId?: string | undefined },
+  todayYmd: string,
+) {
+  const where: WhereOptions[] = [{ locationId }]
+  if (!viewer.seeAll) where.push(inDepartments('TaskChecklist', viewer.departmentIds))
+  if (query.departmentId) where.push(inDepartments('TaskChecklist', [query.departmentId]))
+
+  if (query.date <= todayYmd) return []
+  const day = { from: query.date, to: query.date }
+  const upcoming = []
+  const found = await upcomingChecklists({ [Op.and]: where }, (c) => upcomingRunning(c, day, todayYmd))
+  for (const { checklist, planned, department } of found) {
+    if (!(await firstWithPeople(checklist.assignments ?? [], locationId))) continue
+    upcoming.push(
+      ...planned.map((plan) => ({
+        id: `${checklist.id}|${plan.periodKey}`,
+        scheduledFor: plan.scheduledFor,
+        dueAt: plan.dueAt,
+        checklist: { id: checklist.id, title: checklist.title, scheduleType: checklist.scheduleType },
+        department,
+        tasks: 1,
+      })),
+    )
+  }
+  return upcoming.sort(byDueAt)
+}
+
+/** The names of everyone on each shared task's checklist. */
+async function sharedNames(occurrences: TaskOccurrence[]): Promise<Map<string, string[]>> {
+  const names = new Map<string, string[]>()
+  for (const { checklistId, locationId, assigneeUserId } of occurrences) {
+    if (assigneeUserId || names.has(checklistId)) continue
+    const people = await checklistPeople(checklistId, locationId)
+    const found = await Promise.all(people.map(displayName))
+    names.set(
+      checklistId,
+      found.filter((n): n is string => !!n),
+    )
+  }
+  return names
 }
 
 async function loadOccurrence(id: string, locationId: string | null, transaction?: Transaction) {
@@ -470,7 +638,11 @@ async function loadOccurrence(id: string, locationId: string | null, transaction
         model: TaskOccurrenceItem,
         as: 'items',
         required: false,
-        include: [{ model: TaskChecklistItem, as: 'checklistItem' }],
+        include: [
+          { model: TaskChecklistItem, as: 'checklistItem' },
+          personInclude('completedByUser'),
+          personInclude('reviewedByUser'),
+        ],
       },
     ],
     order: [
@@ -489,23 +661,68 @@ async function loadOccurrence(id: string, locationId: string | null, transaction
 
 /** Is this person the one doing the task: whoever it was handed off to, else its assignee or a member of its group? */
 async function isTaskWorker(occurrence: TaskOccurrence, userId: string): Promise<boolean> {
-  if (occurrence.handedOffToUserId) return occurrence.handedOffToUserId === userId
+  if (occurrence.handedOffToUserId) return holdersOf(occurrence).includes(userId)
   if (occurrence.assigneeUserId) return occurrence.assigneeUserId === userId
-  const assignment = occurrence.assignment ?? (await TaskChecklistAssignment.findByPk(occurrence.assignmentId))
-  return !!assignment && (await isAssignmentMember(assignment, userId, occurrence.locationId))
+  return isOnChecklist(await activeAssignments(occurrence.checklistId), userId, occurrence.locationId)
 }
 
-/** May this person see the task: the one doing it, or the assignee who handed it off. */
-const isTaskMember = async (occurrence: TaskOccurrence, userId: string) =>
-  occurrence.assigneeUserId === userId || (await isTaskWorker(occurrence, userId))
+async function isOnChecklist(assignments: TaskChecklistAssignment[], userId: string, locationId: string) {
+  for (const assignment of assignments) {
+    if (await isAssignmentMember(assignment, userId, locationId)) return true
+  }
+  return false
+}
+
+/** May this person see the task: the one doing it, the assignee who handed it off, or anyone sharing it. */
+async function isTaskMember(occurrence: TaskOccurrence, userId: string): Promise<boolean> {
+  if (occurrence.assigneeUserId === userId || (await isTaskWorker(occurrence, userId))) return true
+  if (occurrence.assigneeUserId) return false
+  return isOnChecklist(await activeAssignments(occurrence.checklistId), userId, occurrence.locationId)
+}
 
 const canViewAsAdmin = (occurrence: TaskOccurrence, viewer: TaskViewer) =>
-  viewer.seeAll || (!!occurrence.departmentId && viewer.departmentIds.includes(occurrence.departmentId))
+  viewer.seeAll || sharesDepartment(occurrence, viewer.departmentIds)
 
-/** A task with its items, evidence and history, for someone it is assigned to or an admin of its department. */
+/** Who is asked to approve what `doerId` did: their reporting admin, else the department's admins, else Super Admins. */
+async function approversOf(occurrence: TaskOccurrence, doerId: string): Promise<string[]> {
+  const manager = await reportingToOf(doerId, occurrence.locationId)
+  if (manager && manager !== doerId) return [manager]
+  const others = (ids: string[]) => ids.filter((id) => id !== doerId)
+  const admins = others(await adminsOfTask(occurrence))
+  return admins.length ? admins : others(await superAdminIds())
+}
+
+/**
+ * May this person approve or reject what `doerId` did: a Super Admin (or Checklists access), else the
+ * doer's reporting admin, else (nobody to report to) an admin of the task's department. Never their own
+ * work, unless there is nobody else who could.
+ */
+async function canReview(occurrence: TaskOccurrence, doerId: string | null, viewer: TaskViewer): Promise<boolean> {
+  if (doerId === viewer.userId) return viewer.seeAll && (await approversOf(occurrence, doerId)).length === 0
+  if (viewer.seeAll) return true
+  if (!doerId) return false
+  const manager = await reportingToOf(doerId, occurrence.locationId)
+  return manager ? manager === viewer.userId : canViewAsAdmin(occurrence, viewer)
+}
+
+const awaitsReview = (item: TaskOccurrenceItem) =>
+  item.status === TaskItemStatus.DONE && item.approvalStatus !== 'APPROVED'
+
+/**
+ * A task with its items, evidence and history, for someone it is assigned to, an admin of its department, or
+ * the reporting admin of someone who did an item.
+ */
 export async function getOccurrence(locationId: string | null, id: string, viewer: TaskViewer) {
   const occurrence = await loadOccurrence(id, locationId)
-  if (!canViewAsAdmin(occurrence, viewer) && !(await isTaskMember(occurrence, viewer.userId))) {
+  const closed = occurrence.status === TaskOccurrenceStatus.CANCELLED
+  const reviewable = new Set<string>()
+  let reviewer = false
+  for (const item of occurrence.items ?? []) {
+    if (!(await canReview(occurrence, item.completedBy, viewer))) continue
+    reviewer = true
+    if (!closed && occurrence.status !== TaskOccurrenceStatus.COMPLETED && awaitsReview(item)) reviewable.add(item.id)
+  }
+  if (!reviewer && !canViewAsAdmin(occurrence, viewer) && !(await isTaskMember(occurrence, viewer.userId))) {
     throw new HttpError(403, 'This task is not assigned to you')
   }
   const logs = await TaskOccurrenceLog.findAll({
@@ -521,7 +738,25 @@ export async function getOccurrence(locationId: string | null, id: string, viewe
     ],
     order: [['createdAt', 'ASC']],
   })
-  return { ...occurrence.toJSON(), logs: logs.map((l) => l.toJSON()) }
+  await nameDepartments([occurrence])
+  await nameHolders([occurrence])
+  const sharedWith = (await sharedNames([occurrence])).get(occurrence.checklistId) ?? []
+  const open = (OPEN as TaskOccurrenceStatus[]).includes(occurrence.status)
+  const allowed = {
+    canWork: await isTaskWorker(occurrence, viewer.userId),
+    canHandOff:
+      open &&
+      occurrence.status !== TaskOccurrenceStatus.AWAITING_APPROVAL &&
+      departmentsOf(occurrence).length > 0 &&
+      (canViewAsAdmin(occurrence, viewer) || occurrence.assigneeUserId === viewer.userId),
+    canReopen:
+      occurrence.status === TaskOccurrenceStatus.COMPLETED &&
+      canViewAsAdmin(occurrence, viewer) &&
+      Date.now() <= occurrence.missedAt.getTime(),
+  }
+  const json = occurrence.toJSON() as unknown as { items?: Array<{ id: string }> }
+  const items = (json.items ?? []).map((item) => ({ ...item, canReview: reviewable.has(item.id) }))
+  return { ...json, ...allowed, items, sharedWith, logs: logs.map((l) => l.toJSON()) }
 }
 
 // ── Doing the task ────────────────────────────────────────────────────────────
@@ -531,9 +766,11 @@ async function loadActionable(locationId: string | null, id: string, userId: str
   if (!(await isTaskWorker(occurrence, userId))) {
     throw new HttpError(
       403,
-      occurrence.handedOffToUserId && occurrence.assigneeUserId === userId
-        ? 'You handed this task off. Take it back to work on it yourself.'
-        : 'This task is not assigned to you',
+      !occurrence.handedOffToUserId
+        ? 'This task is not assigned to you'
+        : occurrence.assigneeUserId === userId
+          ? 'You handed this task off. Take it back to work on it yourself.'
+          : 'This task has been handed to someone else',
     )
   }
   if (occurrence.checklist?.status !== TaskChecklistStatus.ACTIVE) {
@@ -633,6 +870,10 @@ export async function submitOccurrence(
   finalize: boolean,
 ) {
   const occurrence = await loadActionable(locationId, id, userId)
+  // Submitted work only changes through a review: a rejection gives it back
+  if (occurrence.status === TaskOccurrenceStatus.AWAITING_APPROVAL) {
+    throw new HttpError(409, 'This task is waiting for approval')
+  }
   const byId = new Map((occurrence.items ?? []).map((item) => [item.id, item]))
   for (const update of input.items) {
     if (!byId.has(update.id)) throw new HttpError(400, 'One of the items does not belong to this task')
@@ -648,11 +889,16 @@ export async function submitOccurrence(
 
   const now = new Date()
   const wasStatus = occurrence.status
+  const newlyDone: string[] = []
 
   await sequelize.transaction(async (transaction) => {
     for (const update of input.items) {
       const row = byId.get(update.id)!
       const def = row.checklistItem!
+      // An approved item is settled
+      if (row.approvalStatus === 'APPROVED') {
+        throw new HttpError(409, `"${def.title}" is already approved and cannot be changed`)
+      }
       const existingPhotos = row.attachments?.photos ?? []
       const kept = update.keepPhotoUrls
         ? existingPhotos.filter((p) => update.keepPhotoUrls!.includes(p.url))
@@ -670,12 +916,31 @@ export async function submitOccurrence(
         throw new HttpError(400, `"${def.title}": the target is ${def.targetCount}`)
       }
       if (update.status === TaskItemStatus.DONE) assertItemCanBeDone(next, def)
+      // One already done keeps the person and time that ticked it. Newly done goes to review; a rejection
+      // stays on show until the item is done again
+      const stamp =
+        update.status !== TaskItemStatus.DONE
+          ? {
+              completedAt: null,
+              completedBy: null,
+              approvalStatus: row.approvalStatus === 'REJECTED' ? ('REJECTED' as const) : null,
+            }
+          : row.status === TaskItemStatus.DONE
+            ? {}
+            : {
+                completedAt: now,
+                completedBy: userId,
+                approvalStatus: 'PENDING' as const,
+                reviewedBy: null,
+                reviewedAt: null,
+                rejectionReason: null,
+              }
+      if (update.status === TaskItemStatus.DONE && row.status !== TaskItemStatus.DONE) newlyDone.push(def.title)
       await row.update(
         {
           ...next,
           remarks: update.remarks !== undefined ? update.remarks : row.remarks,
-          completedAt: update.status === TaskItemStatus.DONE ? now : null,
-          completedBy: update.status === TaskItemStatus.DONE ? userId : null,
+          ...stamp,
           updatedBy: userId,
         },
         { transaction },
@@ -683,6 +948,13 @@ export async function submitOccurrence(
     }
 
     if (finalize) {
+      if (!(occurrence.items ?? []).some((row) => row.status === TaskItemStatus.DONE)) {
+        const mandatory = (occurrence.items ?? []).find((row) => row.checklistItem!.isMandatory)
+        throw new HttpError(
+          400,
+          mandatory ? `"${mandatory.checklistItem!.title}" has to be completed` : 'Tick at least one item first',
+        )
+      }
       for (const row of occurrence.items ?? []) {
         const def = row.checklistItem!
         if (def.isMandatory && row.status !== TaskItemStatus.DONE) {
@@ -693,64 +965,214 @@ export async function submitOccurrence(
           await row.update({ status: TaskItemStatus.SKIPPED, updatedBy: userId }, { transaction })
         }
       }
+    }
+
+    const state = approvalState(occurrence.items ?? [])
+    const remarks = input.remarks ?? occurrence.remarks
+    const startedAt = occurrence.startedAt ?? now
+    if (state === TaskOccurrenceStatus.COMPLETED) {
+      await occurrence.update({ remarks, startedAt }, { transaction })
+      await markCompleted(occurrence, userId, transaction)
+      return
+    }
+    const next = state ?? (wasStatus === TaskOccurrenceStatus.PENDING ? openStatus(occurrence, now) : wasStatus)
+    await occurrence.update({ status: next, remarks, startedAt, updatedBy: userId }, { transaction })
+    await TaskOccurrenceLog.create(
+      {
+        occurrenceId: occurrence.id,
+        action:
+          next === TaskOccurrenceStatus.AWAITING_APPROVAL
+            ? TaskOccurrenceLogAction.SUBMITTED
+            : wasStatus === TaskOccurrenceStatus.PENDING
+              ? TaskOccurrenceLogAction.STARTED
+              : TaskOccurrenceLogAction.ITEM_UPDATED,
+        fromStatus: wasStatus,
+        toStatus: next,
+        performedByUserId: userId,
+        note: newlyDone.length
+          ? `Done: ${newlyDone.join(', ')} — waiting for approval`
+          : `${input.items.length} item(s) updated`,
+        createdBy: userId,
+      },
+      { transaction },
+    )
+  })
+
+  if (newlyDone.length) {
+    await notifyTaskNeedsApproval({
+      checklist: occurrence.checklist!,
+      occurrence,
+      recipientUserIds: await approversOf(occurrence, userId),
+      doneByName: await displayName(userId),
+      items: newlyDone,
+      at: now,
+    })
+  }
+  return loadOccurrence(id, locationId)
+}
+
+/** An open task that is with staff again: overdue past its deadline, else in progress. */
+const openStatus = (occurrence: TaskOccurrence, now: Date) =>
+  now.getTime() > occurrence.dueAt.getTime() ? TaskOccurrenceStatus.OVERDUE : TaskOccurrenceStatus.IN_PROGRESS
+
+/**
+ * Closes a task whose items are all approved. It counts as done when the last item was done, not when it was
+ * approved, so a slow review does not make staff late.
+ */
+async function markCompleted(occurrence: TaskOccurrence, performedBy: string, transaction: Transaction) {
+  const last = (occurrence.items ?? [])
+    .filter((i) => i.status === TaskItemStatus.DONE && i.completedAt)
+    .sort((a, b) => b.completedAt!.getTime() - a.completedAt!.getTime())[0]
+  const completedAt = last?.completedAt ?? new Date()
+  const onTime = completedAt.getTime() <= occurrence.dueAt.getTime()
+  const fromStatus = occurrence.status
+  await occurrence.update(
+    {
+      status: TaskOccurrenceStatus.COMPLETED,
+      completedAt,
+      completedBy: last?.completedBy ?? performedBy,
+      completedOnTime: onTime,
+      updatedBy: performedBy,
+    },
+    { transaction },
+  )
+  await TaskOccurrenceLog.create(
+    {
+      occurrenceId: occurrence.id,
+      action: TaskOccurrenceLogAction.COMPLETED,
+      fromStatus,
+      toStatus: TaskOccurrenceStatus.COMPLETED,
+      performedByUserId: performedBy,
+      note: onTime ? null : 'Completed after the deadline',
+      createdBy: performedBy,
+    },
+    { transaction },
+  )
+}
+
+/** After items are taken off an open task: one with nothing left to do moves on, as if staff had submitted it. */
+export async function settleOccurrence(id: string, userId: string, transaction?: Transaction) {
+  const occurrence = await loadOccurrence(id, null, transaction)
+  const state = approvalState(occurrence.items ?? [])
+  if (!state || state === occurrence.status) return
+  const run = async (tx: Transaction) => {
+    if (state === TaskOccurrenceStatus.COMPLETED) return markCompleted(occurrence, userId, tx)
+    const fromStatus = occurrence.status
+    await occurrence.update({ status: state, updatedBy: userId }, { transaction: tx })
+    await TaskOccurrenceLog.create(
+      {
+        occurrenceId: occurrence.id,
+        action: TaskOccurrenceLogAction.SUBMITTED,
+        fromStatus,
+        toStatus: state,
+        performedByUserId: userId,
+        note: 'Checklist items removed — waiting for approval',
+        createdBy: userId,
+      },
+      { transaction: tx },
+    )
+  }
+  await (transaction ? run(transaction) : sequelize.transaction(run))
+}
+
+async function notifyHandedOffDone(occurrence: TaskOccurrence) {
+  const { handedOffByUserId, completedBy } = occurrence
+  if (!handedOffByUserId || !completedBy || handedOffByUserId === completedBy) return
+  await notifyTaskCompleted({
+    checklist: occurrence.checklist!,
+    occurrence,
+    recipientUserIds: [handedOffByUserId, occurrence.assigneeUserId],
+    completedByName: await displayName(completedBy),
+  })
+}
+
+/** An admin approves one done item, or rejects it with a reason so it has to be done again. */
+export async function reviewOccurrenceItem(
+  locationId: string,
+  id: string,
+  itemId: string,
+  viewer: TaskViewer,
+  input: { decision: 'APPROVE' | 'REJECT'; reason: string | null },
+) {
+  const now = new Date()
+  const outcome = await sequelize.transaction(async (transaction) => {
+    // Locked, so that two approvals at once cannot each leave the task waiting for the other
+    await TaskOccurrence.findByPk(id, { transaction, lock: transaction.LOCK.UPDATE })
+    const occurrence = await loadOccurrence(id, locationId, transaction)
+    const item = (occurrence.items ?? []).find((i) => i.id === itemId)
+    if (!item) throw new HttpError(404, 'Item not found on this task')
+    if (!(await canReview(occurrence, item.completedBy, viewer))) {
+      throw new HttpError(403, "Only the employee's reporting admin can review this item")
+    }
+    const closed: string[] = [TaskOccurrenceStatus.CANCELLED, TaskOccurrenceStatus.COMPLETED]
+    if (closed.includes(occurrence.status) || !awaitsReview(item)) {
+      throw new HttpError(409, 'This item is not waiting for approval')
+    }
+    const title = item.checklistItem!.title
+    const doneBy = item.completedBy!
+    const doneByName = (await displayName(doneBy)) ?? 'staff'
+    const wasStatus = occurrence.status
+    const review = { reviewedBy: viewer.userId, reviewedAt: now, updatedBy: viewer.userId }
+    const approved = input.decision === 'APPROVE'
+
+    await item.update(
+      approved
+        ? { ...review, approvalStatus: 'APPROVED' }
+        : {
+            ...review,
+            approvalStatus: 'REJECTED',
+            rejectionReason: input.reason,
+            status: TaskItemStatus.PENDING,
+            completedAt: null,
+            completedBy: null,
+          },
+      { transaction },
+    )
+    let next: string = wasStatus
+    if (!approved) {
+      // The window may already be over: give another day to redo it
+      const extend = now.getTime() >= occurrence.missedAt.getTime()
+      next = openStatus(occurrence, now)
       await occurrence.update(
         {
-          status: TaskOccurrenceStatus.COMPLETED,
-          startedAt: occurrence.startedAt ?? now,
-          completedAt: now,
-          completedBy: userId,
-          completedOnTime: now.getTime() <= occurrence.dueAt.getTime(),
-          remarks: input.remarks ?? occurrence.remarks,
-          updatedBy: userId,
-        },
-        { transaction },
-      )
-      await TaskOccurrenceLog.create(
-        {
-          occurrenceId: occurrence.id,
-          action: TaskOccurrenceLogAction.COMPLETED,
-          fromStatus: wasStatus,
-          toStatus: TaskOccurrenceStatus.COMPLETED,
-          performedByUserId: userId,
-          note: now.getTime() <= occurrence.dueAt.getTime() ? null : 'Completed after the deadline',
-          createdBy: userId,
-        },
-        { transaction },
-      )
-    } else {
-      const becomesInProgress = wasStatus === TaskOccurrenceStatus.PENDING
-      await occurrence.update(
-        {
-          ...(becomesInProgress ? { status: TaskOccurrenceStatus.IN_PROGRESS, startedAt: now } : {}),
-          remarks: input.remarks ?? occurrence.remarks,
-          updatedBy: userId,
-        },
-        { transaction },
-      )
-      await TaskOccurrenceLog.create(
-        {
-          occurrenceId: occurrence.id,
-          action: becomesInProgress ? TaskOccurrenceLogAction.STARTED : TaskOccurrenceLogAction.ITEM_UPDATED,
-          fromStatus: wasStatus,
-          toStatus: becomesInProgress ? TaskOccurrenceStatus.IN_PROGRESS : wasStatus,
-          performedByUserId: userId,
-          note: `${input.items.length} item(s) updated`,
-          createdBy: userId,
+          status: next as TaskOccurrenceStatus,
+          ...(extend ? { missedAt: new Date(now.getTime() + REDO_AFTER_REJECT_MS) } : {}),
+          updatedBy: viewer.userId,
         },
         { transaction },
       )
     }
+    await TaskOccurrenceLog.create(
+      {
+        occurrenceId: occurrence.id,
+        action: approved ? TaskOccurrenceLogAction.APPROVED : TaskOccurrenceLogAction.REJECTED,
+        fromStatus: wasStatus,
+        toStatus: next,
+        performedByUserId: viewer.userId,
+        note: approved
+          ? `"${title}" done by ${doneByName}`
+          : `"${title}" done by ${doneByName}. Reason: ${input.reason}`,
+        createdBy: viewer.userId,
+      },
+      { transaction },
+    )
+    const completed = approved && approvalState(occurrence.items ?? []) === TaskOccurrenceStatus.COMPLETED
+    if (completed) await markCompleted(occurrence, viewer.userId, transaction)
+    return { occurrence, completed, approved, doneBy, title }
   })
 
-  if (finalize && occurrence.handedOffByUserId && occurrence.handedOffByUserId !== userId) {
-    await notifyTaskCompleted({
-      checklist: occurrence.checklist!,
-      occurrence,
-      recipientUserIds: [occurrence.handedOffByUserId, occurrence.assigneeUserId],
-      completedByName: await displayName(userId),
+  if (outcome.completed) await notifyHandedOffDone(outcome.occurrence)
+  if (!outcome.approved) {
+    await notifyTaskItemRejected({
+      checklist: outcome.occurrence.checklist!,
+      occurrence: outcome.occurrence,
+      recipientUserIds: [outcome.doneBy],
+      item: outcome.title,
+      reason: input.reason ?? '',
+      at: now,
     })
   }
-  return loadOccurrence(id, locationId)
+  return getOccurrence(locationId, id, viewer)
 }
 
 /** An admin opens a completed task again (e.g. it was marked done by mistake). */
@@ -764,9 +1186,12 @@ export async function reopenOccurrence(locationId: string, id: string, viewer: T
   if (now.getTime() > occurrence.missedAt.getTime()) {
     throw new HttpError(409, 'The time window of this task is over, so it cannot be reopened')
   }
-  const next =
-    now.getTime() > occurrence.dueAt.getTime() ? TaskOccurrenceStatus.OVERDUE : TaskOccurrenceStatus.IN_PROGRESS
   await sequelize.transaction(async (transaction) => {
+    // Its items go back to review, so any of them can be rejected
+    for (const item of occurrence.items ?? []) {
+      if (item.status === TaskItemStatus.DONE) await item.update({ approvalStatus: 'PENDING' }, { transaction })
+    }
+    const next = approvalState(occurrence.items ?? []) ?? openStatus(occurrence, now)
     await occurrence.update(
       {
         status: next,
@@ -797,44 +1222,60 @@ export async function reopenOccurrence(locationId: string, id: string, viewer: T
 
 /** Who may hand a task on: its assignee, or an admin of its department (a Super Admin, any). */
 function assertCanHandOff(occurrence: TaskOccurrence, viewer: TaskViewer): void {
-  const isDelegate = occurrence.handedOffToUserId === viewer.userId && occurrence.assigneeUserId !== viewer.userId
-  if (isDelegate || (!canViewAsAdmin(occurrence, viewer) && occurrence.assigneeUserId !== viewer.userId)) {
+  // An admin who handed it to themselves may still take it back; anyone else who was handed it may not pass it on
+  if (!canViewAsAdmin(occurrence, viewer) && occurrence.assigneeUserId !== viewer.userId) {
     throw new HttpError(403, 'Only the assignee or an admin of the department can hand this task off')
   }
   if (!(OPEN as TaskOccurrenceStatus[]).includes(occurrence.status)) {
     throw new HttpError(409, 'Only a task that is still open can be handed off')
   }
-  if (!occurrence.departmentId) throw new HttpError(400, 'This task has no department to hand it off within')
+  if (!departmentsOf(occurrence).length) throw new HttpError(400, 'This task has no department to hand it off within')
 }
 
-/** The people of the task's department it can be handed to: everyone but whoever has it now. */
+/** Who already has the task: everyone on a shared one, else its assignee, and whoever it was handed to. */
+async function alreadyHave(occurrence: TaskOccurrence): Promise<Set<string>> {
+  const assigned = occurrence.assigneeUserId
+    ? [occurrence.assigneeUserId]
+    : await checklistPeople(occurrence.checklistId, occurrence.locationId)
+  return new Set([...assigned, ...holdersOf(occurrence)])
+}
+
+/** The people of the task's departments it can be handed to: those who do not have it yet. */
 export async function listHandoffCandidates(locationId: string, id: string, viewer: TaskViewer) {
   const occurrence = await loadOccurrence(id, locationId)
   assertCanHandOff(occurrence, viewer)
-  const members = await departmentMembers(occurrence.locationId, occurrence.departmentId!)
-  return members.filter((m) => m.id !== (occurrence.handedOffToUserId ?? occurrence.assigneeUserId))
+  const [members, taken] = await Promise.all([peopleOfTask(occurrence), alreadyHave(occurrence)])
+  return members.filter((m) => !taken.has(m.id))
 }
 
 /**
- * The assignee (or a department admin) gives the work to another person of the department. The assignee
- * stays accountable and keeps seeing it; the new person gets it in My Tasks. `userId` null takes it back.
+ * The assignee (or a department admin) gives the work to other people of the department. The assignee stays
+ * accountable and keeps seeing it; the chosen people get it in My Tasks, next to anyone it was handed to
+ * before. `userId` null takes it back from all of them.
  */
 export async function handOffOccurrence(
   locationId: string,
   id: string,
   viewer: TaskViewer,
-  input: { userId: string | null; note: string | null },
+  input: { userId?: string | null | undefined; userIds?: string[] | undefined; note: string | null },
 ) {
   const occurrence = await loadOccurrence(id, locationId)
   assertCanHandOff(occurrence, viewer)
   const now = new Date()
+  const holders = holdersOf(occurrence)
 
-  if (input.userId === null) {
-    if (!occurrence.handedOffToUserId) throw new HttpError(409, 'This task has not been handed off')
-    const previous = await displayName(occurrence.handedOffToUserId)
+  if (!input.userIds && input.userId === null) {
+    if (!holders.length) throw new HttpError(409, 'This task has not been handed off')
+    const previous = await namesOf(holders)
     await sequelize.transaction(async (transaction) => {
       await occurrence.update(
-        { handedOffToUserId: null, handedOffByUserId: null, handedOffAt: null, updatedBy: viewer.userId },
+        {
+          handedOffToUserId: null,
+          handedOffToUserIds: null,
+          handedOffByUserId: null,
+          handedOffAt: null,
+          updatedBy: viewer.userId,
+        },
         { transaction },
       )
       await TaskOccurrenceLog.create(
@@ -844,7 +1285,7 @@ export async function handOffOccurrence(
           fromStatus: occurrence.status,
           toStatus: occurrence.status,
           performedByUserId: viewer.userId,
-          note: input.note ?? `Taken back from ${previous ?? 'the person it was handed to'}`,
+          note: input.note ?? `Taken back from ${previous || 'the people it was handed to'}`,
           createdBy: viewer.userId,
         },
         { transaction },
@@ -853,19 +1294,26 @@ export async function handOffOccurrence(
     return loadOccurrence(id, locationId)
   }
 
-  if (input.userId === occurrence.handedOffToUserId) throw new HttpError(409, 'They already have this task')
-  if (input.userId === occurrence.assigneeUserId) {
-    throw new HttpError(400, 'This task is already assigned to them. Use "Take back" instead.')
+  const chosen = [...new Set(input.userIds ?? (input.userId ? [input.userId] : []))]
+  const [members, taken] = await Promise.all([peopleOfTask(occurrence), alreadyHave(occurrence)])
+  if (chosen.some((u) => taken.has(u))) {
+    throw new HttpError(409, 'One of the chosen people already has this task')
   }
-  const members = await departmentMembers(occurrence.locationId, occurrence.departmentId!)
-  if (!members.some((m) => m.id === input.userId)) {
+  if (!chosen.every((u) => members.some((m) => m.id === u))) {
     throw new HttpError(400, "A task can only be handed off to someone in the task's department")
   }
 
-  const toName = await displayName(input.userId)
+  const everyone = [...holders, ...chosen]
+  const toNames = await namesOf(chosen)
   await sequelize.transaction(async (transaction) => {
     await occurrence.update(
-      { handedOffToUserId: input.userId, handedOffByUserId: viewer.userId, handedOffAt: now, updatedBy: viewer.userId },
+      {
+        handedOffToUserId: everyone[0]!,
+        handedOffToUserIds: everyone,
+        handedOffByUserId: viewer.userId,
+        handedOffAt: now,
+        updatedBy: viewer.userId,
+      },
       { transaction },
     )
     await TaskOccurrenceLog.create(
@@ -875,7 +1323,7 @@ export async function handOffOccurrence(
         fromStatus: occurrence.status,
         toStatus: occurrence.status,
         performedByUserId: viewer.userId,
-        note: [`Handed off to ${toName ?? 'a colleague'}`, input.note].filter(Boolean).join(' — '),
+        note: [`Handed off to ${toNames || 'a colleague'}`, input.note].filter(Boolean).join(' — '),
         createdBy: viewer.userId,
       },
       { transaction },
@@ -885,7 +1333,7 @@ export async function handOffOccurrence(
   await notifyTaskHandedOff({
     checklist: occurrence.checklist!,
     occurrence,
-    toUserId: input.userId,
+    toUserIds: chosen,
     byName: await displayName(viewer.userId),
     note: input.note,
     handedOffAt: now,

@@ -6,12 +6,14 @@ import {
   listOccurrencesQuerySchema,
   submitOccurrenceSchema,
   taskOccurrenceIdParamSchema,
+  upcomingTasksQuerySchema,
 } from '../../../validations/taskChecklist.validation.js'
 import {
   completeMyTask,
   getMySummary,
   getMyTask,
   getMyTasks,
+  getMyUpcomingTasks,
   saveMyTaskProgress,
   startMyTask,
 } from '../controllers/taskChecklist.controller.js'
@@ -25,6 +27,7 @@ const validateId = validateParams(taskOccurrenceIdParamSchema)
 
 router.get('/summary', getMySummary)
 router.get('/tasks', validateQuery(listOccurrencesQuerySchema), getMyTasks)
+router.get('/upcoming', validateQuery(upcomingTasksQuerySchema), getMyUpcomingTasks)
 router.get('/tasks/:id', validateId, getMyTask)
 router.post('/tasks/:id/start', validateId, startMyTask)
 router.post(

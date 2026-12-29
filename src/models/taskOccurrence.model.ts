@@ -17,10 +17,14 @@ export interface TaskOccurrenceAttributes extends BaseAttributes {
   locationId: string
   /** The department at generation time, so reports survive reorganisation. */
   departmentId?: string | null
+  /** Every department it belongs to; `departmentId` is the first. */
+  departmentIds?: string[] | null
   /** Null for a SHARED occurrence: any member of the group can complete it. */
   assigneeUserId?: string | null
   /** When the assignee hands the task to a colleague: who does the work now. The assignee stays accountable. */
   handedOffToUserId?: string | null
+  /** Everyone it was handed to; `handedOffToUserId` is the first. */
+  handedOffToUserIds?: string[] | null
   handedOffByUserId?: string | null
   handedOffAt?: Date | null
   /** The period it covers, e.g. 2026-12-23#06:00. Unique with the assignment and assignee. */
@@ -44,8 +48,10 @@ export type TaskOccurrenceCreationAttributes = Optional<
   TaskOccurrenceAttributes,
   | 'id'
   | 'departmentId'
+  | 'departmentIds'
   | 'assigneeUserId'
   | 'handedOffToUserId'
+  | 'handedOffToUserIds'
   | 'handedOffByUserId'
   | 'handedOffAt'
   | 'status'
@@ -70,8 +76,10 @@ export class TaskOccurrence
   declare assignmentId: string
   declare locationId: string
   declare departmentId: string | null
+  declare departmentIds: string[] | null
   declare assigneeUserId: string | null
   declare handedOffToUserId: string | null
+  declare handedOffToUserIds: string[] | null
   declare handedOffByUserId: string | null
   declare handedOffAt: Date | null
   declare periodKey: string
@@ -105,8 +113,10 @@ TaskOccurrence.init(
     assignmentId: { type: DataTypes.UUID, allowNull: false },
     locationId: { type: DataTypes.UUID, allowNull: false },
     departmentId: { type: DataTypes.UUID, allowNull: true },
+    departmentIds: { type: DataTypes.JSON, allowNull: true },
     assigneeUserId: { type: DataTypes.UUID, allowNull: true },
     handedOffToUserId: { type: DataTypes.UUID, allowNull: true },
+    handedOffToUserIds: { type: DataTypes.JSON, allowNull: true },
     handedOffByUserId: { type: DataTypes.UUID, allowNull: true },
     handedOffAt: { type: DataTypes.DATE, allowNull: true },
     periodKey: { type: DataTypes.STRING(40), allowNull: false },

@@ -13,6 +13,8 @@ export interface TaskChecklistAttributes extends BaseAttributes {
   locationId: string
   /** The department the checklist belongs to (for reporting). Null = not tied to one. */
   departmentId?: string | null
+  /** Every department it belongs to; `departmentId` is the first. */
+  departmentIds?: string[] | null
   title: string
   description?: string | null
   scheduleType: TaskScheduleType
@@ -30,6 +32,7 @@ export type TaskChecklistCreationAttributes = Optional<
   TaskChecklistAttributes,
   | 'id'
   | 'departmentId'
+  | 'departmentIds'
   | 'description'
   | 'scheduleType'
   | 'scheduleConfig'
@@ -50,6 +53,7 @@ export class TaskChecklist
 {
   declare locationId: string
   declare departmentId: string | null
+  declare departmentIds: string[] | null
   declare title: string
   declare description: string | null
   declare scheduleType: TaskScheduleType
@@ -72,6 +76,7 @@ TaskChecklist.init(
     ...baseModelColumns,
     locationId: { type: DataTypes.UUID, allowNull: false },
     departmentId: { type: DataTypes.UUID, allowNull: true },
+    departmentIds: { type: DataTypes.JSON, allowNull: true },
     title: { type: DataTypes.STRING(200), allowNull: false },
     description: { type: DataTypes.TEXT, allowNull: true },
     scheduleType: {

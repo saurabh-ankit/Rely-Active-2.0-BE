@@ -176,7 +176,7 @@ export const notifyTaskOverdue = (input: {
 export const notifyTaskHandedOff = (input: {
   checklist: ChecklistRef
   occurrence: OccurrenceRef
-  toUserId: string
+  toUserIds: string[]
   byName?: string | null
   note?: string | null
   handedOffAt: Date
@@ -191,7 +191,7 @@ export const notifyTaskHandedOff = (input: {
     message: `${input.byName ?? 'Your admin'} handed "${input.checklist.title}" off to you. It is due by ${clock(input.occurrence.dueAt)}.${input.note ? ` Note: ${input.note}` : ''}`,
     severity: NotificationSeverity.INFO,
     dedupeKey: `task-handoff:${input.occurrence.id}:${input.handedOffAt.getTime()}`,
-    recipientUserIds: [input.toUserId],
+    recipientUserIds: input.toUserIds,
     actionValue: `${TASK_PAGE}?tab=my-tasks&taskId=${input.occurrence.id}`,
     payload: { occurrenceId: input.occurrence.id, checklistId: input.checklist.id, dueAt: input.occurrence.dueAt },
   })
@@ -215,5 +215,53 @@ export const notifyTaskCompleted = (input: {
     dedupeKey: `task-completed:${input.occurrence.id}`,
     recipientUserIds: input.recipientUserIds,
     actionValue: `${TASK_PAGE}?tab=dashboard&taskId=${input.occurrence.id}`,
+    payload: { occurrenceId: input.occurrence.id, checklistId: input.checklist.id },
+  })
+
+/** Items were done and wait for the reporting admin's approval. */
+export const notifyTaskNeedsApproval = (input: {
+  checklist: ChecklistRef
+  occurrence: OccurrenceRef
+  recipientUserIds: string[]
+  doneByName: string | null
+  items: string[]
+  at: Date
+}) =>
+  publish({
+    eventCode: 'TASK_NEEDS_APPROVAL',
+    entityType: 'TASK_OCCURRENCE',
+    entityId: input.occurrence.id,
+    entityLabel: input.checklist.title,
+    locationId: input.occurrence.locationId,
+    title: 'Task waiting for approval',
+    message: `${input.doneByName ?? 'A team member'} completed ${input.items.join(', ')} in "${input.checklist.title}".`,
+    severity: NotificationSeverity.INFO,
+    dedupeKey: `task-approval:${input.occurrence.id}:${input.at.getTime()}`,
+    recipientUserIds: input.recipientUserIds,
+    actionValue: `${TASK_PAGE}?taskId=${input.occurrence.id}`,
+    payload: { occurrenceId: input.occurrence.id, checklistId: input.checklist.id },
+  })
+
+/** An item was rejected and has to be done again. */
+export const notifyTaskItemRejected = (input: {
+  checklist: ChecklistRef
+  occurrence: OccurrenceRef
+  recipientUserIds: string[]
+  item: string
+  reason: string
+  at: Date
+}) =>
+  publish({
+    eventCode: 'TASK_ITEM_REJECTED',
+    entityType: 'TASK_OCCURRENCE',
+    entityId: input.occurrence.id,
+    entityLabel: input.checklist.title,
+    locationId: input.occurrence.locationId,
+    title: 'Checklist item rejected',
+    message: `"${input.item}" in "${input.checklist.title}" was rejected: ${input.reason}`,
+    severity: NotificationSeverity.WARNING,
+    dedupeKey: `task-rejected:${input.occurrence.id}:${input.at.getTime()}`,
+    recipientUserIds: input.recipientUserIds,
+    actionValue: `${TASK_PAGE}?tab=my-tasks&taskId=${input.occurrence.id}`,
     payload: { occurrenceId: input.occurrence.id, checklistId: input.checklist.id },
   })

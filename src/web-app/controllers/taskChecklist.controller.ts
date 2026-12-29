@@ -4,6 +4,7 @@ import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
 import { HttpError } from '../../middlewares/error/http-error.js'
 import { groupEvidenceFiles } from '../../middlewares/taskEvidenceUpload.js'
 import * as checklists from '../../services/taskChecklist.service.js'
+import { todayYmdLocal } from '../../utils/roster.util.js'
 import * as occurrences from '../../services/taskOccurrence.service.js'
 import { isUserSuperAdmin } from '../../services/superAdmin.service.js'
 import {
@@ -183,6 +184,32 @@ export async function listOccurrences(req: AuthenticatedRequest, res: Response):
   }
 }
 
+/** GET /location/:locationId/task-checklists/upcoming?date=YYYY-MM-DD */
+export async function listUpcoming(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const data = await occurrences.listUpcomingForAdmin(
+      locationOf(req),
+      await viewerOf(req),
+      req.query as unknown as { date: string; departmentId?: string },
+      todayYmdLocal(),
+    )
+    res.status(200).json({ success: true, message: 'Upcoming tasks fetched successfully', data })
+  } catch (err) {
+    sendError(res, err, 'List Upcoming Tasks Error:')
+  }
+}
+
+/** GET /location/:locationId/task-checklists/upcoming/mine?date= : my own tasks of a future day. */
+export async function listMyUpcoming(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const { date } = req.query as unknown as { date: string }
+    const data = await occurrences.listUpcomingTasks(locationOf(req), req.user!.id, date, todayYmdLocal())
+    res.status(200).json({ success: true, message: 'Upcoming tasks fetched successfully', data })
+  } catch (err) {
+    sendError(res, err, 'List My Upcoming Tasks Error:')
+  }
+}
+
 /** GET /location/:locationId/task-checklists/occurrences/:id */
 export async function getOccurrence(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
@@ -251,17 +278,18 @@ export async function getHandoffCandidates(req: AuthenticatedRequest, res: Respo
   }
 }
 
-/** POST /location/:locationId/task-checklists/occurrences/:id/handoff { userId | null, note? } */
+/** POST /location/:locationId/task-checklists/occurrences/:id/handoff { userIds | userId: null, note? } */
 export async function handOffOccurrence(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
-    const body = req.body as { userId: string | null; note?: string | null }
+    const body = req.body as { userId?: string | null; userIds?: string[]; note?: string | null }
     const data = await occurrences.handOffOccurrence(locationOf(req), req.params.id as string, await viewerOf(req), {
       userId: body.userId,
+      userIds: body.userIds,
       note: body.note ?? null,
     })
     res.status(200).json({
       success: true,
-      message: body.userId ? 'Task handed off' : 'Task taken back',
+      message: body.userIds || body.userId ? 'Task handed off' : 'Task taken back',
       data,
     })
   } catch (err) {
@@ -354,5 +382,24 @@ export async function exportTaskDashboard(req: AuthenticatedRequest, res: Respon
     res.status(200).send(buffer)
   } catch (err) {
     sendError(res, err, 'Export Task Dashboard Error:')
+  }
+}
+
+/** POST /location/:locationId/task-checklists/occurrences/:id/items/:itemId/review */
+export async function reviewOccurrenceItem(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const input = req.body as { decision: 'APPROVE' | 'REJECT'; reason: string | null }
+    const data = await occurrences.reviewOccurrenceItem(
+      locationOf(req),
+      req.params.id as string,
+      req.params.itemId as string,
+      await viewerOf(req),
+      input,
+    )
+    res
+      .status(200)
+      .json({ success: true, message: input.decision === 'APPROVE' ? 'Item approved' : 'Item rejected', data })
+  } catch (err) {
+    sendError(res, err, 'Review Task Item Error:')
   }
 }

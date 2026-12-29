@@ -6,6 +6,7 @@ import { handleTaskEvidenceUpload } from '../../middlewares/taskEvidenceUpload.j
 import { validateBody, validateParams, validateQuery } from '../../middlewares/validate/index.js'
 import {
   addAssignmentsSchema,
+  adminUpcomingQuerySchema,
   createChecklistSchema,
   allocationQuerySchema,
   dashboardQuerySchema,
@@ -13,11 +14,14 @@ import {
   handOffOccurrenceSchema,
   listOccurrencesQuerySchema,
   reopenOccurrenceSchema,
+  reviewItemSchema,
+  taskItemReviewParamsSchema,
   setChecklistStatusSchema,
   submitOccurrenceSchema,
   taskAssignmentParamsSchema,
   taskChecklistLocationParamsSchema,
   taskChecklistParamsSchema,
+  upcomingTasksQuerySchema,
   taskOccurrenceParamsSchema,
   updateChecklistSchema,
 } from '../../validations/taskChecklist.validation.js'
@@ -37,9 +41,12 @@ import {
   getOccurrence,
   handOffOccurrence,
   listChecklists,
+  listMyUpcoming,
   listOccurrences,
+  listUpcoming,
   removeAssignment,
   reopenOccurrence,
+  reviewOccurrenceItem,
   saveOccurrenceProgress,
   setChecklistStatus,
   startOccurrence,
@@ -121,6 +128,18 @@ router.get(
   listOccurrences,
 )
 router.get(
+  '/upcoming',
+  authorizeResource([DASHBOARD, CHECKLISTS], 'view'),
+  validateQuery(adminUpcomingQuerySchema),
+  listUpcoming,
+)
+router.get(
+  '/upcoming/mine',
+  authorizeResource(MY_TASKS, 'view'),
+  validateQuery(upcomingTasksQuerySchema),
+  listMyUpcoming,
+)
+router.get(
   '/occurrences/:id',
   authorizeResource(TASK_READERS, 'view'),
   validateParams(taskOccurrenceParamsSchema),
@@ -154,6 +173,14 @@ router.post(
   validateParams(taskOccurrenceParamsSchema),
   validateBody(reopenOccurrenceSchema),
   reopenOccurrence,
+)
+router.post(
+  '/occurrences/:id/items/:itemId/review',
+  // Who may review a given item is decided by the service: the doer's reporting admin
+  authorizeResource(TASK_READERS, 'view'),
+  validateParams(taskItemReviewParamsSchema),
+  validateBody(reviewItemSchema),
+  reviewOccurrenceItem,
 )
 router.get(
   '/occurrences/:id/handoff-candidates',

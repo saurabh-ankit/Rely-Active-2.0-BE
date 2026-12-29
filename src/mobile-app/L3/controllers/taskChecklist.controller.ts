@@ -47,11 +47,22 @@ export async function getMyTasks(req: AuthenticatedRequest, res: Response): Prom
       locationId,
       req.query as unknown as ListOccurrencesQuery,
       staffViewer(userId),
-      { mineOnly: true },
+      { mineOnly: true, dateField: 'dueAt' },
     )
     res.status(200).json({ success: true, message: 'Tasks fetched successfully', data })
   } catch (err) {
     sendError(res, err, 'L3 My Tasks Error:')
+  }
+}
+
+/** GET /mobile/l3/task-checklists/upcoming?date=YYYY-MM-DD */
+export async function getMyUpcomingTasks(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const { userId, locationId } = await staffContext(req)
+    const data = await occurrences.listUpcomingTasks(locationId, userId, req.query.date as string, todayYmdLocal())
+    res.status(200).json({ success: true, message: 'Upcoming tasks fetched successfully', data })
+  } catch (err) {
+    sendError(res, err, 'L3 Upcoming Tasks Error:')
   }
 }
 

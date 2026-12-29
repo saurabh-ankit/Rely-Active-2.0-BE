@@ -3,7 +3,11 @@ import sequelize from '../config/db/index.js'
 import { Department } from '../models/index.js'
 import { addDays, localToUtc } from '../utils/taskSchedule.util.js'
 import { todayYmdLocal } from '../utils/roster.util.js'
-import { localDaySql, num, pct, userNameSql, type Row } from './dashboardQuery.service.js'
+import { localDaySql, num, pct, sqlUtc, userNameSql, type Row } from './dashboardQuery.service.js'
+import { checklistPeople } from './taskOccurrence.service.js'
+import { heldBySql, holdersOf } from './taskChecklistHolders.js'
+import { departmentNames, departmentsOf, inDepartmentsSql, type Departmental } from './taskChecklistDepartments.js'
+import { reportingToOf } from './taskChecklistPeople.service.js'
 
 /**
  * Task checklist dashboards: how many tasks are done, pending, overdue and missed, by department, staff,
@@ -84,7 +88,7 @@ const statColumns = (t: string) => `
   COALESCE(SUM(${t}.status = 'COMPLETED'), 0) AS completed,
   COALESCE(SUM(${t}.status = 'COMPLETED' AND ${t}.completedOnTime = 1), 0) AS completedOnTime,
   COALESCE(SUM(${t}.status = 'COMPLETED' AND ${t}.completedOnTime = 0), 0) AS completedLate,
-  COALESCE(SUM(${t}.status IN ('PENDING', 'IN_PROGRESS')), 0) AS pending,
+  COALESCE(SUM(${t}.status IN ('PENDING', 'IN_PROGRESS', 'AWAITING_APPROVAL')), 0) AS pending,
   COALESCE(SUM(${t}.status = 'OVERDUE'), 0) AS overdue,
   COALESCE(SUM(${t}.status = 'MISSED'), 0) AS missed`
 
@@ -116,16 +120,154 @@ export function resolvePeriod(filters: DashboardFilters, today = todayYmdLocal()
   return { from: from < earliest ? earliest : from, to }
 }
 
+/** The shared checklists this person is on, for the person filter. */
+async function sharedChecklistsOf(userId: string): Promise<string[]> {
+  const rows = await sequelize.query<{ checklistId: string; locationId: string }>(
+    `SELECT DISTINCT checklistId, locationId FROM task_occurrences WHERE assigneeUserId IS NULL`,
+    { type: QueryTypes.SELECT },
+  )
+  const mine = await Promise.all(
+    rows.map(async (r) => ((await checklistPeople(r.checklistId, r.locationId)).includes(userId) ? r.checklistId : '')),
+  )
+  return ['', ...mine.filter(Boolean)]
+}
+
+interface WorkerTally {
+  total: number
+  completed: number
+  completedOnTime: number
+  completedLate: number
+  pending: number
+  overdue: number
+  missed: number
+}
+
+function tally(into: Map<string | null, WorkerTally>, id: string | null, row: Row): void {
+  const t = into.get(id) ?? {
+    total: 0,
+    completed: 0,
+    completedOnTime: 0,
+    completedLate: 0,
+    pending: 0,
+    overdue: 0,
+    missed: 0,
+  }
+  const status = String(row.status)
+  t.total += 1
+  if (status === 'COMPLETED') {
+    t.completed += 1
+    if (row.completedOnTime != null) t[num(row.completedOnTime) ? 'completedOnTime' : 'completedLate'] += 1
+  } else if (status === 'OVERDUE') t.overdue += 1
+  else if (status === 'MISSED') t.missed += 1
+  else t.pending += 1
+  into.set(id, t)
+}
+
+/**
+ * Stats per person and per reporting admin. A task one person was given or handed counts for them; a shared
+ * task counts for everyone on its checklist and anyone who did part of it, and once for each of their teams.
+ */
+async function workerStats(
+  where: string,
+  replacements: Record<string, unknown>,
+  onlyUserId: string | undefined,
+): Promise<{ staff: Row[]; team: Row[] }> {
+  const select = <T extends Row = Row>(sql: string, values = replacements) =>
+    sequelize.query<T>(sql, { replacements: values, type: QueryTypes.SELECT })
+  const [occurrences, doers] = await Promise.all([
+    select(`SELECT o.id, o.checklistId, o.locationId, o.status, o.completedOnTime, o.completedBy,
+        o.assigneeUserId, o.handedOffToUserId, o.handedOffToUserIds
+      FROM task_occurrences o WHERE ${where}`),
+    select(`SELECT i.occurrenceId, i.completedBy FROM task_occurrence_items i
+      JOIN task_occurrences o ON o.id = i.occurrenceId
+      WHERE ${where} AND i.completedBy IS NOT NULL`),
+  ])
+
+  const didPart = new Map<string, string[]>()
+  for (const row of doers) {
+    const key = String(row.occurrenceId)
+    didPart.set(key, [...(didPart.get(key) ?? []), String(row.completedBy)])
+  }
+  const people = new Map<string, Promise<string[]>>()
+  const managers = new Map<string, Promise<string | null>>()
+  const staff = new Map<string | null, WorkerTally>()
+  const team = new Map<string | null, WorkerTally>()
+
+  for (const row of occurrences) {
+    const locationId = String(row.locationId)
+    let workers: string[]
+    const holders = holdersOf(row as Parameters<typeof holdersOf>[0])
+    if (holders.length) workers = holders
+    else if (row.assigneeUserId) workers = [String(row.assigneeUserId)]
+    else {
+      const key = `${String(row.checklistId)}|${locationId}`
+      if (!people.has(key)) people.set(key, checklistPeople(String(row.checklistId), locationId))
+      const helpers = [...(didPart.get(String(row.id)) ?? []), ...(row.completedBy ? [String(row.completedBy)] : [])]
+      workers = [...new Set([...(await people.get(key)!), ...helpers])]
+    }
+    if (workers.length === 0) {
+      if (!onlyUserId) tally(staff, null, row)
+      continue
+    }
+    const teams = new Set<string | null>()
+    for (const worker of workers) {
+      if (onlyUserId && worker !== onlyUserId) continue
+      tally(staff, worker, row)
+      const key = `${worker}|${locationId}`
+      if (!managers.has(key)) managers.set(key, reportingToOf(worker, locationId))
+      teams.add(await managers.get(key)!)
+    }
+    for (const managerId of teams) tally(team, managerId, row)
+  }
+
+  const ids = [...new Set([...staff.keys(), ...team.keys()])].filter((id): id is string => !!id)
+  const names = new Map(
+    ids.length
+      ? (await select(`SELECT p.id, ${userNameSql('p.id')} AS name FROM users p WHERE p.id IN (:ids)`, { ids })).map(
+          (r) => [String(r.id), r.name],
+        )
+      : [],
+  )
+  const rows = (stats: Map<string | null, WorkerTally>): Row[] =>
+    worstFirst(stats).map(([id, t]) => ({ ...t, id, name: id ? (names.get(id) ?? null) : null }))
+  return { staff: rows(staff), team: rows(team) }
+}
+
+/** Stats per department. A task of several departments counts in each; a limited view shows only its own. */
+async function departmentStats(
+  where: string,
+  replacements: Record<string, unknown>,
+  only: string[] | null,
+): Promise<Row[]> {
+  const occurrences = await sequelize.query<Row>(
+    `SELECT o.status, o.completedOnTime, o.departmentId, o.departmentIds FROM task_occurrences o WHERE ${where}`,
+    { replacements, type: QueryTypes.SELECT },
+  )
+  const stats = new Map<string | null, WorkerTally>()
+  for (const row of occurrences) {
+    const all = departmentsOf(row as Departmental)
+    if (all.length === 0) tally(stats, null, row)
+    else for (const id of all) if (!only || only.includes(id)) tally(stats, id, row)
+  }
+  const names = await departmentNames([...stats.keys()].filter((id): id is string => !!id))
+  return worstFirst(stats).map(([id, t]) => ({ ...t, id, name: id ? (names.get(id) ?? null) : null }))
+}
+
+/** Worst completion rate first, so what needs chasing comes first. */
+const worstFirst = (stats: Map<string | null, WorkerTally>) =>
+  [...stats].sort(([, a], [, b]) => a.completed / a.total - b.completed / b.total || b.total - a.total)
+
 /** The WHERE clause (over task_occurrences `o`) and its replacements shared by every dashboard query. */
 function buildFilter(scope: DashboardScope, filters: DashboardFilters, period: { from: string; to: string }) {
   const replacements: Record<string, unknown> = {
-    from: localToUtc(period.from, '00:00'),
-    to: localToUtc(addDays(period.to, 1), '00:00'),
-    now: new Date(),
+    from: sqlUtc(localToUtc(period.from, '00:00')),
+    to: sqlUtc(localToUtc(addDays(period.to, 1), '00:00')),
+    now: sqlUtc(new Date()),
     loc: scope.locationId,
-    deptIds: scope.departmentIds ?? [],
-    dept: filters.departmentId ?? null,
+    deptIds: JSON.stringify(scope.departmentIds ?? []),
+    dept: JSON.stringify([filters.departmentId ?? '']),
     user: filters.userId ?? null,
+    userChecklists: [''] as string[],
   }
   const where = [
     "o.status <> 'CANCELLED'",
@@ -133,9 +275,12 @@ function buildFilter(scope: DashboardScope, filters: DashboardFilters, period: {
     'o.scheduledFor < :to',
     'o.scheduledFor <= :now',
     scope.locationId ? 'o.locationId = :loc' : '1=1',
-    scope.departmentIds ? 'o.departmentId IN (:deptIds)' : '1=1',
-    filters.departmentId ? 'o.departmentId = :dept' : '1=1',
-    filters.userId ? 'COALESCE(o.handedOffToUserId, o.assigneeUserId) = :user' : '1=1',
+    scope.departmentIds ? inDepartmentsSql('o', ':deptIds') : '1=1',
+    filters.departmentId ? inDepartmentsSql('o', ':dept') : '1=1',
+    filters.userId
+      ? `(${heldBySql('o', ':user')} OR (o.handedOffToUserId IS NULL AND (o.assigneeUserId = :user
+          OR (o.assigneeUserId IS NULL AND (o.completedBy = :user OR o.checklistId IN (:userChecklists))))))`
+      : '1=1',
   ].join(' AND ')
   return { where, replacements }
 }
@@ -169,6 +314,7 @@ export async function getTaskDashboard(scope: DashboardScope, filters: Dashboard
   }
 
   const { where, replacements } = buildFilter(scope, filters, period)
+  if (filters.userId) replacements.userChecklists = await sharedChecklistsOf(filters.userId)
   const q = <T extends Row = Row>(sql: string) => sequelize.query<T>(sql, { replacements, type: QueryTypes.SELECT })
 
   const group = (rows: Row[], fallbackName: string): DashboardGroup[] =>
@@ -178,14 +324,9 @@ export async function getTaskDashboard(scope: DashboardScope, filters: Dashboard
       ...toStats(row),
     }))
 
-  const [summaryRows, deptRows, checklistRows, staffRows, teamRows, trendRows, attentionRows] = await Promise.all([
+  const [summaryRows, departments, checklistRows, workers, trendRows, attentionRows] = await Promise.all([
     q(`SELECT ${statColumns('t')} FROM (SELECT o.* FROM task_occurrences o WHERE ${where}) t`),
-    q(`
-      SELECT t.departmentId AS id, d.name AS name, ${statColumns('t')}
-      FROM (SELECT o.* FROM task_occurrences o WHERE ${where}) t
-      LEFT JOIN departments d ON d.id = t.departmentId
-      GROUP BY t.departmentId, d.name
-      ORDER BY SUM(t.status = 'COMPLETED') / COUNT(*) ASC, COUNT(*) DESC`),
+    departmentStats(where, replacements, scope.departmentIds),
     q(`
       SELECT t.checklistId AS id, c.title AS name, ${statColumns('t')}
       FROM (SELECT o.* FROM task_occurrences o WHERE ${where}) t
@@ -193,38 +334,21 @@ export async function getTaskDashboard(scope: DashboardScope, filters: Dashboard
       GROUP BY t.checklistId, c.title
       ORDER BY SUM(t.status = 'COMPLETED') / COUNT(*) ASC, COUNT(*) DESC
       LIMIT 25`),
-    q(`
-      SELECT t.workerId AS id, ${userNameSql('t.workerId')} AS name, ${statColumns('t')}
-      FROM (SELECT o.*, COALESCE(o.handedOffToUserId, o.assigneeUserId) AS workerId FROM task_occurrences o WHERE ${where}) t
-      GROUP BY t.workerId
-      ORDER BY SUM(t.status = 'COMPLETED') / COUNT(*) ASC, COUNT(*) DESC
-      LIMIT 200`),
-    q(`
-      SELECT t.managerId AS id, ${userNameSql('t.managerId')} AS name, ${statColumns('t')}
-      FROM (
-        SELECT o.*, (
-          SELECT ul.reportingToId FROM user_locations ul
-          WHERE ul.userId = COALESCE(o.handedOffToUserId, o.assigneeUserId) AND ul.locId = o.locationId
-            AND ul.reportingToId IS NOT NULL AND ul.isDeleted = 0 AND ul.isActive = 1
-          LIMIT 1) AS managerId
-        FROM task_occurrences o WHERE ${where}
-      ) t
-      WHERE t.assigneeUserId IS NOT NULL
-      GROUP BY t.managerId
-      ORDER BY SUM(t.status = 'COMPLETED') / COUNT(*) ASC, COUNT(*) DESC
-      LIMIT 100`),
+    workerStats(where, replacements, filters.userId),
     q(`
       SELECT ${localDaySql('t.scheduledFor')} AS d, COUNT(*) AS total, SUM(t.status = 'COMPLETED') AS completed
       FROM (SELECT o.* FROM task_occurrences o WHERE ${where}) t
       GROUP BY d
       ORDER BY d ASC`),
     q(`
-      SELECT o.id, c.title AS checklistTitle, d.name AS departmentName, o.status, o.dueAt, o.locationId,
+      SELECT o.id, c.title AS checklistTitle,
+        (SELECT GROUP_CONCAT(d.name ORDER BY d.name SEPARATOR ', ') FROM departments d
+          WHERE JSON_CONTAINS(COALESCE(o.departmentIds, JSON_ARRAY(o.departmentId)), JSON_QUOTE(d.id))) AS departmentName,
+        o.status, o.dueAt, o.locationId,
         CASE WHEN o.assigneeUserId IS NULL THEN NULL ELSE ${userNameSql('COALESCE(o.handedOffToUserId, o.assigneeUserId)')} END AS assigneeName
       FROM task_occurrences o
       JOIN task_checklists c ON c.id = o.checklistId
-      LEFT JOIN departments d ON d.id = o.departmentId
-      WHERE ${where} AND o.status IN ('OVERDUE', 'PENDING', 'IN_PROGRESS')
+      WHERE ${where} AND o.status IN ('OVERDUE', 'PENDING', 'IN_PROGRESS', 'AWAITING_APPROVAL')
       ORDER BY (o.status = 'OVERDUE') DESC, o.dueAt ASC
       LIMIT 25`),
   ])
@@ -241,10 +365,10 @@ export async function getTaskDashboard(scope: DashboardScope, filters: Dashboard
   return {
     ...base,
     summary: toStats(summaryRows[0]),
-    byDepartment: group(deptRows, 'No department'),
+    byDepartment: group(departments, 'No department'),
     byChecklist: group(checklistRows, 'Checklist'),
-    byStaff: group(staffRows, 'Group tasks'),
-    byTeam: group(teamRows, 'No reporting admin'),
+    byStaff: group(workers.staff.slice(0, 200), 'Group tasks'),
+    byTeam: group(workers.team.slice(0, 100), 'No reporting admin'),
     trend,
     attention: attentionRows.map((row) => ({
       id: String(row.id),
@@ -291,7 +415,6 @@ export async function getTaskAllocation(
   if (scope.departmentIds && scope.departmentIds.length === 0) return empty
 
   const { where, replacements } = buildFilter(scope, filters, resolvePeriod(filters))
-  const q = <T extends Row = Row>(sql: string) => sequelize.query<T>(sql, { replacements, type: QueryTypes.SELECT })
   const toRows = (rows: Row[], kind: AllocationKind, fallback: string): AllocationRow[] =>
     rows.map((row) => ({
       id: row.id ? String(row.id) : null,
@@ -300,28 +423,10 @@ export async function getTaskAllocation(
       ...toStats(row),
     }))
 
-  const [staffRows, teamRows] = await Promise.all([
-    query.kind === 'Team'
-      ? Promise.resolve([] as Row[])
-      : q(`
-          SELECT t.workerId AS id, ${userNameSql('t.workerId')} AS name, ${statColumns('t')}
-          FROM (SELECT o.*, COALESCE(o.handedOffToUserId, o.assigneeUserId) AS workerId FROM task_occurrences o WHERE ${where}) t
-          GROUP BY t.workerId`),
-    query.kind === 'Individual'
-      ? Promise.resolve([] as Row[])
-      : q(`
-          SELECT t.managerId AS id, ${userNameSql('t.managerId')} AS name, ${statColumns('t')}
-          FROM (
-            SELECT o.*, (
-              SELECT ul.reportingToId FROM user_locations ul
-              WHERE ul.userId = COALESCE(o.handedOffToUserId, o.assigneeUserId) AND ul.locId = o.locationId
-                AND ul.reportingToId IS NOT NULL AND ul.isDeleted = 0 AND ul.isActive = 1
-              LIMIT 1) AS managerId
-            FROM task_occurrences o WHERE ${where}
-          ) t
-          WHERE t.assigneeUserId IS NOT NULL
-          GROUP BY t.managerId`),
-  ])
+  if (filters.userId) replacements.userChecklists = await sharedChecklistsOf(filters.userId)
+  const workers = await workerStats(where, replacements, filters.userId)
+  const staffRows = query.kind === 'Team' ? [] : workers.staff
+  const teamRows = query.kind === 'Individual' ? [] : workers.team
 
   const needle = query.search?.trim().toLowerCase()
   const all = [...toRows(teamRows, 'Team', 'No reporting admin'), ...toRows(staffRows, 'Individual', 'Group tasks')]

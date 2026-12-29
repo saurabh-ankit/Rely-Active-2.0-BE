@@ -6,6 +6,8 @@ import {
   occurrencesForDay,
   validateSchedule,
   type ChecklistSchedule,
+  upcomingDueOn,
+  upcomingRunning,
 } from './taskSchedule.util.js'
 
 const schedule = (over: Partial<ChecklistSchedule> & Pick<ChecklistSchedule, 'scheduleType'>): ChecklistSchedule => ({
@@ -160,5 +162,66 @@ describe('validateSchedule', () => {
     expect(validateSchedule(TaskScheduleType.DAILY, { windowDays: 0 })).toMatch(/1 to 366/)
     expect(validateSchedule(TaskScheduleType.DAILY, { dueTime: '25:00' })).toMatch(/HH:mm/)
     expect(validateSchedule(TaskScheduleType.DAILY, {})).toBeNull()
+  })
+})
+
+describe('upcomingDueOn', () => {
+  const daily = {
+    scheduleType: 'DAILY' as const,
+    scheduleConfig: { time: '13:30', dueTime: '18:00' },
+    startDate: '2026-12-28',
+    endDate: '2026-12-31',
+  }
+  const keys = (dueYmd: string, schedule = daily) =>
+    upcomingDueOn(schedule, dueYmd, '2026-12-28').map((p) => p.periodKey)
+
+  it('previews each later day up to the end date', () => {
+    expect(keys('2026-12-29')).toEqual(['2026-12-29'])
+    expect(keys('2026-12-31')).toEqual(['2026-12-31'])
+    expect(keys('2027-01-01')).toEqual([])
+  })
+
+  it('leaves out days whose tasks are already generated', () => {
+    expect(keys('2026-12-28')).toEqual([])
+  })
+
+  it('finds a multi-day task by its due day', () => {
+    const windowed = { ...daily, scheduleConfig: { windowDays: 2 } }
+    expect(keys('2026-12-30', windowed)).toEqual(['2026-12-29'])
+    // Opened today, so it is a real task, not a preview
+    expect(keys('2026-12-29', windowed)).toEqual([])
+  })
+})
+
+describe('upcomingRunning', () => {
+  const daily = {
+    scheduleType: 'DAILY' as const,
+    scheduleConfig: { time: '13:30', dueTime: '18:00' },
+    startDate: '2026-12-28',
+    endDate: '2026-12-31',
+  }
+  const keys = (range: { from?: string; to?: string }, schedule: Parameters<typeof upcomingRunning>[0] = daily) =>
+    upcomingRunning(schedule, range, '2026-12-28').map((p) => p.periodKey)
+
+  it('lists the future days inside the range', () => {
+    expect(keys({ from: '2026-12-29', to: '2026-12-29' })).toEqual(['2026-12-29'])
+    expect(keys({ from: '2027-01-01', to: '2027-01-05' })).toEqual([])
+    expect(keys({ from: '2026-12-28', to: '2026-12-28' })).toEqual([])
+  })
+
+  it('accepts a range with one end open', () => {
+    expect(keys({ from: '2026-12-30' })).toEqual(['2026-12-30', '2026-12-31'])
+    expect(keys({ to: '2026-12-30' })).toEqual(['2026-12-29', '2026-12-30'])
+  })
+
+  it('counts every day of a multi-day window', () => {
+    const windowed = { ...daily, scheduleConfig: { windowDays: 3 } }
+    expect(keys({ from: '2027-01-02', to: '2027-01-02' }, windowed)).toEqual(['2026-12-31'])
+  })
+
+  it('finds a one-time task on its day', () => {
+    const once = { ...daily, scheduleType: 'ONCE' as const, startDate: '2026-12-30', endDate: null }
+    expect(keys({ from: '2026-12-30', to: '2026-12-30' }, once)).toEqual(['O2026-12-30'])
+    expect(keys({ from: '2026-12-31', to: '2026-12-31' }, once)).toEqual([])
   })
 })

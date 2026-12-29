@@ -45,6 +45,8 @@ export class TaskOccurrenceLog
 TaskOccurrenceLog.init(
   {
     ...baseModelColumns,
+    // Several entries can be written within a second; milliseconds keep them in order
+    createdAt: { type: DataTypes.DATE(3), allowNull: false },
     occurrenceId: { type: DataTypes.UUID, allowNull: false },
     action: { type: DataTypes.ENUM(...Object.values(TaskOccurrenceLogAction)), allowNull: false },
     fromStatus: { type: DataTypes.STRING(20), allowNull: true },

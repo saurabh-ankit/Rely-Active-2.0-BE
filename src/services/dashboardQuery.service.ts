@@ -36,6 +36,12 @@ export const lastMonths = (n: number) => {
     return d.toISOString().slice(0, 7)
   })
 }
+/**
+ * A moment as raw-query replacement text in UTC, matching what the columns store. A Date passed as a replacement
+ * is written in the server's local time.
+ */
+export const sqlUtc = (d: Date) => d.toISOString().slice(0, 23).replace('T', ' ')
+
 /** SQL for a DATETIME column as a local day / month / hour. */
 export const localDaySql = (col: string) => `DATE(${col} + INTERVAL ${OFFSET_MIN} MINUTE)`
 export const localMonthSql = (col: string) => `DATE_FORMAT(${col} + INTERVAL ${OFFSET_MIN} MINUTE, '%Y-%m')`
