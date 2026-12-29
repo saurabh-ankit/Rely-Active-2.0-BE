@@ -12,7 +12,7 @@ import {
   type TicketChargeType,
 } from '../enums/serviceBilling.enum.js'
 import { TicketStatus } from '../enums/ticket.enum.js'
-import type { ServiceBillingTerms } from '../models/serviceBilling.model.js'
+import type { ServiceBillingTerms } from '../models/serviceBillingRule.model.js'
 import { CHARGE_TYPE_LABELS, isUsualCharge, residentTotal } from './serviceBilling.util.js'
 import { roundMoney } from './billing/dates.js'
 

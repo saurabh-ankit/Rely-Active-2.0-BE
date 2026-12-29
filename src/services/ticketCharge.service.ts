@@ -16,7 +16,7 @@ import { TicketCategory, TicketStatus } from '../enums/ticket.enum.js'
 import { HttpError } from '../middlewares/error/http-error.js'
 import {
   Department,
-  OutsourcedStaff,
+  OutsourcedVendor,
   PropertyUnit,
   Resident,
   ServiceBillingAuditLog,
@@ -107,7 +107,7 @@ async function outsourcedRoleFor(userId: string | null, departmentId: string | n
   if (!userId || !departmentId) return null
   const tx = transaction ?? null
   const flowDepartments = await sameFlowDepartmentIds(departmentId, transaction)
-  const rows = await OutsourcedStaff.findAll({
+  const rows = await OutsourcedVendor.findAll({
     where: { userId, departmentId: { [Op.in]: flowDepartments } },
     attributes: ['departmentId', 'agencyName', 'commissionType', 'commissionValue'],
     transaction: tx,
@@ -304,7 +304,7 @@ interface ChargeContext {
   ticket: Ticket
   billing: TicketBilling
   /** The assigned person's outsourced role, or null when they are in-house. */
-  role: OutsourcedStaff | null
+  role: OutsourcedVendor | null
   outsourced: boolean
   hasBill: boolean
   charges: TicketCharge[]
@@ -838,7 +838,7 @@ export async function getChargingOfTickets(tickets: Ticket[]): Promise<Map<strin
     TicketBilling.findAll({ where: { ticketId: ids } }),
     TicketCharge.findAll({ where: { ticketId: ids, isDeleted: false }, order: LINE_ORDER }),
     Department.findAll({ where: { id: departmentIds }, attributes: ['id', 'code', 'flowCode', 'name'] }),
-    OutsourcedStaff.findAll({ where: { userId: assignees }, attributes: ['userId'] }),
+    OutsourcedVendor.findAll({ where: { userId: assignees }, attributes: ['userId'] }),
     TicketVendorSettlement.findAll({ where: { ticketId: ids } }),
   ])
   const singleAmounts = tickets.filter((t) => Number(t.invoiceAmount) > 0).map((t) => t.id)

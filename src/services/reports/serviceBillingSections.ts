@@ -21,7 +21,7 @@ const ticketFlat = `COALESCE(t.unitId, ${residentFlatSql('t.residentId')})`
 const CLOSED_AT = 'COALESCE(t.closedAt, s.createdAt)'
 
 const agencySql = (userCol: string) => `(SELECT GROUP_CONCAT(DISTINCT NULLIF(TRIM(o.agencyName), '') SEPARATOR ', ')
-  FROM outsourced_staff o WHERE o.userId = ${userCol})`
+  FROM outsourced_vendors o WHERE o.userId = ${userCol})`
 
 const voidStatuses = VOID_INVOICE_STATUSES.map((s) => `'${s}'`).join(', ')
 /** The number of the live invoice a charge line is on. */

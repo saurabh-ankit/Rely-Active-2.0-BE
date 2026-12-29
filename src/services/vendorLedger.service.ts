@@ -57,7 +57,7 @@ export async function listVendorAccounts(locationId: string, { from, to, departm
     q(
       `SELECT x.*, ${userNameSql('x.vendorUserId')} AS name,
         (SELECT GROUP_CONCAT(DISTINCT NULLIF(TRIM(o.agencyName), '') SEPARATOR ', ')
-          FROM outsourced_staff o WHERE o.userId = x.vendorUserId) AS agencyName
+          FROM outsourced_vendors o WHERE o.userId = x.vendorUserId) AS agencyName
       FROM (
         SELECT s.vendorUserId, SUM(${EARNED_DAY} BETWEEN :from AND :to) AS tickets,
           SUM(IF(${EARNED_DAY} BETWEEN :from AND :to, s.payableAmount, 0)) AS earned,

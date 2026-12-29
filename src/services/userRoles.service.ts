@@ -17,7 +17,7 @@ import { RETIRED_ROLE_CODES, retiredRoleMessage } from '../utils/reportingAdmin.
 import { DEPARTMENT_FLOWS, flowOf, isAdminOnlyDepartment } from '../utils/departmentFlow.util.js'
 import { businessClock } from '../utils/roster.util.js'
 import { syncStaffAmenities } from './staffAmenity.service.js'
-import { isOutsourcedOnly, syncOutsourcedStaff } from './serviceBilling.service.js'
+import { isOutsourcedOnly, syncOutsourcedVendors } from './serviceBilling.service.js'
 import { outsourcedInputSchema, type OutsourcedInput } from '../validations/serviceBilling.validation.js'
 
 /**
@@ -814,7 +814,7 @@ export async function syncUserRoles(params: {
     const departmentId = departmentBefore.get(row.id)
     if (departmentId) heldBefore.set(departmentId, [...(heldBefore.get(departmentId) || []), row.locId])
   }
-  await syncOutsourcedStaff({ userId, roles, heldBefore, operatingUserId, transaction })
+  await syncOutsourcedVendors({ userId, roles, heldBefore, operatingUserId, transaction })
   // Now also in-house: they log in from here on, with the usual first password when none was set.
   if (hadNoLogin && !(await isOutsourcedOnly(userId, transaction))) {
     await User.update(

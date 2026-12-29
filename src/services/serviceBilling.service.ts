@@ -8,12 +8,13 @@ import {
   JobCategory,
   ServiceBillingAuditLog,
   ServiceBillingRule,
-  OutsourcedStaff,
+  OutsourcedVendor,
   User,
   UserDetail,
   UserLocation,
 } from '../models/index.js'
-import type { ServiceBillingTerms, OutsourcedDetails } from '../models/serviceBilling.model.js'
+import type { ServiceBillingTerms } from '../models/serviceBillingRule.model.js'
+import type { OutsourcedDetails } from '../models/outsourcedVendor.model.js'
 import { TICKET_FLOWS, flowOf } from '../utils/departmentFlow.util.js'
 import {
   COMMISSION_FIELDS,
@@ -283,7 +284,7 @@ export async function listRuleHistory(locationId: string, { page, limit }: Servi
 
 /** User include for the outsourced roles: payment details only for people who manage employees. */
 export const outsourcedInclude = (withPaymentDetails: boolean) => ({
-  model: OutsourcedStaff,
+  model: OutsourcedVendor,
   as: 'outsourcedRoles',
   required: false,
   ...(withPaymentDetails ? {} : { attributes: ['id', 'departmentId', 'agencyName'] }),
@@ -294,7 +295,7 @@ const postingKey = (userId: string, departmentId: string | null | undefined) => 
 /** Which of these people's roles are outsourced: `get(userId, departmentId)` is undefined when in-house. */
 export async function findOutsourcedPostings(userIds: string[]) {
   const rows = userIds.length
-    ? await OutsourcedStaff.findAll({
+    ? await OutsourcedVendor.findAll({
         where: { userId: { [Op.in]: userIds } },
         attributes: ['userId', 'departmentId', 'agencyName'],
       })
@@ -308,7 +309,7 @@ export async function findOutsourcedPostings(userIds: string[]) {
 /** Whether every role of this person is outsourced: they do not use the app, so they have no login. */
 export async function isOutsourcedOnly(userId: string, transaction?: Transaction): Promise<boolean> {
   const tx = transaction ? { transaction } : {}
-  const outsourced = await OutsourcedStaff.findAll({ where: { userId }, attributes: ['departmentId'], ...tx })
+  const outsourced = await OutsourcedVendor.findAll({ where: { userId }, attributes: ['departmentId'], ...tx })
   if (outsourced.length === 0) return false
   const roles = await UserLocation.findAll({ where: { userId, isDeleted: false }, attributes: ['departmentId'], ...tx })
   return roles.length > 0 && roles.every((r) => outsourced.some((o) => o.departmentId === r.departmentId))
@@ -327,7 +328,7 @@ export interface OutsourcedRole {
  * Writes which of a person's roles are outsourced. Called by syncUserRoles, in its transaction.
  * `heldBefore`: departmentId → properties of the roles the person had until now.
  */
-export async function syncOutsourcedStaff(params: {
+export async function syncOutsourcedVendors(params: {
   userId: string
   roles: OutsourcedRole[]
   heldBefore: Map<string, string[]>
@@ -335,7 +336,7 @@ export async function syncOutsourcedStaff(params: {
   transaction: Transaction
 }): Promise<void> {
   const { userId, roles, heldBefore, operatingUserId, transaction } = params
-  const rows = await OutsourcedStaff.findAll({ where: { userId }, transaction, lock: transaction.LOCK.UPDATE })
+  const rows = await OutsourcedVendor.findAll({ where: { userId }, transaction, lock: transaction.LOCK.UPDATE })
   if (rows.length === 0 && !roles.some((r) => r.outsourced)) return
 
   const departmentIds = [...new Set([...rows.map((r) => r.departmentId), ...roles.map((r) => r.departmentId)])]
@@ -351,7 +352,7 @@ export async function syncOutsourcedStaff(params: {
     departmentId && heldBefore.has(departmentId) ? rows.find((r) => r.departmentId === departmentId) : undefined
 
   interface Plan {
-    row: OutsourcedStaff | undefined
+    row: OutsourcedVendor | undefined
     before: OutsourcedDetails | null
     after: OutsourcedDetails | null
     departmentId: string
@@ -405,7 +406,7 @@ export async function syncOutsourcedStaff(params: {
   // Rows that end or change department go first, so two roles can swap departments (unique per department).
   const staying = new Set(plans.filter((p) => p.after && p.row?.departmentId === p.departmentId).map((p) => p.row!.id))
   const leaving = rows.filter((r) => !staying.has(r.id)).map((r) => r.id)
-  if (leaving.length > 0) await OutsourcedStaff.destroy({ where: { id: { [Op.in]: leaving } }, transaction })
+  if (leaving.length > 0) await OutsourcedVendor.destroy({ where: { id: { [Op.in]: leaving } }, transaction })
 
   const changed = plans
     .map((p) => ({ ...p, changes: diffOutsourced(p.before, p.after) }))
@@ -427,7 +428,7 @@ export async function syncOutsourcedStaff(params: {
     if (after && row && staying.has(row.id)) {
       await row.update({ ...after, updatedBy: operatingUserId }, { transaction })
     } else if (after) {
-      await OutsourcedStaff.create(
+      await OutsourcedVendor.create(
         {
           id,
           userId,

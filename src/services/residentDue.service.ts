@@ -15,7 +15,7 @@ import {
   VendorPayment,
 } from '../models/index.js'
 import { PettyCashType } from '../models/pettyCash.model.js'
-import { ExpenseRecoveryType } from '../models/serviceBilling.model.js'
+import { ExpenseRecoveryType } from '../models/expenseRecoveryEntry.model.js'
 import { VendorPaymentSourceType, type VendorPaymentAttributes } from '../models/vendorPayment.model.js'
 import { roundMoney } from '../utils/billing/dates.js'
 import { combineDues, residentDue, type DueAmounts, type ResidentDueStatus } from '../utils/residentCharging.util.js'

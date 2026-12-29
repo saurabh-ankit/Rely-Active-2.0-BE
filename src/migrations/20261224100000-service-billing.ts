@@ -8,7 +8,7 @@ import { DataTypes, type QueryInterface } from 'sequelize'
  * - ticket_billing: the rule as it applied to one ticket, so later rule edits leave the ticket alone.
  * - ticket_charges: what a ticket costs, line by line (service and materials apart).
  * - ticket_vendor_settlements: what an outsourced employee is owed for a ticket, and what was paid.
- * - outsourced_staff: a person's R&M or Concierge role is outsourced, with their vendor details.
+ * - outsourced_vendors: a person's R&M or Concierge role is outsourced, with their vendor details.
  *   No row = in-house. Its own table, so nothing about user_locations changes.
  * - service_billing_audit_logs: one row per changed field; rows of one save share a changeId.
  *
@@ -151,7 +151,7 @@ const TABLES = {
     deletionReason: optionalText(500),
     ...auditColumns,
   },
-  outsourced_staff: {
+  outsourced_vendors: {
     id,
     userId: fk('users', 'CASCADE', false),
     departmentId: fk('departments', 'CASCADE', false),
@@ -221,7 +221,7 @@ const INDEXES: { table: keyof typeof TABLES; name: string; fields: string[]; uni
     fields: ['settlementId', 'receiptId'],
     unique: true,
   },
-  { table: 'outsourced_staff', name: 'uq_outsourced_staff_role', fields: ['userId', 'departmentId'], unique: true },
+  { table: 'outsourced_vendors', name: 'uq_outsourced_vendors_role', fields: ['userId', 'departmentId'], unique: true },
   { table: 'service_billing_audit_logs', name: 'idx_service_billing_audit_change', fields: ['changeId'] },
   { table: 'service_billing_audit_logs', name: 'idx_service_billing_audit_ticket', fields: ['ticketId'] },
   { table: 'expense_recovery_entries', name: 'idx_expense_recovery_source', fields: ['sourceId'] },
