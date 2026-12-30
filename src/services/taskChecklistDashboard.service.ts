@@ -6,7 +6,7 @@ import { todayYmdLocal } from '../utils/roster.util.js'
 import { localDaySql, num, pct, sqlUtc, userNameSql, type Row } from './dashboardQuery.service.js'
 import { checklistPeople } from './taskOccurrence.service.js'
 import { heldBySql, holdersOf } from './taskChecklistHolders.js'
-import { departmentNames, departmentsOf, inDepartmentsSql, type Departmental } from './taskChecklistDepartments.js'
+import { departmentNames, inDepartmentsSql } from './taskChecklistDepartments.js'
 import { reportingToOf } from './taskChecklistPeople.service.js'
 
 /**
@@ -239,13 +239,19 @@ async function departmentStats(
   replacements: Record<string, unknown>,
   only: string[] | null,
 ): Promise<Row[]> {
-  const occurrences = await sequelize.query<Row>(
-    `SELECT o.status, o.completedOnTime, o.departmentId, o.departmentIds FROM task_occurrences o WHERE ${where}`,
+  const links = await sequelize.query<Row>(
+    `SELECT o.id, o.status, o.completedOnTime, l.departmentId
+     FROM task_occurrences o LEFT JOIN task_occurrence_departments l ON l.occurrenceId = o.id WHERE ${where}`,
     { replacements, type: QueryTypes.SELECT },
   )
+  const occurrences = new Map<string, { row: Row; departmentIds: string[] }>()
+  for (const row of links) {
+    const entry = occurrences.get(String(row.id)) ?? { row, departmentIds: [] }
+    if (row.departmentId) entry.departmentIds.push(String(row.departmentId))
+    occurrences.set(String(row.id), entry)
+  }
   const stats = new Map<string | null, WorkerTally>()
-  for (const row of occurrences) {
-    const all = departmentsOf(row as Departmental)
+  for (const { row, departmentIds: all } of occurrences.values()) {
     if (all.length === 0) tally(stats, null, row)
     else for (const id of all) if (!only || only.includes(id)) tally(stats, id, row)
   }
@@ -264,8 +270,8 @@ function buildFilter(scope: DashboardScope, filters: DashboardFilters, period: {
     to: sqlUtc(localToUtc(addDays(period.to, 1), '00:00')),
     now: sqlUtc(new Date()),
     loc: scope.locationId,
-    deptIds: JSON.stringify(scope.departmentIds ?? []),
-    dept: JSON.stringify([filters.departmentId ?? '']),
+    deptIds: scope.departmentIds?.length ? scope.departmentIds : [''],
+    dept: filters.departmentId ?? '',
     user: filters.userId ?? null,
     userChecklists: [''] as string[],
   }
@@ -275,8 +281,8 @@ function buildFilter(scope: DashboardScope, filters: DashboardFilters, period: {
     'o.scheduledFor < :to',
     'o.scheduledFor <= :now',
     scope.locationId ? 'o.locationId = :loc' : '1=1',
-    scope.departmentIds ? inDepartmentsSql('o', ':deptIds') : '1=1',
-    filters.departmentId ? inDepartmentsSql('o', ':dept') : '1=1',
+    scope.departmentIds ? inDepartmentsSql('TaskOccurrence', 'o', ':deptIds') : '1=1',
+    filters.departmentId ? inDepartmentsSql('TaskOccurrence', 'o', ':dept') : '1=1',
     filters.userId
       ? `(${heldBySql('o', ':user')} OR (o.handedOffToUserId IS NULL AND (o.assigneeUserId = :user
           OR (o.assigneeUserId IS NULL AND (o.completedBy = :user OR o.checklistId IN (:userChecklists))))))`
@@ -343,7 +349,7 @@ export async function getTaskDashboard(scope: DashboardScope, filters: Dashboard
     q(`
       SELECT o.id, c.title AS checklistTitle,
         (SELECT GROUP_CONCAT(d.name ORDER BY d.name SEPARATOR ', ') FROM departments d
-          WHERE JSON_CONTAINS(COALESCE(o.departmentIds, JSON_ARRAY(o.departmentId)), JSON_QUOTE(d.id))) AS departmentName,
+          JOIN task_occurrence_departments l ON l.departmentId = d.id WHERE l.occurrenceId = o.id) AS departmentName,
         o.status, o.dueAt, o.locationId,
         CASE WHEN o.assigneeUserId IS NULL THEN NULL ELSE ${userNameSql('COALESCE(o.handedOffToUserId, o.assigneeUserId)')} END AS assigneeName
       FROM task_occurrences o

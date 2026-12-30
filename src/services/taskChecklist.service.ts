@@ -41,10 +41,14 @@ import { todayYmdLocal } from '../utils/roster.util.js'
 import { addDays, localToUtc, occurrencesForDay, upcomingRunning } from '../utils/taskSchedule.util.js'
 import { sqlUtc } from './dashboardQuery.service.js'
 import {
+  departmentsInclude,
   departmentsOf,
   inDepartments,
   nameDepartments,
+  setChecklistDepartments,
+  setOccurrenceDepartments,
   sharesDepartment,
+  withoutDepartment,
   type Departmental,
 } from './taskChecklistDepartments.js'
 
@@ -126,7 +130,7 @@ const userInclude = (as: string) => ({
 })
 
 const checklistInclude = [
-  { model: Department, as: 'department', attributes: ['id', 'name', 'code'], required: false },
+  departmentsInclude(),
   {
     model: TaskChecklistItem,
     as: 'items',
@@ -199,7 +203,7 @@ export async function listChecklists(locationId: string, actor: TaskActor, query
     limit: query.limit,
     offset: (query.page - 1) * query.limit,
   })
-  await nameDepartments(rows)
+  nameDepartments(rows)
   const ids = rows.map((r) => r.id)
   const progress = await progressOf(ids)
   // The totals cover the whole run; "latest" follows the chosen days
@@ -394,7 +398,7 @@ async function loadChecklist(locationId: string, id: string, transaction?: Trans
     ...(transaction ? { transaction } : {}),
   })
   if (!checklist) throw new HttpError(404, 'Checklist not found')
-  await nameDepartments([checklist])
+  nameDepartments([checklist])
   return checklist
 }
 
@@ -514,8 +518,6 @@ export async function createChecklists(
       const row = await TaskChecklist.create(
         {
           locationId,
-          departmentId: departmentIds[0] ?? null,
-          departmentIds,
           title: input.title,
           description: input.description ?? null,
           scheduleType: input.scheduleType,
@@ -529,6 +531,7 @@ export async function createChecklists(
         },
         { transaction },
       )
+      await setChecklistDepartments(row.id, departmentIds, transaction)
       await TaskChecklistItem.bulkCreate(
         input.items.map((item, index) => ({
           checklistId: row.id,
@@ -696,7 +699,6 @@ export async function updateChecklist(
       {
         ...(input.title !== undefined ? { title: input.title } : {}),
         ...(input.description !== undefined ? { description: input.description } : {}),
-        ...(departmentIds ? { departmentId: departmentIds[0] ?? null, departmentIds } : {}),
         ...(input.scheduleType !== undefined ? { scheduleType: input.scheduleType } : {}),
         ...(input.scheduleConfig !== undefined ? { scheduleConfig: input.scheduleConfig } : {}),
         startDate,
@@ -714,16 +716,18 @@ export async function updateChecklist(
     // checklist is moved to another department, its still-open tasks (and any that never had a department) follow it;
     // finished tasks keep the department they were done under.
     if (departmentIds) {
-      await TaskOccurrence.update(
-        { departmentId: departmentIds[0] ?? null, departmentIds, updatedBy: actor.userId },
-        {
-          where: {
-            checklistId: checklist.id,
-            [Op.or]: [{ status: { [Op.in]: [...OPEN_OCCURRENCE_STATUSES] } }, { departmentId: null }],
-          },
-          transaction,
+      await setChecklistDepartments(checklist.id, departmentIds, transaction)
+      const moved = await TaskOccurrence.findAll({
+        where: {
+          checklistId: checklist.id,
+          [Op.or]: [{ status: { [Op.in]: [...OPEN_OCCURRENCE_STATUSES] } }, withoutDepartment()],
         },
-      )
+        attributes: ['id'],
+        transaction,
+      })
+      const ids = moved.map((o) => o.id)
+      await TaskOccurrence.update({ updatedBy: actor.userId }, { where: { id: { [Op.in]: ids } }, transaction })
+      await setOccurrenceDepartments(ids, departmentIds, transaction)
     }
   })
   if (input.status !== undefined && input.status !== checklist.status) {
@@ -905,7 +909,15 @@ export async function addAssignments(
 export async function removeAssignment(locationId: string, assignmentId: string, actor: TaskActor): Promise<void> {
   const assignment = await TaskChecklistAssignment.findOne({
     where: { id: assignmentId, isDeleted: false },
-    include: [{ model: TaskChecklist, as: 'checklist', where: { locationId, isDeleted: false }, required: true }],
+    include: [
+      {
+        model: TaskChecklist,
+        as: 'checklist',
+        where: { locationId, isDeleted: false },
+        required: true,
+        include: [departmentsInclude()],
+      },
+    ],
   })
   if (!assignment?.checklist) throw new HttpError(404, 'Assignment not found')
   if (!canSee(actor, assignment.checklist))

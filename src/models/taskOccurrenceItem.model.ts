@@ -71,7 +71,6 @@ export class TaskOccurrenceItem
   declare reviewedBy: string | null
   declare reviewedAt: Date | null
   declare rejectionReason: string | null
-
   declare occurrence?: TaskOccurrence
   declare checklistItem?: TaskChecklistItem
   declare completedByUser?: User | null

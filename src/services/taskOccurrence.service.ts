@@ -10,7 +10,6 @@ import {
 import { HttpError } from '../middlewares/error/http-error.js'
 import { uploadFileToS3 } from '../middlewares/s3/index.js'
 import {
-  Department,
   TaskChecklist,
   TaskChecklistAssignment,
   TaskChecklistItem,
@@ -38,7 +37,15 @@ import {
   superAdminIds,
   userDepartmentIds,
 } from './taskChecklistPeople.service.js'
-import { departmentsOf, inDepartments, nameDepartments, sharesDepartment } from './taskChecklistDepartments.js'
+import {
+  departmentsInclude,
+  departmentsOf,
+  departmentSummary,
+  inDepartments,
+  nameDepartments,
+  setOccurrenceDepartments,
+  sharesDepartment,
+} from './taskChecklistDepartments.js'
 import { heldBy, holdersOf } from './taskChecklistHolders.js'
 import {
   addDays,
@@ -132,6 +139,7 @@ export async function generateOccurrences(options: GenerateOptions): Promise<num
       ...(options.locationId ? { locationId: options.locationId } : {}),
     },
     include: [
+      departmentsInclude(),
       { model: TaskChecklistItem, as: 'items', where: { isDeleted: false, isActive: true }, required: true },
       {
         model: TaskChecklistAssignment,
@@ -170,8 +178,6 @@ export async function generateOccurrences(options: GenerateOptions): Promise<num
             checklistId: checklist.id,
             assignmentId: anchor.id,
             locationId: checklist.locationId,
-            departmentId: checklist.departmentId,
-            departmentIds: departmentsOf(checklist),
             assigneeUserId: null,
             periodKey: plan.periodKey,
             scheduledFor: plan.scheduledFor,
@@ -180,6 +186,7 @@ export async function generateOccurrences(options: GenerateOptions): Promise<num
           },
           { transaction },
         )
+        await setOccurrenceDepartments([occurrence.id], departmentsOf(checklist), transaction)
         await TaskOccurrenceItem.bulkCreate(
           (checklist.items ?? []).map((item) => ({ occurrenceId: occurrence.id, checklistItemId: item.id })),
           { transaction },
@@ -276,7 +283,7 @@ export async function sweepOccurrences(now = new Date()): Promise<SweepResult> {
   // 3. Overdue notices (once each)
   const needOverdueNotice = await TaskOccurrence.findAll({
     where: { status: TaskOccurrenceStatus.OVERDUE, overdueNotifiedAt: null, dueAt: { [Op.lte]: now } },
-    include: [activeChecklist, { model: TaskChecklistAssignment, as: 'assignment' }],
+    include: [activeChecklist, { model: TaskChecklistAssignment, as: 'assignment' }, departmentsInclude()],
     limit: 500,
   })
   for (const occurrence of needOverdueNotice) {
@@ -453,7 +460,7 @@ const listInclude = [
     as: 'checklist',
     attributes: ['id', 'title', 'description', 'scheduleType', 'status'],
   },
-  { model: Department, as: 'department', attributes: ['id', 'name', 'code'], required: false },
+  departmentsInclude(),
   {
     model: User,
     as: 'assignee',
@@ -505,7 +512,7 @@ export async function listOccurrences(
     limit: query.limit,
     offset: (query.page - 1) * query.limit,
   })
-  await nameDepartments(rows)
+  nameDepartments(rows)
   await nameHolders(rows)
   const names = await sharedNames(rows)
   return {
@@ -536,15 +543,14 @@ async function upcomingChecklists(where: WhereOptions, plan: (checklist: TaskChe
         where: { isDeleted: false, isActive: true },
         required: true,
       },
-      { model: Department, as: 'department', attributes: ['id', 'name'], required: false },
+      departmentsInclude(),
     ],
   })
-  await nameDepartments(checklists)
   return checklists.flatMap((checklist) => {
     const planned = plan(checklist)
     if (planned.length === 0) return []
-    const { department } = checklist as TaskChecklist & { department?: Department | null }
-    return [{ checklist, planned, department: department ? { id: department.id, name: department.name } : null }]
+    const summary = departmentSummary(checklist)
+    return [{ checklist, planned, department: summary && { id: summary.id, name: summary.name } }]
   })
 }
 
@@ -625,7 +631,7 @@ async function loadOccurrence(id: string, locationId: string | null, transaction
     include: [
       { model: TaskChecklist, as: 'checklist' },
       { model: TaskChecklistAssignment, as: 'assignment' },
-      { model: Department, as: 'department', attributes: ['id', 'name', 'code'], required: false },
+      departmentsInclude(),
       {
         model: User,
         as: 'assignee',
@@ -738,7 +744,7 @@ export async function getOccurrence(locationId: string | null, id: string, viewe
     ],
     order: [['createdAt', 'ASC']],
   })
-  await nameDepartments([occurrence])
+  nameDepartments([occurrence])
   await nameHolders([occurrence])
   const sharedWith = (await sharedNames([occurrence])).get(occurrence.checklistId) ?? []
   const open = (OPEN as TaskOccurrenceStatus[]).includes(occurrence.status)

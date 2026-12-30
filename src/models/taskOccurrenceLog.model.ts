@@ -38,7 +38,6 @@ export class TaskOccurrenceLog
   declare toStatus: string | null
   declare performedByUserId: string | null
   declare note: string | null
-
   declare performedBy?: User | null
 }
 

@@ -55,7 +55,6 @@ export class TaskChecklistAssignment
   declare assignedBy: string | null
   declare isActive: boolean
   declare isDeleted: boolean
-
   declare checklist?: TaskChecklist
   declare department?: Department | null
   declare user?: User | null

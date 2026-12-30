@@ -1739,11 +1739,17 @@ import { TaskChecklistAssignment } from './taskChecklistAssignment.model.js'
 import { TaskOccurrence } from './taskOccurrence.model.js'
 import { TaskOccurrenceItem } from './taskOccurrenceItem.model.js'
 import { TaskOccurrenceLog } from './taskOccurrenceLog.model.js'
+import { TaskChecklistDepartment } from './taskChecklistDepartment.model.js'
+import { TaskOccurrenceDepartment } from './taskOccurrenceDepartment.model.js'
 
 Property.hasMany(TaskChecklist, { foreignKey: 'locationId', as: 'taskChecklists' })
-TaskChecklist.belongsTo(Property, { foreignKey: 'locationId', as: 'property' })
-Department.hasMany(TaskChecklist, { foreignKey: 'departmentId', as: 'taskChecklists', constraints: false })
-TaskChecklist.belongsTo(Department, { foreignKey: 'departmentId', as: 'department', constraints: false })
+TaskChecklist.belongsTo(Property, { foreignKey: 'locationId', as: 'locId' })
+TaskChecklist.belongsToMany(Department, {
+  through: { model: TaskChecklistDepartment, unique: false },
+  foreignKey: 'checklistId',
+  otherKey: 'departmentId',
+  as: 'departments',
+})
 
 TaskChecklist.hasMany(TaskChecklistItem, { foreignKey: 'checklistId', as: 'items' })
 TaskChecklistItem.belongsTo(TaskChecklist, { foreignKey: 'checklistId', as: 'checklist' })
@@ -1758,8 +1764,13 @@ TaskChecklist.hasMany(TaskOccurrence, { foreignKey: 'checklistId', as: 'occurren
 TaskOccurrence.belongsTo(TaskChecklist, { foreignKey: 'checklistId', as: 'checklist' })
 TaskChecklistAssignment.hasMany(TaskOccurrence, { foreignKey: 'assignmentId', as: 'occurrences' })
 TaskOccurrence.belongsTo(TaskChecklistAssignment, { foreignKey: 'assignmentId', as: 'assignment' })
-TaskOccurrence.belongsTo(Property, { foreignKey: 'locationId', as: 'property' })
-TaskOccurrence.belongsTo(Department, { foreignKey: 'departmentId', as: 'department', constraints: false })
+TaskOccurrence.belongsTo(Property, { foreignKey: 'locationId', as: 'locId' })
+TaskOccurrence.belongsToMany(Department, {
+  through: { model: TaskOccurrenceDepartment, unique: false },
+  foreignKey: 'occurrenceId',
+  otherKey: 'departmentId',
+  as: 'departments',
+})
 TaskOccurrence.belongsTo(User, { foreignKey: 'assigneeUserId', as: 'assignee', constraints: false })
 TaskOccurrence.belongsTo(User, { foreignKey: 'handedOffToUserId', as: 'handedOffTo', constraints: false })
 TaskOccurrence.belongsTo(User, { foreignKey: 'completedBy', as: 'completedByUser', constraints: false })
@@ -1782,5 +1793,7 @@ export {
   TaskOccurrence,
   TaskOccurrenceItem,
   TaskOccurrenceLog,
+  TaskChecklistDepartment,
+  TaskOccurrenceDepartment,
 }
 export type { TaskEvidencePhoto, TaskItemAttachments } from './taskOccurrenceItem.model.js'

@@ -15,10 +15,6 @@ export interface TaskOccurrenceAttributes extends BaseAttributes {
   checklistId: string
   assignmentId: string
   locationId: string
-  /** The department at generation time, so reports survive reorganisation. */
-  departmentId?: string | null
-  /** Every department it belongs to; `departmentId` is the first. */
-  departmentIds?: string[] | null
   /** Null for a SHARED occurrence: any member of the group can complete it. */
   assigneeUserId?: string | null
   /** When the assignee hands the task to a colleague: who does the work now. The assignee stays accountable. */
@@ -47,8 +43,6 @@ export interface TaskOccurrenceAttributes extends BaseAttributes {
 export type TaskOccurrenceCreationAttributes = Optional<
   TaskOccurrenceAttributes,
   | 'id'
-  | 'departmentId'
-  | 'departmentIds'
   | 'assigneeUserId'
   | 'handedOffToUserId'
   | 'handedOffToUserIds'
@@ -75,8 +69,6 @@ export class TaskOccurrence
   declare checklistId: string
   declare assignmentId: string
   declare locationId: string
-  declare departmentId: string | null
-  declare departmentIds: string[] | null
   declare assigneeUserId: string | null
   declare handedOffToUserId: string | null
   declare handedOffToUserIds: string[] | null
@@ -94,11 +86,10 @@ export class TaskOccurrence
   declare remarks: string | null
   declare dueSoonNotifiedAt: Date | null
   declare overdueNotifiedAt: Date | null
-
   declare checklist?: TaskChecklist
   declare assignment?: TaskChecklistAssignment
-  declare property?: Property
-  declare department?: Department | null
+  declare locId?: Property
+  declare departments?: Department[]
   declare assignee?: User | null
   declare handedOffTo?: User | null
   declare completedByUser?: User | null
@@ -112,8 +103,6 @@ TaskOccurrence.init(
     checklistId: { type: DataTypes.UUID, allowNull: false },
     assignmentId: { type: DataTypes.UUID, allowNull: false },
     locationId: { type: DataTypes.UUID, allowNull: false },
-    departmentId: { type: DataTypes.UUID, allowNull: true },
-    departmentIds: { type: DataTypes.JSON, allowNull: true },
     assigneeUserId: { type: DataTypes.UUID, allowNull: true },
     handedOffToUserId: { type: DataTypes.UUID, allowNull: true },
     handedOffToUserIds: { type: DataTypes.JSON, allowNull: true },
