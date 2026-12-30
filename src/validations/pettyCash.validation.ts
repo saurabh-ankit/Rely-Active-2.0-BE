@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { PettyCashAllocationMode, PettyCashPaymentMode, PettyCashType } from '../models/pettyCash.model.js'
+import { ResidentDueStatus } from '../utils/residentCharging.util.js'
 
 const todayYmdLocal = (): string => {
   const now = new Date()
@@ -193,6 +194,8 @@ export const pettyCashListQuerySchema = z.object({
   paymentMode: z.string().trim().optional(),
   search: z.string().trim().optional(),
   isDeleted: z.enum(['true', 'false']).optional(),
+  /** How far the charge of the resident the spend was for has come. */
+  residentDue: z.enum(ResidentDueStatus).optional(),
 })
 
 /** A department id, or null / empty for a general category. */

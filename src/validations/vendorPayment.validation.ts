@@ -7,6 +7,7 @@ import {
 } from '../models/vendorPayment.model.js'
 import { VendorDocumentType } from '../models/vendorPaymentDocument.model.js'
 import { categoryDistributionsSchema, categoryIdsSchema } from './pettyCash.validation.js'
+import { ResidentDueStatus } from '../utils/residentCharging.util.js'
 
 // The register's forms post multipart/form-data, so numbers and lists arrive as strings.
 const emptyToUndefined = (value: unknown) => (value === '' || value === null ? undefined : value)
@@ -167,8 +168,10 @@ export const vendorPaymentListQuerySchema = z.object({
   bankName: queryText,
   acknowledgementChannel: z.preprocess(emptyToUndefined, z.enum(VendorAcknowledgementChannel).optional()),
   fundingSource: z.preprocess(emptyToUndefined, z.enum(VendorFundingSource).optional()),
-  poLinked: z.preprocess(emptyToUndefined, z.enum(['PO', 'NON_PO']).optional()),
+  poLinked: z.preprocess(emptyToUndefined, z.enum(['PO', 'NON_PO', 'OUTSOURCED']).optional()),
   addedBy: z.preprocess(emptyToUndefined, z.string().uuid().optional()),
+  /** How far the resident's charge has come. */
+  residentDue: z.preprocess(emptyToUndefined, z.enum(ResidentDueStatus).optional()),
 })
 
 export type CreateVendorPaymentInput = z.infer<typeof createVendorPaymentSchema>

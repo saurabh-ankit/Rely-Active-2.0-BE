@@ -15,6 +15,7 @@ export const SERVICE_TYPE_FLOW: Partial<Record<ServiceType, string>> = {
   [ServiceType.FOOD_ORDER]: 'FNB',
   [ServiceType.EVENT_FEE]: 'EVT',
   [ServiceType.VENUE_BOOKING]: 'EVT',
+  // Tickets: a Concierge one says so on its line (InvoiceLineInput.flow).
   [ServiceType.MAINTENANCE]: 'RNM',
   [ServiceType.DOCTOR_CONSULTATION]: 'MED',
   [ServiceType.LAB_TEST]: 'MED',
@@ -80,12 +81,18 @@ export interface InvoiceLineInput {
   invoiceId: string
   serviceType: string
   total: number
+  /** The flow this line is credited to, when its service type alone does not tell. */
+  flow?: string | undefined
+  /** The department itself, for the charge of an expense: the one of its category. */
+  departmentId?: string | undefined
 }
 
 export interface FlowShare {
   month: string
   /** The flow whose department is credited, or null for General. */
   flow: string | null
+  /** The department, when the line names it. */
+  departmentId?: string | undefined
   amount: number
 }
 
@@ -141,7 +148,8 @@ export function attributeReceipts(
       for (const line of invoiceLines) {
         shares.push({
           month: receipt.month,
-          flow: flowForServiceType(line.serviceType),
+          flow: line.flow ?? flowForServiceType(line.serviceType),
+          ...(line.departmentId ? { departmentId: line.departmentId } : {}),
           amount: (own * line.total) / weight,
         })
       }
@@ -160,7 +168,7 @@ export interface MoneyRow {
 }
 
 export interface AnalyticsSources {
-  /** ADD entries of petty cash. */
+  /** ADD entries of petty cash, without what residents' payments put back (that is in residentAdded). */
   added: MoneyRow[]
   /** DEDUCT entries of petty cash, whatever the payment mode. */
   pettyCashExpense: MoneyRow[]

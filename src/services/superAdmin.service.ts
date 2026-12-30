@@ -13,9 +13,9 @@ export const isSuperAdminRoleCode = (code?: string | null) => (code || '').toUpp
 export const isSeededSuperAdmin = (user?: { username?: string | null; email?: string | null } | null) =>
   !!user && (user.username === SEEDED_SUPER_ADMIN_USERNAME || user.email === SEEDED_SUPER_ADMIN_EMAIL)
 
-export async function isUserSuperAdmin(userId?: string | null): Promise<boolean> {
+export async function isUserSuperAdmin(userId?: string | null, transaction?: Transaction): Promise<boolean> {
   if (!userId) return false
-  return (await AuthorizationService.getUserAuthorizationContext(userId)).isSuperAdmin
+  return (await AuthorizationService.getUserAuthorizationContext(userId, transaction)).isSuperAdmin
 }
 
 /** Only super admins may grant, change or remove the super admin role. */

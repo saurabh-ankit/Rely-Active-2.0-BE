@@ -1,5 +1,6 @@
 import type { Response } from 'express'
 import { Op } from 'sequelize'
+import sequelize from '../../../config/db/index.js'
 import {
   Department,
   JobCategory,
@@ -24,6 +25,12 @@ import {
   publishTicketNotificationSafe,
 } from '../../../services/notifications/ticketNotification.service.js'
 import { resolveHousehold } from '../../../utils/household.util.js'
+import { createTicketBilling } from '../../../services/ticketCharge.service.js'
+import {
+  getResidentCharging,
+  isHouseholdTicket,
+  residentTermsLookup,
+} from '../../../services/residentCharging.service.js'
 import { getAutoAssignSetting, startAutoAssignSafe } from '../../../services/ticketAutoAssign.service.js'
 
 /**
@@ -151,10 +158,21 @@ function sanitizeAttachments(atts: any): any {
 }
 
 /**
+ * Whether the caller may open or change this ticket: residents and family members only their household's.
+ * Staff have no `residentId` and are not limited here.
+ */
+async function mayUseTicket(req: AuthenticatedRequest, ticket: Ticket): Promise<boolean> {
+  if (!req.user?.residentId) return true
+  const resident = await Resident.findByPk(req.user.residentId, { attributes: ['id', 'unitId'] })
+  return !!resident && isHouseholdTicket(ticket, resident)
+}
+
+/**
  * GET /api/v1/mobile/l1/tickets/departments
  * Fetch active departments (Repair & Maintenance, Concierge) and job categories for resident mobile ticket creation.
+ * Each category says whether it is included in maintenance or chargeable (`billing`, null when not set up).
  */
-export async function getResidentTicketDepartments(_req: AuthenticatedRequest, res: Response): Promise<void> {
+export async function getResidentTicketDepartments(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const departments = await Department.findAll({
       where: {
@@ -164,6 +182,10 @@ export async function getResidentTicketDepartments(_req: AuthenticatedRequest, r
       include: [{ model: JobCategory, as: 'jobCategories', where: { isActive: true }, required: false }],
       order: [['name', 'ASC']],
     })
+
+    const household = resolveHousehold(req)
+    const resident = household ? await Resident.findByPk(household.residentId, { attributes: ['id', 'locId'] }) : null
+    const termsOfCategory = resident ? await residentTermsLookup(resident.locId) : () => null
 
     const RNM_CATS = ['Electrical', 'Carpentry', 'Plumbing', 'Miscellaneous']
     const CON_CATS = ['Housekeeping', 'Laundry', 'Customer Support', 'Transportation', 'Others']
@@ -187,6 +209,7 @@ export async function getResidentTicketDepartments(_req: AuthenticatedRequest, r
             id: matched?.id || `jc-${catName.toLowerCase()}`,
             code: matched?.code || `RNM_${catName.substring(0, 4).toUpperCase()}`,
             name: catName,
+            billing: termsOfCategory(matched?.id ?? null),
           }
         }),
       },
@@ -203,6 +226,7 @@ export async function getResidentTicketDepartments(_req: AuthenticatedRequest, r
             id: matched?.id || `jc-${catName.toLowerCase()}`,
             code: matched?.code || `CON_${catName.substring(0, 4).toUpperCase()}`,
             name: catName,
+            billing: termsOfCategory(matched?.id ?? null),
           }
         }),
       },
@@ -244,30 +268,20 @@ export async function getResidentTickets(req: AuthenticatedRequest, res: Respons
 
     const isSpecificFlatQuery = Boolean(req.query.flatNumber || req.query.unitNumber || req.query.unitId)
 
-    // Determine flat number from query first, or fallback to resident profile flat
-    const flatNumber =
-      (req.query.flatNumber as string) || (req.query.unitNumber as string) || resident.unit?.unit_number || null
-
-    let unitIds: string[] = []
-
-    if (flatNumber) {
-      const matchedUnits = await PropertyUnit.findAll({
-        where: { unit_number: flatNumber },
-        attributes: ['id'],
-      })
-      unitIds = matchedUnits.map((u: PropertyUnit) => u.id)
-    } else if (req.query.unitId) {
-      unitIds = [String(req.query.unitId)]
-    } else if (resident.unitId) {
-      unitIds = [resident.unitId]
-    }
+    // Only this household's own flat can be asked for. Flat numbers repeat across properties, so tickets are
+    // matched by the flat's id, never by its number.
+    const { flatNumber, unitNumber, unitId } = req.query
+    const asksForOwnFlat =
+      !!resident.unitId &&
+      [flatNumber, unitNumber].every((n) => !n || n === resident.unit?.unit_number) &&
+      (!unitId || unitId === resident.unitId)
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const whereCondition: any = {}
 
     if (isSpecificFlatQuery) {
       // 1. Explicit flat filter requested: query strictly by specified flat
-      if (unitIds.length === 0) {
+      if (!asksForOwnFlat) {
         res.status(200).json({
           success: true,
           message: 'No flat found for ticket retrieval',
@@ -275,15 +289,12 @@ export async function getResidentTickets(req: AuthenticatedRequest, res: Respons
         })
         return
       }
-      whereCondition.unitId = unitIds.length === 1 ? unitIds[0] : { [Op.in]: unitIds }
+      whereCondition.unitId = resident.unitId
     } else {
       // 2. Default post-login mobile query:
       // Return all tickets for the resident's flat PLUS any common area tickets raised by the resident
-      if (unitIds.length > 0) {
-        whereCondition[Op.or] = [
-          { unitId: unitIds.length === 1 ? unitIds[0] : { [Op.in]: unitIds } },
-          { residentId: resident.id, unitId: null },
-        ]
+      if (resident.unitId) {
+        whereCondition[Op.or] = [{ unitId: resident.unitId }, { residentId: resident.id, unitId: null }]
       } else {
         whereCondition.residentId = resident.id
       }
@@ -311,6 +322,7 @@ export async function getResidentTickets(req: AuthenticatedRequest, res: Respons
     const ticketIds = tickets.map((t) => t.id)
     const assignedAtByTicket = await getAssignedAtByTicket(ticketIds)
     const tatUpdatesByTicket = await getTatUpdatesByTicket(ticketIds)
+    const chargingByTicket = await getResidentCharging(tickets, resident)
 
     // A ticket is owned by the flat but raised by one person in it, so the
     // household's family members are resolved once for attribution.
@@ -369,9 +381,11 @@ export async function getResidentTickets(req: AuthenticatedRequest, res: Respons
         workStartedBy: getStaffName(t.workStartedByUser),
         completedAt: t.completedAt || t.resolvedAt || null,
         closedAt: t.closedAt || t.verifiedAt || null,
-        invoiceAmount: t.invoiceAmount !== null && t.invoiceAmount !== undefined ? Number(t.invoiceAmount) : null,
+        // Confirmed amounts only, before GST
+        invoiceAmount: chargingByTicket.get(t.id)?.total ?? null,
+        charging: chargingByTicket.get(t.id) ?? null,
         unitId: t.unitId || resident.unitId || null,
-        unitNumber: t.unitId ? (uNum ? (uNum.includes('-') ? uNum : `A, A-${uNum}`) : 'A, A-101') : 'Common Area',
+        unitNumber: t.unitId ? uNum || null : 'Common Area',
         areaType: t.unitId ? 'IN_FLAT' : 'COMMON_AREA',
         assignedTo: assigneeName,
         raisedBy: raisedByMember
@@ -467,7 +481,6 @@ export async function createResidentTicket(req: AuthenticatedRequest, res: Respo
       note,
       message,
       priority,
-      unitId,
       audioUrl: bodyAudioUrl,
       voiceUrl: bodyVoiceUrl,
       audio: bodyAudio,
@@ -550,7 +563,7 @@ export async function createResidentTicket(req: AuthenticatedRequest, res: Respo
 
     // Determine target unitId based on areaType selection
     const isCommonArea = areaType === 'COMMON_AREA'
-    const targetUnitId = isCommonArea ? null : unitId || resident.unitId || null
+    const targetUnitId = isCommonArea ? null : resident.unitId || null
 
     const formattedCategory = isCommonArea
       ? `Common Area${department ? ` - ${department}` : ''}`
@@ -619,7 +632,7 @@ export async function createResidentTicket(req: AuthenticatedRequest, res: Respo
       if (matchedJobCat) resolvedJobCategoryId = matchedJobCat.id
     }
 
-    const newTicket = await Ticket.create({
+    const ticketValues = {
       ticketNumber,
       title: generatedTitle,
       description: finalDescription,
@@ -635,6 +648,11 @@ export async function createResidentTicket(req: AuthenticatedRequest, res: Respo
       familyMemberId: household.familyMemberId,
       tatOption: '1-2 hour',
       attachments: ticketAttachments,
+    }
+    const newTicket = await sequelize.transaction(async (transaction) => {
+      const created = await Ticket.create(ticketValues, { transaction })
+      await createTicketBilling(created, transaction)
+      return created
     })
 
     const locationUserRecipients = await listLocationStaffRecipients(resident.locId, newTicket.departmentId)
@@ -663,7 +681,7 @@ export async function createResidentTicket(req: AuthenticatedRequest, res: Respo
     // Only resident tickets; tickets raised from the dashboard are assigned manually.
     await startAutoAssignSafe(newTicket.id)
 
-    const uNum = resident.unit?.unit_number || 'A-101'
+    const charging = await getResidentCharging([newTicket], resident)
 
     res.status(201).json({
       success: true,
@@ -686,7 +704,7 @@ export async function createResidentTicket(req: AuthenticatedRequest, res: Respo
         status: newTicket.status,
         createdAt: newTicket.createdAt,
         unitId: targetUnitId,
-        unitNumber: isCommonArea ? 'Common Area' : uNum.includes('-') ? uNum : `A, A-${uNum}`,
+        unitNumber: isCommonArea ? 'Common Area' : (resident.unit?.unit_number ?? null),
         assignedTo: 'Unassigned',
         raisedBy: residentName,
         completedBy: null,
@@ -694,6 +712,7 @@ export async function createResidentTicket(req: AuthenticatedRequest, res: Respo
         escalatedBy: null,
         tatOption: newTicket.tatOption || '1-2 hour',
         attachments: newTicket.attachments,
+        charging: charging.get(newTicket.id) ?? null,
       },
     })
   } catch (err) {
@@ -734,13 +753,16 @@ export async function getResidentTicketById(req: AuthenticatedRequest, res: Resp
       })
     }
 
-    if (!ticket) {
+    if (!ticket || !(await mayUseTicket(req, ticket))) {
       res.status(404).json({ success: false, message: 'Ticket not found' })
       return
     }
 
     const assignedAtByTicket = await getAssignedAtByTicket([ticket.id])
     const tatUpdatesByTicket = await getTatUpdatesByTicket([ticket.id])
+    const household = resolveHousehold(req)
+    const resident = household ? await Resident.findByPk(household.residentId, { attributes: ['id', 'unitId'] }) : null
+    const charging = resident ? ((await getResidentCharging([ticket], resident)).get(ticket.id) ?? null) : null
 
     res.status(200).json({
       success: true,
@@ -758,8 +780,9 @@ export async function getResidentTicketById(req: AuthenticatedRequest, res: Resp
         completedAt: ticket.completedAt || ticket.resolvedAt || null,
         completedBy: getStaffName(ticket.completedByUser),
         closedAt: ticket.closedAt || ticket.verifiedAt || null,
-        invoiceAmount:
-          ticket.invoiceAmount !== null && ticket.invoiceAmount !== undefined ? Number(ticket.invoiceAmount) : null,
+        // Confirmed amounts only, before GST
+        invoiceAmount: charging?.total ?? null,
+        charging,
       },
     })
   } catch (err) {
@@ -778,7 +801,7 @@ export async function updateTicketTat(req: AuthenticatedRequest, res: Response):
     const { tatOption, customTatDeadline } = req.body
 
     const ticket = await Ticket.findByPk(idStr)
-    if (!ticket) {
+    if (!ticket || !(await mayUseTicket(req, ticket))) {
       res.status(404).json({ success: false, message: 'Ticket not found' })
       return
     }
@@ -873,7 +896,7 @@ export async function escalateTicket(req: AuthenticatedRequest, res: Response): 
     }
 
     const ticket = await Ticket.findByPk(idStr)
-    if (!ticket) {
+    if (!ticket || !(await mayUseTicket(req, ticket))) {
       res.status(404).json({ success: false, message: 'Ticket not found' })
       return
     }
@@ -982,7 +1005,7 @@ export async function submitTicketFeedback(req: AuthenticatedRequest, res: Respo
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(idStr)
     const ticket = isUuid ? await Ticket.findByPk(idStr) : await Ticket.findOne({ where: { ticketNumber: idStr } })
 
-    if (!ticket) {
+    if (!ticket || !(await mayUseTicket(req, ticket))) {
       res.status(404).json({ success: false, message: 'Ticket not found' })
       return
     }

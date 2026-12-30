@@ -43,6 +43,7 @@ import pettyCashRouter from './pettyCash.routes.js'
 import expenseApprovalRouter from './expenseApproval.routes.js'
 import vendorPaymentRouter from './vendorPayment.routes.js'
 import taskChecklistRouter from './taskChecklist.routes.js'
+import serviceBillingRouter from './serviceBilling.routes.js'
 
 export const apiRouter = Router()
 
@@ -114,6 +115,9 @@ apiRouter.use('/location/:locationId/vendor-payments', vendorPaymentRouter)
 
 // Task checklists: recurring checklists assigned to departments, admins, teams and staff
 apiRouter.use('/location/:locationId/task-checklists', taskChecklistRouter)
+
+// Repair & Maintenance and Concierge tickets: billing rules and their history
+apiRouter.use('/location/:locationId/service-billing', serviceBillingRouter)
 
 // Feedback & Advertisements
 apiRouter.use('/location/:locationId/advertisements', advertisementRouter)

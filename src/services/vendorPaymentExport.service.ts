@@ -1,6 +1,15 @@
 import ExcelJS from 'exceljs'
 import type { VendorPayment } from '../models/index.js'
+import { ResidentDueStatus } from '../utils/residentCharging.util.js'
+import type { ResidentDue } from './residentDue.service.js'
 import { parseNum } from './vendorPayment.service.js'
+
+const DUE_LABELS: Record<ResidentDueStatus, string> = {
+  [ResidentDueStatus.NOT_BILLED]: 'Not received, not billed yet',
+  [ResidentDueStatus.BILLED]: 'Not received, billed',
+  [ResidentDueStatus.PARTLY_RECEIVED]: 'Partly received',
+  [ResidentDueStatus.RECEIVED]: 'Received',
+}
 
 /** A spreadsheet reads a leading = + - @ as a formula; prefix such text so it stays text. */
 export const sanitizeExcelCell = (value: unknown): string | number => {
@@ -20,7 +29,10 @@ const formatDate = (value: Date | string | null | undefined): string => {
 const personName = (p?: { firstName?: string | null; lastName?: string | null } | null) =>
   `${p?.firstName ?? ''} ${p?.lastName ?? ''}`.trim()
 
-export async function buildVendorPaymentsWorkbook(records: VendorPayment[]): Promise<Buffer> {
+export async function buildVendorPaymentsWorkbook(
+  records: VendorPayment[],
+  dues: Map<string, ResidentDue>,
+): Promise<Buffer> {
   const workbook = new ExcelJS.Workbook()
   const sheet = workbook.addWorksheet('Vendor Payments')
 
@@ -32,14 +44,18 @@ export async function buildVendorPaymentsWorkbook(records: VendorPayment[]): Pro
     { header: 'Vendor', key: 'vendor', width: 26 },
     { header: 'Vendor Type', key: 'vendorType', width: 14 },
     { header: 'Resident', key: 'resident', width: 22 },
+    { header: 'Flat', key: 'flat', width: 12 },
     { header: 'Resident Charge', key: 'residentCharge', width: 16 },
+    { header: 'Resident Payment', key: 'fromResident', width: 28 },
+    { header: 'Received from Resident', key: 'residentPaid', width: 22 },
+    { header: 'Resident Invoice', key: 'residentInvoice', width: 20 },
     { header: 'Particulars', key: 'particulars', width: 36 },
     { header: 'Bill No.', key: 'billNumber', width: 16 },
     { header: 'PO No.', key: 'poNumber', width: 16 },
     { header: 'Payable (₹)', key: 'payable', width: 14 },
     { header: 'Paid (₹)', key: 'paid', width: 14 },
     { header: 'Outstanding (₹)', key: 'outstanding', width: 16 },
-    { header: 'Status', key: 'status', width: 18 },
+    { header: 'Vendor Payment', key: 'status', width: 18 },
     { header: 'Payment Mode', key: 'mode', width: 16 },
     { header: 'Funding Source', key: 'funding', width: 16 },
     { header: 'Bank', key: 'bank', width: 18 },
@@ -58,6 +74,7 @@ export async function buildVendorPaymentsWorkbook(records: VendorPayment[]): Pro
     const payable = parseNum(record.payableAmount)
     const paid = parseNum(record.paidAmount)
     totalPayable += payable
+    const due = dues.get(record.id)
     totalPaid += paid
     const loaded = record as VendorPayment & {
       resident?: { firstName?: string | null; lastName?: string | null } | null
@@ -74,8 +91,12 @@ export async function buildVendorPaymentsWorkbook(records: VendorPayment[]): Pro
       category: sanitizeExcelCell(record.categoryName),
       vendor: sanitizeExcelCell(record.vendorName),
       vendorType: record.vendorType,
-      resident: sanitizeExcelCell(personName(loaded.resident)),
-      residentCharge: record.residentCharge === null ? '' : parseNum(record.residentCharge),
+      resident: sanitizeExcelCell(personName(loaded.resident) || due?.residents.join(', ')),
+      flat: sanitizeExcelCell(due?.flats.join(', ')),
+      residentCharge: due?.amount ?? '',
+      fromResident: due ? DUE_LABELS[due.status] : '',
+      residentPaid: due?.received ?? '',
+      residentInvoice: sanitizeExcelCell(due?.invoices.map((i) => i.invoiceNumber).join(', ')),
       particulars: sanitizeExcelCell(record.particulars),
       billNumber: sanitizeExcelCell(record.billNumber),
       poNumber: sanitizeExcelCell(record.poNumber),
@@ -106,7 +127,7 @@ export async function buildVendorPaymentsWorkbook(records: VendorPayment[]): Pro
     outstanding: Math.max(0, Math.round((totalPayable - totalPaid) * 100) / 100),
   })
   totals.font = { bold: true }
-  for (const key of ['residentCharge', 'payable', 'paid', 'outstanding']) {
+  for (const key of ['residentCharge', 'residentPaid', 'payable', 'paid', 'outstanding']) {
     sheet.getColumn(key).numFmt = '#,##0.00'
   }
 

@@ -3,6 +3,7 @@ import { AppointmentStatus } from '../../../enums/appointment.enum.js'
 import { ServiceType } from '../../../enums/billing.enum.js'
 import { EventRequestStatus, RegistrationStatus } from '../../../enums/event.enum.js'
 import { FnbOrderStatus } from '../../../enums/fnb.enum.js'
+import { ServicePayer, TicketChargeStatus } from '../../../enums/serviceBilling.enum.js'
 import { TicketStatus } from '../../../enums/ticket.enum.js'
 import {
   AdditionalTaskCharge,
@@ -24,6 +25,7 @@ import {
   PettyCash,
   ResidentPettyCash,
   Ticket,
+  TicketCharge,
   UnitMiscellaneousItem,
   User,
   UserDetail,
@@ -38,6 +40,7 @@ import { AmenityBookingStatus } from '../../../models/amenitySlotBooking.model.j
 import { AmenityBookingUnit } from '../../../models/amenitySlotConfig.model.js'
 import { formatTimeLabel, unitNoun } from '../../amenityBooking.service.js'
 import { PausableServiceType } from '../../../enums/residentServicePause.enum.js'
+import { CHARGE_TYPE_LABELS } from '../../../utils/serviceBilling.util.js'
 import { addDaysYmd, parseTimeToMinutes } from '../../../utils/roster.util.js'
 import {
   addDays,
@@ -53,7 +56,7 @@ import {
 } from '../../../utils/billing/dates.js'
 import { clipRanges, fullPausedDays, isDayHeld, isMomentHeld, momentOn, pausesOf } from '../pauses.js'
 import { PettyCashType } from '../../../models/pettyCash.model.js'
-import { VendorPaymentSourceType } from '../../../models/vendorPayment.model.js'
+import { VendorPaymentSourceType, isNoVendorName } from '../../../models/vendorPayment.model.js'
 import { chargeResidentId, flatFamilyMemberId, isMovedAway } from '../context.js'
 import { usageLine, type ServiceLine, type UsageSource, type UnitBillingContext } from '../types.js'
 
@@ -520,39 +523,66 @@ export const amenityBookingSource: UsageSource = {
 }
 
 /**
- * Tickets are free unless staff recorded an invoice amount on them. A ticket raised by a resident
- * who has since moved to another flat is billed there, with the flat it was raised for.
+ * What tickets cost the resident: their service and material charges, a line each. A ticket without
+ * charge lines is billed for the single amount staff recorded on it, if any. A ticket raised by a
+ * resident who has since moved to another flat is billed there, with the flat it was raised for.
  */
 export const maintenanceSource: UsageSource = {
   serviceType: ServiceType.MAINTENANCE,
   async load(ctx, from, to) {
-    const tickets = await Ticket.findAll({
-      where: {
-        [Op.or]: [{ unitId: ctx.unitId }, ...(ctx.residentIds.length ? [{ residentId: ctx.residentIds }] : [])],
-        status: { [Op.in]: [TicketStatus.RESOLVED, TicketStatus.CLOSED] },
-        invoiceAmount: { [Op.gt]: 0 },
-      },
-    })
+    const ofThisFlat = {
+      [Op.or]: [{ unitId: ctx.unitId }, ...(ctx.residentIds.length ? [{ residentId: ctx.residentIds }] : [])],
+      status: { [Op.in]: [TicketStatus.RESOLVED, TicketStatus.CLOSED] },
+    }
+    const [tickets, charges] = await Promise.all([
+      Ticket.findAll({ where: { ...ofThisFlat, invoiceAmount: { [Op.gt]: 0 } } }),
+      TicketCharge.findAll({
+        where: { isDeleted: false },
+        include: [{ model: Ticket, as: 'ticket', required: true, where: ofThisFlat }],
+        order: [
+          ['createdAt', 'ASC'],
+          ['chargeType', 'ASC'],
+          ['id', 'ASC'],
+        ],
+      }) as Promise<(TicketCharge & { ticket: Ticket })[]>,
+    ])
+    const withLines = new Set(charges.map((c) => c.ticketId))
+
     const lines: ServiceLine[] = []
-    for (const t of tickets) {
-      if (isMovedAway(ctx, t.residentId, t.familyMemberId)) continue
-      const day = localDay(t.completedAt ?? t.resolvedAt ?? t.closedAt ?? t.updatedAt)
-      if (!day || day < from || day > to) continue
-      const amount = roundMoney(Number(t.invoiceAmount))
-      lines.push(
-        usageLine(ServiceType.MAINTENANCE, {
-          sourceId: t.id,
-          residentId: chargeResidentId(ctx, t.residentId, t.familyMemberId),
-          familyMemberId: flatFamilyMemberId(ctx, t.familyMemberId),
-          name: `Maintenance – ${t.title || 'Repair'}`,
-          description: `Ticket #${t.ticketNumber} (on ${day})`,
-          quantity: 1,
-          price: amount,
-          total: amount,
+    /** A line of this ticket, unless it is billed on another flat or outside these dates. */
+    const add = (
+      ticket: Ticket,
+      line: { sourceId: string; name: string; quantity: number; price: number; total: number },
+      isAdjustment = false,
+    ) => {
+      if (isMovedAway(ctx, ticket.residentId, ticket.familyMemberId)) return
+      const day = localDay(ticket.completedAt ?? ticket.resolvedAt ?? ticket.closedAt ?? ticket.updatedAt)
+      if (!day || day < from || day > to) return
+      lines.push({
+        ...usageLine(ServiceType.MAINTENANCE, {
+          ...line,
+          residentId: chargeResidentId(ctx, ticket.residentId, ticket.familyMemberId),
+          familyMemberId: flatFamilyMemberId(ctx, ticket.familyMemberId),
+          description: `Ticket #${ticket.ticketNumber} (on ${day})`,
           serviceDate: day,
-          fromUnitId: t.unitId,
+          fromUnitId: ticket.unitId,
         }),
-      )
+        isAdjustment,
+      })
+    }
+
+    for (const ticket of tickets) {
+      if (withLines.has(ticket.id)) continue
+      const amount = roundMoney(Number(ticket.invoiceAmount))
+      const name = `Maintenance – ${ticket.title || 'Repair'}`
+      add(ticket, { sourceId: ticket.id, name, quantity: 1, price: amount, total: amount })
+    }
+    for (const charge of charges) {
+      if (charge.payer !== ServicePayer.RESIDENT || charge.status !== TicketChargeStatus.CONFIRMED) continue
+      const { id, chargeType, description, quantity, unitPrice, amount, adjustsChargeId } = charge
+      const label = `${CHARGE_TYPE_LABELS[chargeType]} – ${description}`
+      const name = (adjustsChargeId ? `Correction: ${label}` : label).slice(0, 255)
+      add(charge.ticket, { sourceId: id, name, quantity, price: unitPrice, total: amount }, !!adjustsChargeId)
     }
     return lines
   },
@@ -661,6 +691,7 @@ export const locationPettyCashSource: UsageSource = {
           serviceDate: day,
         })
       })
+      .filter((line) => line.total > 0)
   },
 }
 
@@ -692,7 +723,10 @@ export const vendorExpenseSource: UsageSource = {
         return usageLine(ServiceType.VENDOR_EXPENSE, {
           sourceId: record.id,
           residentId: record.residentId as string,
-          name: `Vendor Expense – ${record.vendorName}`,
+          // Never the internal "no vendor" text on a resident's bill.
+          name: isNoVendorName(record.vendorName)
+            ? `Expense – ${record.categoryName}`
+            : `Vendor Expense – ${record.vendorName}`,
           description: `${record.particulars} (on ${day})`,
           quantity: 1,
           price: charge,

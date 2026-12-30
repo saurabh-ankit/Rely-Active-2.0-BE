@@ -5,6 +5,7 @@ import {
   OPEN_INVOICE_STATUSES,
   CARRIED_INVOICE_STATUSES,
   VOID_INVOICE_STATUSES,
+  coversPeriod,
 } from '../../enums/billing.enum.js'
 import {
   CarriedForwardInvoice,
@@ -40,7 +41,7 @@ const pagination = (total: number, { page, limit }: Page) => ({
 })
 
 /** An unpaid invoice past its due date is reported as OVERDUE. */
-const effectiveStatus = (inv: Invoice): InvoiceStatus =>
+export const effectiveStatus = (inv: Pick<Invoice, 'status' | 'dueDate'>): InvoiceStatus =>
   (inv.status === InvoiceStatus.PENDING || inv.status === InvoiceStatus.PARTIALLY_PAID) &&
   inv.dueDate &&
   String(inv.dueDate) < todayDay()
@@ -546,6 +547,8 @@ export async function getBillingUnits(
     'isCarriedForward',
     'status',
     'dueDate',
+    'billingMode',
+    'createdAt',
   ]
   const billedWhere = { isDeleted: false, status: { [Op.notIn]: [...VOID_INVOICE_STATUSES] } }
   const invoices = await Invoice.findAll({
@@ -594,9 +597,11 @@ export async function getBillingUnits(
     const household = [...own, ...broughtIn]
     const forMonth = household.filter((i) => String(i.startDate) <= monthEnd && String(i.endDate) >= monthStart)
     const openAll = household.filter(isOpen)
+    // Invoices of single tickets count in the money, but don't make a month billed.
+    const periodBills = forMonth.filter(coversPeriod)
 
     let monthStatus: MonthBillingStatus
-    if (forMonth.length) monthStatus = invoicesStatus(forMonth)
+    if (periodBills.length) monthStatus = invoicesStatus(periodBills)
     else if (movedInDate && movedInDate > monthEnd) monthStatus = 'NOT_MOVED_IN'
     else if (movedOutDate && movedOutDate < monthStart) monthStatus = 'MOVED_OUT'
     else monthStatus = 'NOT_BILLED'
@@ -611,9 +616,9 @@ export async function getBillingUnits(
       ),
     )
     const paid = roundMoney(forMonth.reduce((s, i) => s + Number(i.paidAmount), 0))
-    const coveredFrom = forMonth.length ? forMonth.map((i) => String(i.startDate)).sort()[0]! : null
-    const coveredTo = forMonth.length
-      ? forMonth
+    const coveredFrom = periodBills.length ? periodBills.map((i) => String(i.startDate)).sort()[0]! : null
+    const coveredTo = periodBills.length
+      ? periodBills
           .map((i) => String(i.endDate))
           .sort()
           .at(-1)!
@@ -642,6 +647,7 @@ export async function getBillingUnits(
           fromUnitNumber: i.unitId === unit.id ? null : (unitNumberOf.get(i.unitId) ?? null),
           startDate: String(i.startDate),
           endDate: String(i.endDate),
+          billingMode: i.billingMode,
           dueDate: i.dueDate ? String(i.dueDate) : null,
           status: effectiveStatus(i),
         })),
@@ -659,12 +665,12 @@ export async function getBillingUnits(
             (coveredTo ?? monthEnd) < (movedOutDate && movedOutDate < monthEnd ? movedOutDate : monthEnd)),
       },
       // Last day billed for this household here, counting invoices brought from a flat it moved from.
-      lastBilledUntil: household.length
-        ? household
-            .map((i) => String(i.endDate))
-            .sort()
-            .at(-1)!
-        : null,
+      lastBilledUntil:
+        household
+          .filter(coversPeriod)
+          .map((i) => String(i.endDate))
+          .sort()
+          .at(-1) ?? null,
       outstanding: roundMoney(openAll.reduce((sum, i) => sum + Number(i.remainingBalance), 0)),
     }
   })

@@ -176,24 +176,23 @@ export const RESOURCE_CATALOG = [
   },
   {
     key: 'EXPENSES',
-    name: 'Department Budget & Expense',
-    description: 'Petty cash, department budgets and expenses',
+    name: 'Petty Cash & Expenses',
+    description: 'Petty cash, expenses, payments and approvals',
     children: [
       {
         key: 'EXPENSES.PETTY_CASH',
         name: 'Petty Cash',
-        description: 'Petty cash ledger, categories and the petty cash log',
+        description: 'Petty cash balances, categories and the cash log',
       },
       {
         key: 'EXPENSES.VENDOR_PAYMENTS',
-        name: 'Vendor Payments & Expenses',
-        description: 'Register of vendor bills and payments, with documents and export',
+        name: 'Expenses',
+        description: 'Expenses and vendor bills with their payments, documents and export',
       },
       {
         key: 'EXPENSES.APPROVALS',
         name: 'Expense approvals',
-        description:
-          "Expenses over a department limit or available budget, held for the approver (the requester's Reports to)",
+        description: "Expenses over a department's spending limit, held for the approver (the requester's Reports to)",
         grant: 'admins',
       },
     ],
@@ -243,6 +242,12 @@ export const RESOURCE_CATALOG = [
     children: [
       { key: 'SETTINGS.FEEDBACK', name: 'Feedback forms', description: 'Feedback forms and responses' },
       { key: 'SETTINGS.ADVERTISEMENTS', name: 'Advertisements', description: 'Advertisements' },
+      {
+        key: 'SETTINGS.SERVICE_BILLING',
+        name: 'Service billing',
+        description: 'Billing rules and vendor commission for repair & concierge tickets, with their history',
+        grant: 'admins',
+      },
     ],
   },
 ] as const satisfies readonly CatalogEntry[]

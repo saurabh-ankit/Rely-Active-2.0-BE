@@ -9,6 +9,7 @@ import { registerDeviceTokenSafe } from '../../../services/notifications/notific
 import type { AuthenticatedRequest } from '../../../middlewares/authenticate.js'
 import { describeStaffLocations } from '../../../utils/staffLocation.util.js'
 import { groupUserRoles, roleLabelOf } from '../../../services/userRoles.service.js'
+import { isOutsourcedOnly } from '../../../services/serviceBilling.service.js'
 import { flowOf } from '../../../utils/departmentFlow.util.js'
 
 type DeptRef = { name?: string | null; code?: string | null; flowCode?: string | null } | null | undefined
@@ -223,6 +224,11 @@ export async function staffLogin(req: Request, res: Response): Promise<void> {
         success: false,
         message: 'Invalid staff credentials.',
       })
+      return
+    }
+
+    if (await isOutsourcedOnly(user.id)) {
+      res.status(403).json({ success: false, message: 'Outsourced staff do not have a login.' })
       return
     }
 

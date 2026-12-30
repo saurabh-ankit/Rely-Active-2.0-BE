@@ -1,4 +1,4 @@
-import { Op, type Transaction } from 'sequelize'
+import { Op, Transaction } from 'sequelize'
 import sequelize from '../config/db/index.js'
 import { HttpError } from '../middlewares/error/http-error.js'
 import {
@@ -29,7 +29,7 @@ import {
 import { VendorDocumentType } from '../models/vendorPaymentDocument.model.js'
 import type { RecordServicePaymentInput } from '../validations/assetServicePayment.validation.js'
 import { createDeductEntries } from './pettyCash.service.js'
-import { enforceBudget, itemsFromCategorySplits, type ApprovalBypass } from './expenseBudgetGuard.service.js'
+import { checkSpend, type ApprovalBypass } from './expenseBudgetGuard.service.js'
 import { ExpenseSourceType } from '../models/expenseApprovalRequest.model.js'
 import { splitProportionally } from './poPayment.service.js'
 import {
@@ -151,6 +151,13 @@ export async function listPayableAssetServices(locationId: string, assetVendorId
   return snapshots.filter((s) => isServicePayable(s.log, s.total) && s.outstanding > 0.01).map(summarize)
 }
 
+/** What a payment is for, as an approver reads it: "Repair of Generator (CoolAir)". */
+export async function describeServices(locationId: string, serviceLogIds: string[]): Promise<string> {
+  const snapshots = await loadSnapshots(locationId, serviceLogIds)
+  const services = snapshots.map((s) => `${titleCase(s.log.serviceType)} of ${assetLabel(s.asset)}`).join(', ')
+  return `${services || 'Asset service'} (${snapshots[0]?.vendor?.name ?? 'Vendor'})`
+}
+
 export async function listServicePayments(locationId: string, serviceLogId: string) {
   const [snapshot] = await loadSnapshots(locationId, [serviceLogId])
   if (!snapshot) throw new HttpError(404, 'Service not found at this property')
@@ -240,7 +247,8 @@ export async function recordServicePayments(
   const bankName = input.bankName?.trim() || null
 
   const created = await withPaymentNumberRetry(() =>
-    sequelize.transaction(async (transaction) => {
+    // Read committed: a category's balance must be read as it is once its lock is ours.
+    sequelize.transaction({ isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED }, async (transaction) => {
       // Lock the services so two payments cannot both spend the same outstanding balance.
       await AssetServiceLog.findAll({
         where: { id: { [Op.in]: logIds } },
@@ -279,28 +287,18 @@ export async function recordServicePayments(
       const total = round2([...wanted.values()].reduce((a, b) => a + b, 0))
       const vendor = snapshots[0]!.vendor
 
-      // Where the money comes from: petty cash needs a category (or a split) with enough balance.
-      let deducted: Awaited<ReturnType<typeof createDeductEntries>> | null = null
-      let plan: Awaited<ReturnType<typeof resolveCategoryPlan>> | null = null
-      if (fromPettyCash) {
-        plan = await resolveCategoryPlan({
-          locationId,
-          categoryId: input.categoryId || null,
-          categoryName: input.categoryName,
-          categoryIds: input.categoryIds,
-          categoryDistributions: input.categoryDistributions,
-          totalAmount: total,
-          validateBalance: isCashOrUpiMode(mode),
-          transaction,
-        })
-        if (plan.splits.length === 0)
-          throw new HttpError(400, 'A petty cash category is required when paying from petty cash')
-      }
-
-      // Only a petty cash payment names a category, so only it belongs to a department's budget.
-      // It is held for approval when over a department's limit or available budget.
-      const budgetItems = plan ? await itemsFromCategorySplits(plan.splits, transaction) : []
-      await enforceBudget({ locationId, userId, bypass, transaction, items: budgetItems })
+      // Every payment is booked to a category (or a split), from petty cash or the bank: its department's limit applies.
+      const plan = await resolveCategoryPlan({
+        locationId,
+        categoryId: input.categoryId || null,
+        categoryName: input.categoryName,
+        categoryIds: input.categoryIds,
+        categoryDistributions: input.categoryDistributions,
+        totalAmount: total,
+        required: true,
+        transaction,
+      })
+      await checkSpend({ locationId, userId, bypass, transaction, takesCash: fromPettyCash, splits: plan.splits })
 
       const payments: AssetServicePayment[] = []
       for (const s of snapshots) {
@@ -325,10 +323,10 @@ export async function recordServicePayments(
         )
       }
 
-      if (fromPettyCash && plan) {
+      if (fromPettyCash) {
         const services = snapshots.map((s) => `${titleCase(s.log.serviceType)} - ${assetLabel(s.asset)}`).join(', ')
         const description = `Amount deducted for asset vendor ${vendor?.name ?? 'Vendor'} against the following services: ${services}`
-        deducted = await createDeductEntries({
+        const deducted = await createDeductEntries({
           locationId,
           date: paymentDate,
           paymentMode: mapToPettyCashPaymentMode(mode),
@@ -391,6 +389,7 @@ export async function recordServicePayments(
           ...(input.paymentStatus ? { paymentStatus: input.paymentStatus } : {}),
           ...(input.acknowledgementChannel ? { acknowledgementChannel: input.acknowledgementChannel } : {}),
           actorName: actor.name,
+          category: { id: plan.singleCategoryId, name: plan.joinedCategoryName },
         })
       }
       if (bypass && payments[0]) {
@@ -460,6 +459,8 @@ interface SyncOptions {
   paymentDate?: Date | null
   acknowledgementChannel?: VendorAcknowledgementChannel
   actorName?: string | null
+  /** What the payment being recorded was booked to (a split has no single id). */
+  category?: { id: string | null; name: string | null }
   /** The status chosen on the payment being recorded; otherwise it follows what is paid. */
   paymentStatus?: VendorPaymentStatus
 }
@@ -586,8 +587,16 @@ export async function syncServiceToVendorPayment(
   const fields = {
     expenseDate: existing?.expenseDate ?? new Date(log.completedDate ?? log.serviceDate),
     paymentDate,
-    categoryId: ledgerRows.length === 1 ? ledgerRows[0]!.categoryId : (existing?.categoryId ?? null),
-    categoryName: categoryNames.length ? categoryNames.join(', ') : (existing?.categoryName ?? 'Asset Service'),
+    categoryId: options.category
+      ? options.category.id
+      : ledgerRows.length === 1
+        ? ledgerRows[0]!.categoryId
+        : (existing?.categoryId ?? null),
+    categoryName: options.category?.name
+      ? options.category.name
+      : categoryNames.length
+        ? categoryNames.join(', ')
+        : (existing?.categoryName ?? 'Asset Service'),
     vendorType: VendorType.REGISTERED,
     supplierId: null,
     assetVendorId: log.vendorId,

@@ -1,5 +1,5 @@
 import { Op } from 'sequelize'
-import { VOID_INVOICE_STATUSES } from '../enums/billing.enum.js'
+import { VOID_INVOICE_STATUSES, COVERS_PERIOD } from '../enums/billing.enum.js'
 import { Invoice } from '../models/index.js'
 import { addDays, todayDay } from './billing/dates.js'
 
@@ -21,6 +21,7 @@ export async function isFlatBilledOn(unitId: string | null | undefined, day: str
       unitId,
       isDeleted: false,
       status: { [Op.notIn]: [...VOID_INVOICE_STATUSES] },
+      ...COVERS_PERIOD,
       startDate: { [Op.lte]: day },
       endDate: { [Op.gte]: day },
     },

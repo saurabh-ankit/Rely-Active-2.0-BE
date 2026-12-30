@@ -12,6 +12,8 @@ const MAX_WIDTH = 60
 export interface WorkbookTable {
   /** Shown as `<title> Report` at the top of the sheet. */
   title: string
+  /** The line at the top of the sheet instead of `<title> Report`. */
+  heading?: string
   sheetName: string
   /** What the date range applies to; null when it doesn't apply (a current list). */
   dateBasis: string | null
@@ -89,7 +91,7 @@ export async function buildReportWorkbook(
     )
   }
 
-  const title = sheet.addRow([`${definition.title} Report`])
+  const title = sheet.addRow([definition.heading ?? `${definition.title} Report`])
   title.font = { bold: true, size: 14, color: { argb: BRAND } }
   sheet.mergeCells(title.number, 1, title.number, Math.max(lastCol, 1))
   for (const line of info) {

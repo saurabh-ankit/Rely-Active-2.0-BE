@@ -8,6 +8,7 @@ import {
   poPaymentParamsSchema,
   poPaymentsParamsSchema,
   recordPoPaymentSchema,
+  recordBillPaymentSchema,
 } from '../../validations/poPayment.validation.js'
 import {
   payableServiceQuerySchema,
@@ -25,17 +26,35 @@ import {
   vendorPaymentParamsSchema,
 } from '../../validations/vendorPayment.validation.js'
 import {
+  voidTicketPaymentSchema,
+  settleVendorSchema,
+  vendorLedgerListQuerySchema,
+  vendorLedgerParamsSchema,
+  vendorLedgerPaymentParamsSchema,
+  vendorStatementQuerySchema,
+} from '../../validations/serviceBilling.validation.js'
+import {
+  exportStatement,
+  getAccounts,
+  getDues,
+  getStatement,
+  settle,
+  voidSettlement,
+} from '../controllers/serviceBilling.controller.js'
+import {
   addVendorPaymentDocuments,
   createVendorPayment,
   deleteVendorPayment,
   exportVendorPayments,
   getVendorPaymentById,
   getPayableAssetServices,
+  getPayableBills,
   getAssetServicePayments,
   getPayablePurchaseOrders,
   getPurchaseOrderPayments,
   getVendorPaymentOptions,
   listVendorPayments,
+  recordBillPayment,
   recordPoPayment,
   recordServicePayment,
   removeVendorPaymentDocument,
@@ -62,6 +81,16 @@ router.get(
   exportVendorPayments,
 )
 router.get('/options', authorizeResource([...RESOURCES], 'view'), getVendorPaymentOptions)
+
+// Bills entered as expenses: what is left to pay, and a payment against them.
+router.get('/bills', authorizeResource([...RESOURCES], 'view'), getPayableBills)
+router.post(
+  '/bill-payments',
+  authorizeResource([...RESOURCES], 'create'),
+  invoiceUpload,
+  validateBody(recordBillPaymentSchema),
+  recordBillPayment,
+)
 
 // Purchase orders: what is left to pay, a payment against them, and taking one back.
 router.get(
@@ -115,6 +144,49 @@ router.delete(
   authorizeResource([...RESOURCES], 'delete'),
   validateParams(servicePaymentParamsSchema),
   voidServicePayment,
+)
+
+// Outsourced people: what they earned on tickets, were paid and are owed, and paying many tickets at once.
+router.get(
+  '/outsourced',
+  authorizeResource([...RESOURCES], 'view'),
+  validateQuery(vendorLedgerListQuerySchema),
+  getAccounts,
+)
+router.get(
+  '/outsourced/:vendorUserId',
+  authorizeResource([...RESOURCES], 'view'),
+  validateParams(vendorLedgerParamsSchema),
+  validateQuery(vendorStatementQuerySchema),
+  getStatement,
+)
+router.get(
+  '/outsourced/:vendorUserId/export/xlsx',
+  authorizeResource([...RESOURCES], 'view'),
+  validateParams(vendorLedgerParamsSchema),
+  validateQuery(vendorStatementQuerySchema),
+  exportStatement,
+)
+router.get(
+  '/outsourced/:vendorUserId/due',
+  authorizeResource([...RESOURCES], 'view'),
+  validateParams(vendorLedgerParamsSchema),
+  getDues,
+)
+router.post(
+  '/outsourced/:vendorUserId/payments',
+  authorizeResource([...RESOURCES], 'create'),
+  validateParams(vendorLedgerParamsSchema),
+  upload.single('bill'),
+  validateBody(settleVendorSchema),
+  settle,
+)
+router.delete(
+  '/outsourced/:vendorUserId/payments/:paymentId',
+  authorizeResource([...RESOURCES], 'delete'),
+  validateParams(vendorLedgerPaymentParamsSchema),
+  validateBody(voidTicketPaymentSchema),
+  voidSettlement,
 )
 
 router.get(

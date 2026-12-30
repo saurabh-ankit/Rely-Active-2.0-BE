@@ -41,3 +41,24 @@ export const baseModelColumns = {
     allowNull: true,
   },
 }
+
+/** What a new row must have; the rest is optional. */
+export type Creation<A extends BaseAttributes, Required extends keyof A> = Pick<A, Required> & Partial<A>
+
+// DECIMAL columns come back from MySQL as strings.
+export const decimal = (field: string, allowNull: boolean, digits: number) => ({
+  type: DataTypes.DECIMAL(digits, 2),
+  allowNull,
+  get(this: BaseModel) {
+    const value = this.getDataValue(field)
+    return value === null || value === undefined ? (allowNull ? null : 0) : Number(value)
+  },
+})
+export const money = (field: string, digits = 12) => ({ ...decimal(field, false, digits), defaultValue: 0 })
+export const optionalMoney = (field: string) => decimal(field, true, 12)
+
+export const oneOf = <T extends string>(values: Record<string, T>, defaultValue: T) => ({
+  type: DataTypes.ENUM(...Object.values(values)),
+  allowNull: false,
+  defaultValue,
+})

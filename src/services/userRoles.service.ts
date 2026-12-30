@@ -1,3 +1,4 @@
+import bcrypt from 'bcryptjs'
 import { Op, type Transaction } from 'sequelize'
 import {
   Department,
@@ -7,6 +8,7 @@ import {
   Role,
   Shift,
   ShiftAssignment,
+  User,
   UserLocation,
   UserLocationPermission,
 } from '../models/index.js'
@@ -15,6 +17,8 @@ import { RETIRED_ROLE_CODES, retiredRoleMessage } from '../utils/reportingAdmin.
 import { DEPARTMENT_FLOWS, flowOf, isAdminOnlyDepartment } from '../utils/departmentFlow.util.js'
 import { businessClock } from '../utils/roster.util.js'
 import { syncStaffAmenities } from './staffAmenity.service.js'
+import { isOutsourcedOnly, syncOutsourcedVendors } from './serviceBilling.service.js'
+import { outsourcedInputSchema, type OutsourcedInput } from '../validations/serviceBilling.validation.js'
 
 /**
  * A person's roles live in `user_locations`: one row per user × role × property.
@@ -210,6 +214,8 @@ export interface RoleInput {
    * after, at any of its properties. Undefined = keep what the role has.
    */
   amenityIds?: string[]
+  /** R&M and Concierge staff: vendor details = outsourced, null = in-house. Undefined = keep what the role has. */
+  outsourced?: OutsourcedInput | null
 }
 
 /** A validated role, ready to write. */
@@ -226,6 +232,8 @@ export interface ResolvedRole {
   locIds: string[]
   /** See RoleInput.amenityIds. */
   amenityIds?: string[]
+  /** See RoleInput.outsourced. */
+  outsourced?: OutsourcedInput | null
 }
 
 const toLocIds = (raw: unknown): string[] =>
@@ -255,10 +263,14 @@ export function readRolesInput(body: Record<string, unknown>): RoleInput[] | und
       designationId: sanitizeUuid(o.designationId ?? o.designation_id),
       ...(o.keepDesignation === true || o.keep_designation === true ? { keepDesignation: true } : {}),
       locIds: toLocIds(o.locIds ?? o.loc_ids ?? o.propertyIds ?? o.property_ids),
+      ...(o.outsourced !== undefined ? { outsourced: outsourcedInputSchema.nullable().parse(o.outsourced) } : {}),
       ...(has('amenityIds') || has('amenity_ids') ? { amenityIds: toLocIds(o.amenityIds ?? o.amenity_ids) } : {}),
     }
   })
 }
+
+/** First password of an employee added without one. */
+export const DEFAULT_PASSWORD = 'Password@123'
 
 /* ------------------------------------------------------------------ validation (all roles) */
 
@@ -393,6 +405,7 @@ export async function resolveRoles(inputs: RoleInput[], options: ResolveRolesOpt
       designationId,
       locIds: input.locIds,
       ...(input.amenityIds !== undefined ? { amenityIds: input.amenityIds } : {}),
+      ...(input.outsourced !== undefined ? { outsourced: input.outsourced } : {}),
     })
   }
 
@@ -683,8 +696,11 @@ export async function syncUserRoles(params: {
   transaction: Transaction
 }): Promise<SyncResult> {
   const { userId, roles, companyId, operatingUserId, transaction } = params
+  const hadNoLogin = await isOutsourcedOnly(userId, transaction)
   const existing = await UserLocation.findAll({ where: { userId }, transaction, lock: transaction.LOCK.UPDATE })
   const byKey = new Map(existing.map((r) => [keyOf(r.locId, r.departmentId), r]))
+  // Rows are updated in place below.
+  const departmentBefore = new Map(existing.map((r) => [r.id, r.departmentId]))
 
   interface Planned {
     row: UserLocation | undefined
@@ -791,6 +807,21 @@ export async function syncUserRoles(params: {
 
   // Amenities Staff: the amenities each role looks after (cleared with the role or property).
   await syncStaffAmenities({ userId, roles, operatingUserId, transaction })
+
+  // R&M and Concierge: which roles are outsourced.
+  const heldBefore = new Map<string, string[]>()
+  for (const row of existing) {
+    const departmentId = departmentBefore.get(row.id)
+    if (departmentId) heldBefore.set(departmentId, [...(heldBefore.get(departmentId) || []), row.locId])
+  }
+  await syncOutsourcedVendors({ userId, roles, heldBefore, operatingUserId, transaction })
+  // Now also in-house: they log in from here on, with the usual first password when none was set.
+  if (hadNoLogin && !(await isOutsourcedOnly(userId, transaction))) {
+    await User.update(
+      { passwordHash: await bcrypt.hash(DEFAULT_PASSWORD, 10) },
+      { where: { id: userId, passwordHash: null }, transaction },
+    )
+  }
 
   await assertRoleRowsConsistent(userId, transaction)
   return { created, updated, deleted: toDelete.length }

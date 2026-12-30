@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { Op, UniqueConstraintError, literal, type Order, type Transaction, type WhereOptions } from 'sequelize'
+import { Op, Transaction, UniqueConstraintError, literal, type Order, type WhereOptions } from 'sequelize'
 import sequelize from '../config/db/index.js'
 import { HttpError } from '../middlewares/error/http-error.js'
 import {
@@ -13,9 +13,13 @@ import {
   VendorPayment,
   VendorPaymentDocument,
   VendorPaymentLineItem,
+  Ticket,
+  TicketVendorSettlement,
 } from '../models/index.js'
 import { PettyCashPaymentMode, type PettyCashAttributes } from '../models/pettyCash.model.js'
 import {
+  NO_VENDOR_NAME,
+  isNoVendorName,
   VendorAcknowledgementChannel,
   VendorFundingSource,
   VendorPaymentMode,
@@ -32,16 +36,21 @@ import type {
   VendorPaymentLineItemInput,
   VendorPaymentListQuery,
 } from '../validations/vendorPayment.validation.js'
-import { splitByPercentage, splitEqually } from '../utils/pettyCashSplit.util.js'
+import { allocateProportionally, splitByPercentage, splitEqually } from '../utils/pettyCashSplit.util.js'
 import { ServiceType } from '../enums/billing.enum.js'
 import { invoicedSourceIds } from './billing/invoicedSources.js'
-import { createDeductEntries, getCategoryBalance, type DeductSplit } from './pettyCash.service.js'
+import { recoveriesOf, settleExpenseRecovery } from './expenseRecovery.service.js'
+import { idsWithStatus, residentDuesOf, type ResidentDue } from './residentDue.service.js'
+import { createDeductEntries, type DeductSplit } from './pettyCash.service.js'
+import { assertCashCovers } from './pettyCashBalance.service.js'
 import {
-  enforceBudget,
-  itemsFromCategorySplits,
-  enforceEdit,
-  type ApprovalBypass,
-} from './expenseBudgetGuard.service.js'
+  addPettyCashPayment,
+  correctPayment,
+  isPaidInOneGo,
+  pettyCashRowsOf,
+  sameSplits,
+} from './expenseCorrection.service.js'
+import { checkSpend, itemsFromCategorySplits, enforceEdit, type ApprovalBypass } from './expenseBudgetGuard.service.js'
 import { ExpenseSourceType } from '../models/expenseApprovalRequest.model.js'
 
 // ── Small helpers ─────────────────────────────────────────────────────────────
@@ -154,9 +163,10 @@ export interface Actor {
 }
 
 /** Who is acting, by name, for the payment history. */
-export async function resolveActor(userId: string | null | undefined): Promise<Actor> {
+export async function resolveActor(userId: string | null | undefined, transaction?: Transaction): Promise<Actor> {
   if (!userId) return { id: null, name: 'User' }
   const user = await User.findByPk(userId, {
+    transaction: transaction ?? null,
     attributes: ['id', 'username', 'email'],
     include: [{ model: UserDetail, as: 'profile', attributes: ['firstName', 'lastName'], required: false }],
   })
@@ -174,6 +184,9 @@ export interface UploadedDocument {
   fileSize: number
 }
 
+/** So a balance read under a category's lock is the current one. */
+const readCommitted = { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED }
+
 // ── Category plan (single category, or a split across several) ───────────────
 
 export interface CategoryPlan {
@@ -189,8 +202,8 @@ interface CategoryPlanInput {
   categoryIds: string[]
   categoryDistributions: Array<{ categoryId: string; percentage: number }>
   totalAmount: number
-  /** True when the money leaves petty cash: every category must then cover its share. */
-  validateBalance: boolean
+  /** True when money is being paid: it must then be booked to a category, whose department's limit applies. */
+  required: boolean
   transaction: Transaction
 }
 
@@ -250,7 +263,8 @@ export async function resolveCategoryPlan(input: CategoryPlanInput): Promise<Cat
       transaction,
     })
     const name = category?.name.trim() || joinedCategoryName
-    if (!category && !name && input.validateBalance) throw new HttpError(400, 'Selected petty cash category is invalid')
+    if (!category && input.required)
+      throw new HttpError(400, 'The chosen category is not available. Choose another one.')
     singleCategoryId = onlyId
     joinedCategoryName = name || 'Vendor Payment'
     splits.push({ id: onlyId, name: joinedCategoryName, percentage: null, allocatedAmount: total })
@@ -258,22 +272,8 @@ export async function resolveCategoryPlan(input: CategoryPlanInput): Promise<Cat
     splits.push({ id: null, name: joinedCategoryName, percentage: null, allocatedAmount: total })
   }
 
-  if (input.validateBalance) {
-    if (splits.length === 0) throw new HttpError(400, 'A petty cash category is required when paying from petty cash')
-    for (const split of splits) {
-      if (split.allocatedAmount <= 0) continue
-      const available = await getCategoryBalance(
-        locationId,
-        { categoryId: split.id, categoryName: split.name },
-        transaction,
-      )
-      if (available + 0.01 < split.allocatedAmount) {
-        throw new HttpError(
-          400,
-          `Insufficient balance in petty cash category "${split.name}". Available: ₹${available.toFixed(2)}, required: ₹${split.allocatedAmount.toFixed(2)}`,
-        )
-      }
-    }
+  if (input.required && (splits.length === 0 || splits.some((split) => !split.id))) {
+    throw new HttpError(400, 'Choose the department and category this payment belongs to')
   }
 
   return { singleCategoryId, joinedCategoryName, splits }
@@ -394,7 +394,13 @@ function buildFilters(
       [Op.or]: [{ poId: { [Op.ne]: null } }, { poNumber: { [Op.and]: [{ [Op.ne]: null }, { [Op.ne]: '' }] } }],
     })
   } else if (query.poLinked === 'NON_PO') {
-    conditions.push({ poId: null, [Op.or]: [{ poNumber: null }, { poNumber: '' }] })
+    conditions.push({
+      poId: null,
+      sourceType: { [Op.ne]: VendorPaymentSourceType.TICKET },
+      [Op.or]: [{ poNumber: null }, { poNumber: '' }],
+    })
+  } else if (query.poLinked === 'OUTSOURCED') {
+    conditions.push({ sourceType: VendorPaymentSourceType.TICKET })
   }
 
   if (query.search) {
@@ -445,7 +451,7 @@ function buildOrder(sortBy: VendorPaymentListQuery['sortBy'], sortOrder: 'ASC' |
 }
 
 /** The filter-bar counts and dropdown values, over every record of the property. */
-export async function getSummaryAndOptions(locationId: string) {
+export async function getSummaryAndOptions(locationId: string, dues: Map<string, ResidentDue>) {
   const rows = await VendorPayment.findAll({
     where: { locationId, isDeleted: false },
     attributes: [
@@ -518,6 +524,9 @@ export async function getSummaryAndOptions(locationId: string) {
       verificationCount: counts[VendorPaymentStatus.UNDER_VERIFICATION] ?? 0,
       paidCount: counts[VendorPaymentStatus.PAID] ?? 0,
       pettyCashSpent: round2(pettyCashSpent),
+      // What residents still have to pay back, without GST, and how much of it is on no invoice yet.
+      residentOutstanding: round2([...dues.values()].reduce((sum, d) => sum + d.amount - d.received, 0)),
+      residentNotBilled: round2([...dues.values()].reduce((sum, d) => sum + d.amount - d.billed, 0)),
     },
     filterOptions: {
       vendors: [...vendors].sort((a, b) => a.localeCompare(b)),
@@ -535,8 +544,34 @@ export async function getSummaryAndOptions(locationId: string) {
   }
 }
 
+/** The ticket (and who did it) behind each register record that comes from one, by record id. */
+async function ticketsOfRecords(recordIds: string[]) {
+  if (recordIds.length === 0) return new Map<string, { id: string; ticketNumber: string; vendorUserId: string }>()
+  const settlements = await TicketVendorSettlement.findAll({
+    where: { id: recordIds },
+    attributes: ['id', 'ticketId', 'vendorUserId'],
+    include: [{ model: Ticket, as: 'ticket', attributes: ['id', 'ticketNumber'], required: true }],
+  })
+  return new Map(
+    settlements.map((s) => {
+      const { ticket } = s as TicketVendorSettlement & { ticket: Ticket }
+      return [s.id, { id: ticket.id, ticketNumber: ticket.ticketNumber, vendorUserId: s.vendorUserId }]
+    }),
+  )
+}
+
+/** The list's filters, with the one on the resident's payment, which is worked out and not stored. */
+async function filtersAndDues(locationId: string, query: VendorPaymentListQuery) {
+  const dues = await residentDuesOf({ locationId })
+  const filters = buildFilters(locationId, query)
+  const where: WhereOptions<VendorPaymentAttributes> = query.residentDue
+    ? { [Op.and]: [filters, { id: { [Op.in]: idsWithStatus(dues, query.residentDue) } }] }
+    : filters
+  return { where, dues }
+}
+
 export async function listVendorPayments(locationId: string, query: VendorPaymentListQuery) {
-  const where = buildFilters(locationId, query)
+  const { where, dues } = await filtersAndDues(locationId, query)
 
   // Page the ids first (only to-one joins, so rows are not multiplied), then load those records with their items.
   const { count, rows: idRows } = await VendorPayment.findAndCountAll({
@@ -566,13 +601,21 @@ export async function listVendorPayments(locationId: string, query: VendorPaymen
   const position = new Map(ids.map((id, index) => [id, index]))
   const sorted = loaded.sort((a, b) => (position.get(a.id) ?? 0) - (position.get(b.id) ?? 0))
   // A resident's charge that is on their invoice is locked.
-  const invoiced = await invoicedSourceIds(
-    ServiceType.VENDOR_EXPENSE,
-    sorted.filter((r) => r.residentId && Number(r.residentCharge) > 0).map((r) => r.id),
+  const invoiced = await invoicedRecordIds(sorted)
+  const recoveries = await recoveriesOf(sorted)
+  const tickets = await ticketsOfRecords(
+    sorted.filter((r) => r.sourceType === VendorPaymentSourceType.TICKET).map((r) => r.id),
   )
-  const records = sorted.map((record) => Object.assign(record.toJSON(), { invoiced: invoiced.has(record.id) }))
+  const records = sorted.map((record) =>
+    Object.assign(record.toJSON(), {
+      invoiced: invoiced.has(record.id),
+      ticket: tickets.get(record.id) ?? null,
+      residentDue: dues.get(record.id) ?? null,
+      recovery: recoveries.get(record.id) ?? null,
+    }),
+  )
 
-  const { summary, filterOptions } = await getSummaryAndOptions(locationId)
+  const { summary, filterOptions } = await getSummaryAndOptions(locationId, dues)
   return {
     records,
     pagination: {
@@ -588,8 +631,9 @@ export async function listVendorPayments(locationId: string, query: VendorPaymen
 
 /** Every record matching the filters (for the export). */
 export async function listAllVendorPayments(locationId: string, query: VendorPaymentListQuery) {
+  const { where, dues } = await filtersAndDues(locationId, query)
   const ids = await VendorPayment.findAll({
-    where: buildFilters(locationId, query),
+    where,
     attributes: ['id'],
     include: [
       { model: Resident, as: 'resident', attributes: [], required: false },
@@ -605,14 +649,15 @@ export async function listAllVendorPayments(locationId: string, query: VendorPay
     subQuery: false,
   })
   const order = ids.map((row) => row.id)
-  if (!order.length) return []
+  if (!order.length) return { records: [], dues }
   const loaded = await VendorPayment.findAll({
     where: { id: { [Op.in]: order } },
     include: fullInclude,
     order: fullOrder,
   })
   const position = new Map(order.map((id, index) => [id, index]))
-  return loaded.sort((a, b) => (position.get(a.id) ?? 0) - (position.get(b.id) ?? 0))
+  const records = loaded.sort((a, b) => (position.get(a.id) ?? 0) - (position.get(b.id) ?? 0))
+  return { records, dues }
 }
 
 export async function getVendorPayment(locationId: string, id: string) {
@@ -622,7 +667,49 @@ export async function getVendorPayment(locationId: string, id: string) {
     order: fullOrder,
   })
   if (!record) throw new HttpError(404, 'Vendor payment record not found')
-  return record
+  const [invoiced, recoveries] = [await invoicedRecordIds([record]), await recoveriesOf([record])]
+  return Object.assign(record.toJSON(), {
+    invoiced: invoiced.has(record.id),
+    recovery: recoveries.get(record.id) ?? null,
+    residentDue: (await residentDuesOf({ id })).get(id) ?? null,
+  })
+}
+
+/**
+ * Which of these expenses are on a resident's invoice. An expense is billed from its own record; one mirrored
+ * from an older petty cash entry is billed through that entry.
+ */
+async function invoicedRecordIds(records: VendorPayment[], transaction?: Transaction): Promise<Set<string>> {
+  const billed = records.filter((r) => r.residentId)
+  const mirrors = billed.filter((r) => r.sourceType === VendorPaymentSourceType.PETTY_CASH)
+  const groups = mirrors.map((r) => r.allocationGroupId).filter((v): v is string => !!v)
+  const groupRows = groups.length
+    ? await PettyCash.findAll({
+        where: { allocationGroupId: { [Op.in]: groups } },
+        attributes: ['id', 'allocationGroupId'],
+        ...(transaction ? { transaction } : {}),
+      })
+    : []
+  const own = await invoicedSourceIds(
+    ServiceType.VENDOR_EXPENSE,
+    billed.map((r) => r.id),
+    transaction,
+  )
+  const entries = await invoicedSourceIds(
+    ServiceType.LOCATION_PETTY_CASH,
+    [...mirrors.map((r) => r.pettyCashId).filter((v): v is string => !!v), ...groupRows.map((r) => r.id)],
+    transaction,
+  )
+  return new Set(
+    billed
+      .filter(
+        (r) =>
+          own.has(r.id) ||
+          (r.pettyCashId && entries.has(r.pettyCashId)) ||
+          groupRows.some((row) => row.allocationGroupId === r.allocationGroupId && entries.has(row.id)),
+      )
+      .map((r) => r.id),
+  )
 }
 
 /** What the expense form offers: the property's registered vendors and its residents. */
@@ -653,6 +740,8 @@ export async function getFormOptions(locationId: string) {
 
 // ── Checks shared by create and update ───────────────────────────────────────
 
+const VENDOR_NEEDED = 'Enter who is owed: a vendor is needed until the expense is fully paid'
+
 async function resolveVendor(
   locationId: string,
   input: {
@@ -662,9 +751,12 @@ async function resolveVendor(
     vendorEmail?: string | undefined
     vendorAddress?: string | undefined
   },
+  /** Someone is still owed money, so it has to be clear who. A paid expense may go without. */
+  required: boolean,
   transaction: Transaction,
 ) {
   let vendorName = input.vendorName?.trim() ?? ''
+  if (isNoVendorName(vendorName)) vendorName = ''
   let vendorPhone = clean(input.vendorPhone)
   let vendorEmail = clean(input.vendorEmail)
   let vendorAddress = clean(input.vendorAddress)
@@ -680,10 +772,10 @@ async function resolveVendor(
     vendorEmail = vendorEmail || vendor.email || null
     vendorAddress = vendorAddress || vendor.address || null
   }
-  if (!vendorName) throw new HttpError(400, 'Vendor name is required')
+  if (!vendorName && required) throw new HttpError(400, VENDOR_NEEDED)
   return {
     supplierId,
-    vendorName,
+    vendorName: vendorName || NO_VENDOR_NAME,
     vendorPhone,
     vendorEmail,
     vendorAddress,
@@ -707,7 +799,7 @@ const paidOrderFields = (status: VendorPaymentStatus, paid: number, payable: num
   return paid
 }
 
-function historyEntry(
+export function historyEntry(
   actor: Actor,
   entry: Omit<VendorPaymentHistoryEntry, 'id' | 'at' | 'updatedBy' | 'updatedByName' | 'source'>,
 ): VendorPaymentHistoryEntry {
@@ -720,6 +812,9 @@ function historyEntry(
     ...entry,
   }
 }
+
+/** A petty cash row leaves its vendor empty when there was none. */
+const namedVendor = (name: string) => (isNoVendorName(name) ? null : name)
 
 const docRows = (vendorPaymentId: string, docs: UploadedDocument[], userId: string | null) =>
   docs.map((doc) => ({
@@ -747,8 +842,9 @@ export async function createVendorPayment(
   const userId = actor.id
 
   const id = await withPaymentNumberRetry(() =>
-    sequelize.transaction(async (transaction) => {
-      const vendor = await resolveVendor(locationId, input, transaction)
+    sequelize.transaction(readCommitted, async (transaction) => {
+      const status = input.paymentStatus ?? VendorPaymentStatus.UNPAID
+      const vendor = await resolveVendor(locationId, input, status !== VendorPaymentStatus.PAID, transaction)
       await assertResidentAtProperty(locationId, input.residentId, transaction)
 
       const lines = normalizeLineItems(input.lineItems, input.particulars)
@@ -766,7 +862,6 @@ export async function createVendorPayment(
             },
           ]
 
-      const status = input.paymentStatus ?? VendorPaymentStatus.UNPAID
       const paidAmount = Math.max(
         0,
         paidOrderFields(status, parseNum(input.paidAmount), totalPayable, input.paidAmount !== undefined),
@@ -790,13 +885,13 @@ export async function createVendorPayment(
         categoryIds: input.categoryIds,
         categoryDistributions: input.categoryDistributions,
         totalAmount: paidAmount,
-        validateBalance: fromPettyCash && isCashOrUpiMode(paymentMode),
+        required: paidAmount > 0,
         transaction,
       })
-
-      // Money paid out is held for approval when it is over a department's limit or available budget.
-      const budgetItems = paidAmount > 0 ? await itemsFromCategorySplits(plan.splits, transaction) : []
-      await enforceBudget({ locationId, userId, bypass, transaction, items: budgetItems })
+      if (paidAmount > 0) {
+        const takesCash = fromPettyCash && isCashOrUpiMode(paymentMode)
+        await checkSpend({ locationId, userId, bypass, transaction, takesCash, splits: plan.splits })
+      }
 
       // A charge needs a resident to bill it to.
       const residentCharge =
@@ -839,7 +934,7 @@ export async function createVendorPayment(
           date: paymentDate ?? new Date(input.expenseDate),
           paymentMode: mapToPettyCashPaymentMode(paymentMode),
           supplierId: vendor.supplierId,
-          otherThanPOVendor: vendor.vendorName,
+          otherThanPOVendor: namedVendor(vendor.vendorName),
           referenceNumber,
           description: input.particulars,
           // The resident's charge is billed from this expense record, so its petty cash rows carry none.
@@ -936,8 +1031,8 @@ export async function createVendorPayment(
 }
 
 /** An expense whose resident charge is on a resident's invoice can no longer change that charge or be deleted. */
-async function assertNotInvoiced(ids: string[]): Promise<void> {
-  if ((await invoicedSourceIds(ServiceType.VENDOR_EXPENSE, ids)).size > 0) {
+async function assertNotInvoiced(record: VendorPayment, transaction: Transaction): Promise<void> {
+  if ((await invoicedRecordIds([record], transaction)).size > 0) {
     throw new HttpError(409, 'This expense is already on a resident invoice and can no longer be changed')
   }
 }
@@ -953,10 +1048,18 @@ export async function updateVendorPayment(
 ) {
   const userId = actor.id
 
-  await sequelize.transaction(async (transaction) => {
-    const existing = await VendorPayment.findOne({ where: { id, locationId, isDeleted: false }, transaction })
+  await sequelize.transaction(readCommitted, async (transaction) => {
+    // Locked: a payment of this bill (billPayment.service) may be running.
+    const existing = await VendorPayment.findOne({
+      where: { id, locationId, isDeleted: false },
+      lock: transaction.LOCK.UPDATE,
+      transaction,
+    })
     if (!existing) throw new HttpError(404, 'Vendor payment record not found')
 
+    if (existing.sourceType === VendorPaymentSourceType.TICKET) {
+      throw new HttpError(400, 'This record comes from an outsourced ticket. Change it from the ticket.')
+    }
     if (existing.sourceType === VendorPaymentSourceType.PO || existing.sourceType === VendorPaymentSourceType.ASSET) {
       const touchesMoney =
         input.lineItems?.length ||
@@ -971,26 +1074,33 @@ export async function updateVendorPayment(
           400,
           existing.sourceType === VendorPaymentSourceType.ASSET
             ? 'This record comes from an asset service. Its amounts follow the service cost; record payments with Pay.'
-            : 'This record comes from a purchase order. Its amounts follow the order; record payments with Pay PO.',
+            : 'This record comes from a purchase order. Its amounts follow the order; record payments with Pay.',
         )
       }
     }
 
     // Vendor and resident are only re-checked when they change.
+    const nextStatus = input.paymentStatus ?? existing.paymentStatus
+    const vendorNeeded = nextStatus !== VendorPaymentStatus.PAID
     let vendor: Awaited<ReturnType<typeof resolveVendor>> | null = null
     if (input.supplierId !== undefined || input.vendorName !== undefined) {
+      // Another registered vendor brings their own details; the old ones do not stay behind.
+      const other = !!input.supplierId && input.supplierId !== existing.supplierId
+      const kept = (value: string | null) => (other ? undefined : (value ?? undefined))
       vendor = await resolveVendor(
         locationId,
         {
           supplierId: input.supplierId !== undefined ? input.supplierId : existing.supplierId,
-          vendorName: input.vendorName !== undefined ? input.vendorName : existing.vendorName,
-          vendorPhone: input.vendorPhone !== undefined ? input.vendorPhone : (existing.vendorPhone ?? undefined),
-          vendorEmail: input.vendorEmail !== undefined ? input.vendorEmail : (existing.vendorEmail ?? undefined),
-          vendorAddress:
-            input.vendorAddress !== undefined ? input.vendorAddress : (existing.vendorAddress ?? undefined),
+          vendorName: input.vendorName ?? kept(existing.vendorName),
+          vendorPhone: input.vendorPhone ?? kept(existing.vendorPhone),
+          vendorEmail: input.vendorEmail ?? kept(existing.vendorEmail),
+          vendorAddress: input.vendorAddress ?? kept(existing.vendorAddress),
         },
+        vendorNeeded,
         transaction,
       )
+    } else if (vendorNeeded && isNoVendorName(existing.vendorName)) {
+      throw new HttpError(400, VENDOR_NEEDED)
     }
     if (input.residentId !== undefined && input.residentId !== existing.residentId) {
       await assertResidentAtProperty(locationId, input.residentId, transaction)
@@ -1024,7 +1134,9 @@ export async function updateVendorPayment(
     }
 
     const prevPaid = parseNum(existing.paidAmount)
-    const nextStatus = input.paymentStatus ?? existing.paymentStatus
+    const paidRows = await pettyCashRowsOf(existing, transaction)
+    // Paid in one go: a change to the money replaces that payment instead of adding to it.
+    const correcting = isPaidInOneGo(existing, paidRows)
     // Without an explicit amount, "Paid" settles the whole bill and "Unpaid" clears it.
     const settledPaid = Math.max(
       0,
@@ -1044,6 +1156,7 @@ export async function updateVendorPayment(
       )
     }
     if (
+      !correcting &&
       prevPaid > 0 &&
       settledPaid < prevPaid - 0.01 &&
       (existing.poId || existing.pettyCashId || existing.allocationGroupId)
@@ -1058,18 +1171,22 @@ export async function updateVendorPayment(
       input.paymentMode !== undefined ? normalizeVendorPaymentMode(input.paymentMode) : existing.paymentMode
     const nextFunding = input.fundingSource ?? existing.fundingSource
     const delta = round2(settledPaid - prevPaid)
-    const deductNow = delta > 0 && nextFunding === VendorFundingSource.PETTY_CASH
+    const deductNow = !correcting && delta > 0 && nextFunding === VendorFundingSource.PETTY_CASH
 
     const categoryChanged =
       input.categoryIds.length > 0 ||
       input.categoryDistributions.length > 0 ||
-      input.categoryId !== undefined ||
+      // Sending the category it already has changes nothing.
+      (input.categoryId ? input.categoryId !== existing.categoryId : input.categoryId !== undefined) ||
       input.categoryName !== undefined
 
     let nextCategoryId = existing.categoryId
     let nextCategoryName = existing.categoryName
-    let splits: DeductSplit[] = []
-    if (categoryChanged || deductNow) {
+    let splits: DeductSplit[] = correcting ? sameSplits(existing, paidRows, settledPaid) : []
+    if (correcting && !categoryChanged && delta > 0 && splits.some((s) => !s.id)) {
+      throw new HttpError(400, 'Choose the department and category this payment belongs to')
+    }
+    if (categoryChanged || (!correcting && delta > 0)) {
       const plan = await resolveCategoryPlan({
         locationId,
         categoryId: input.categoryId !== undefined ? input.categoryId : existing.categoryId,
@@ -1081,8 +1198,8 @@ export async function updateVendorPayment(
               : undefined,
         categoryIds: input.categoryIds,
         categoryDistributions: input.categoryDistributions,
-        totalAmount: delta > 0 ? delta : 0,
-        validateBalance: deductNow && isCashOrUpiMode(nextMode),
+        totalAmount: correcting ? settledPaid : Math.max(0, delta),
+        required: correcting ? settledPaid > 0 : delta > 0,
         transaction,
       })
       if (categoryChanged) {
@@ -1120,68 +1237,74 @@ export async function updateVendorPayment(
         (existing.residentCharge === null ? null : parseNum(existing.residentCharge)) ||
       (input.expenseDate && new Date(input.expenseDate).getTime() !== new Date(existing.expenseDate).getTime())
     ) {
-      await assertNotInvoiced([existing.id])
+      await assertNotInvoiced(existing, transaction)
     }
 
     // Paying more can't be used to get around the approval check: an increase that breaks the department's
-    // rules is refused here, like a new expense of the extra amount.
-    if (delta > 0) {
+    // limit is refused here, like a new expense of the extra amount.
+    if (!correcting && delta > 0) {
       await enforceEdit({
         locationId,
         userId,
         transaction,
         previous: [],
-        next: splits.length
-          ? await itemsFromCategorySplits(splits, transaction)
-          : await itemsFromCategorySplits([{ id: nextCategoryId, allocatedAmount: delta }], transaction),
+        next: await itemsFromCategorySplits(splits, transaction),
       })
+      if (deductNow && isCashOrUpiMode(nextMode)) await assertCashCovers(locationId, splits, transaction)
     }
 
     // New money from petty cash: write the ledger rows.
     let nextPettyCashId = existing.pettyCashId
     let nextAllocationGroupId = existing.allocationGroupId
-    if (deductNow) {
-      // Every row a payment is topped up with joins one group, so the whole payment stays linked.
-      let groupId = existing.allocationGroupId
-      if (!groupId && existing.pettyCashId) {
-        groupId = randomUUID()
-        await PettyCash.update(
-          { allocationGroupId: groupId, updatedBy: userId },
-          { where: { id: existing.pettyCashId, locationId }, transaction },
-        )
-        nextPettyCashId = null
-        nextAllocationGroupId = groupId
-      }
-      const deducted = await createDeductEntries({
-        ...(groupId ? { allocationGroupId: groupId } : {}),
-        locationId,
-        date: nextPaymentDate ?? new Date(),
-        paymentMode: mapToPettyCashPaymentMode(nextMode),
-        supplierId: vendor ? vendor.supplierId : existing.supplierId,
-        otherThanPOVendor: vendor ? vendor.vendorName : existing.vendorName,
-        referenceNumber: nextReference,
-        description:
-          clean(input.newPaymentDescription) ?? input.particulars ?? existing.particulars ?? 'Vendor Payment',
-        residentId: null,
-        priceToResident: null,
-        receiptUrl: docs[0]?.fileUrl ?? null,
+    const dayOf = (date: Date | null) => (date ? new Date(date).toISOString().slice(0, 10) : '')
+    const paymentChanged =
+      Math.abs(delta) > 0.001 ||
+      categoryChanged ||
+      nextFunding !== existing.fundingSource ||
+      nextMode !== existing.paymentMode ||
+      dayOf(nextPaymentDate) !== dayOf(existing.paymentDate)
+    const corrected = correcting && paymentChanged
+    if (corrected) {
+      // With no price of its own, an older entry bills the resident what was spent.
+      if (existing.sourceType === VendorPaymentSourceType.PETTY_CASH) await assertNotInvoiced(existing, transaction)
+      const moved = await correctPayment(
+        existing,
+        paidRows,
+        {
+          splits,
+          fundingSource: nextFunding,
+          mode: mapToPettyCashPaymentMode(nextMode),
+          date: nextPaymentDate ?? new Date(input.expenseDate ?? existing.expenseDate),
+          supplierId: vendor ? vendor.supplierId : existing.supplierId,
+          vendorName: namedVendor(vendor ? vendor.vendorName : existing.vendorName),
+          referenceNumber: nextReference,
+          description: input.particulars || existing.particulars,
+        },
         userId,
-        splits: splits.length
-          ? splits
-          : [
-              {
-                id: nextCategoryId,
-                name: nextCategoryName || 'Vendor Payment',
-                percentage: null,
-                allocatedAmount: delta,
-              },
-            ],
         transaction,
-      })
-      if (!nextPettyCashId && !nextAllocationGroupId) {
-        nextPettyCashId = deducted.allocationGroupId ? null : deducted.primaryId
-        nextAllocationGroupId = deducted.allocationGroupId
-      }
+      )
+      nextPettyCashId = moved.pettyCashId
+      nextAllocationGroupId = moved.allocationGroupId
+    }
+    if (deductNow) {
+      const moved = await addPettyCashPayment(
+        existing,
+        {
+          date: nextPaymentDate ?? new Date(),
+          paymentMode: mapToPettyCashPaymentMode(nextMode),
+          supplierId: vendor ? vendor.supplierId : existing.supplierId,
+          vendorName: namedVendor(vendor ? vendor.vendorName : existing.vendorName),
+          referenceNumber: nextReference,
+          description:
+            clean(input.newPaymentDescription) ?? input.particulars ?? existing.particulars ?? 'Vendor Payment',
+          receiptUrl: docs[0]?.fileUrl ?? null,
+          splits,
+        },
+        userId,
+        transaction,
+      )
+      nextPettyCashId = moved.pettyCashId
+      nextAllocationGroupId = moved.allocationGroupId
     }
 
     const history: VendorPaymentHistoryEntry[] = Array.isArray(existing.paymentHistory)
@@ -1196,6 +1319,17 @@ export async function updateVendorPayment(
           bankName: nextBank,
           referenceNumber: nextReference,
           note: input.newPaymentDescription!.trim(),
+        }),
+      )
+    } else if (corrected) {
+      history.push(
+        historyEntry(actor, {
+          status: nextStatus,
+          amountPaid: settledPaid,
+          mode: nextMode,
+          bankName: nextBank,
+          referenceNumber: nextReference,
+          note: `Payment corrected (was ₹${prevPaid.toFixed(2)}, now ₹${settledPaid.toFixed(2)})`,
         }),
       )
     } else if (existing.paymentStatus !== nextStatus || Math.abs(settledPaid - prevPaid) > 0.01) {
@@ -1265,27 +1399,46 @@ export async function updateVendorPayment(
       { transaction },
     )
 
-    // A change of date, narration, resident or reference also corrects the petty cash row(s) behind it.
-    const ledgerFilter = existing.allocationGroupId
-      ? { allocationGroupId: existing.allocationGroupId }
-      : existing.pettyCashId
-        ? { id: existing.pettyCashId }
+    // A change of narration, vendor or reference also corrects the petty cash row(s) behind it. A record mirrored
+    // from an older petty cash entry shares that entry's date and resident; an expense's own rows keep the day
+    // they were paid and carry no resident, or the resident would be billed twice.
+    const ledgerFilter = nextAllocationGroupId
+      ? { allocationGroupId: nextAllocationGroupId }
+      : nextPettyCashId
+        ? { id: nextPettyCashId }
         : null
+    const mirrored = existing.sourceType === VendorPaymentSourceType.PETTY_CASH
     if (ledgerFilter) {
       await PettyCash.update(
         {
-          ...(input.expenseDate && { date: new Date(input.expenseDate) }),
           ...(input.particulars && { description: input.particulars }),
-          ...(input.residentId !== undefined && { residentId: nextResidentId }),
-          ...(input.residentCharge !== undefined && {
-            priceToResident: nextResidentCharge === null ? null : parseNum(nextResidentCharge),
-          }),
           ...(input.referenceNumber !== undefined && { referenceNumber: nextReference }),
+          ...(vendor && {
+            supplierId: vendor.supplierId,
+            otherThanPOVendor: vendor.supplierId ? null : namedVendor(vendor.vendorName),
+          }),
+          ...(mirrored && input.expenseDate && { date: new Date(input.expenseDate) }),
+          ...(mirrored && input.residentId !== undefined && { residentId: nextResidentId }),
           updatedBy: userId,
         },
         { where: { ...ledgerFilter, locationId, isDeleted: false }, transaction },
       )
     }
+    if (mirrored && (input.residentCharge !== undefined || input.residentId !== undefined)) {
+      // An entry with a resident and no price is billed at cost, so "bill nothing" is a price of 0.
+      const live = await pettyCashRowsOf(existing, transaction)
+      const prices = nextResidentId
+        ? allocateProportionally(
+            parseNum(nextResidentCharge ?? 0),
+            live.map((row) => Number(row.amount)),
+          )
+        : null
+      for (const [i, row] of live.entries()) {
+        await row.update({ priceToResident: prices ? (prices[i] ?? 0) : null }, { transaction })
+      }
+    }
+    // What the resident already paid for it follows the money: another category, more paid, or the bank after all.
+    await settleExpenseRecovery(existing, userId, transaction)
   })
 
   return getVendorPayment(locationId, id)
@@ -1307,7 +1460,10 @@ export async function deleteVendorPayment(locationId: string, id: string, reason
     if (record.sourceType === VendorPaymentSourceType.ASSET) {
       throw new HttpError(400, 'This record comes from an asset service. Void its payments instead.')
     }
-    await assertNotInvoiced([record.id])
+    if (record.sourceType === VendorPaymentSourceType.TICKET) {
+      throw new HttpError(400, 'This record comes from an outsourced ticket. Void its payments on the ticket instead.')
+    }
+    await assertNotInvoiced(record, transaction)
 
     await record.update(
       { isDeleted: true, deletedBy: userId, deletionReason: reason, updatedBy: userId },

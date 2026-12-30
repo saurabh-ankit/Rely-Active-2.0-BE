@@ -1,5 +1,5 @@
 import { Op } from 'sequelize'
-import { RECURRING_SERVICE_TYPES, VOID_INVOICE_STATUSES } from '../../enums/billing.enum.js'
+import { RECURRING_SERVICE_TYPES, VOID_INVOICE_STATUSES, COVERS_PERIOD } from '../../enums/billing.enum.js'
 import { OwnershipType, ResidentStatus, ResidentType } from '../../enums/resident.enum.js'
 import {
   Invoice,
@@ -65,7 +65,12 @@ export async function residentStartDays(
   if (!latestIn.size) return starts
   const fromUnitIds = [...new Set([...latestIn.values()].map((m) => m.fromUnitId))]
   const oldInvoices = await Invoice.findAll({
-    where: { unitId: fromUnitIds, isDeleted: false, status: { [Op.notIn]: [...VOID_INVOICE_STATUSES] } },
+    where: {
+      unitId: fromUnitIds,
+      isDeleted: false,
+      status: { [Op.notIn]: [...VOID_INVOICE_STATUSES] },
+      ...COVERS_PERIOD,
+    },
     attributes: ['unitId', 'startDate', 'endDate'],
   })
   for (const [residentId, move] of latestIn) {

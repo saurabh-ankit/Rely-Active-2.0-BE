@@ -15,6 +15,7 @@ import {
   requestCrmSwitchCode,
   verifyCrmCredentials,
 } from '../../services/crmIntegration.service.js'
+import { isOutsourcedOnly } from '../../services/serviceBilling.service.js'
 import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
 import type { LoginInput } from '../../validations/login.validation.js'
 import { flowOf } from '../../utils/departmentFlow.util.js'
@@ -253,6 +254,11 @@ export async function login(req: Request, res: Response): Promise<void> {
         success: false,
         message: 'Invalid credentials.',
       })
+      return
+    }
+
+    if (await isOutsourcedOnly(user.id)) {
+      res.status(403).json({ success: false, message: 'Outsourced staff do not have a login.' })
       return
     }
 
