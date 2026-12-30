@@ -198,6 +198,32 @@ export const RESOURCE_CATALOG = [
     ],
   },
   {
+    key: 'TASK_CHECKLIST',
+    name: 'Task Checklist',
+    description: 'Recurring checklists assigned to departments, admins, teams and staff, and how well they are done',
+    children: [
+      {
+        key: 'TASK_CHECKLIST.CHECKLISTS',
+        name: 'Checklists',
+        description: 'Create checklists, set their schedule and assign them. Super admins always can.',
+        grant: 'none',
+      },
+      {
+        key: 'TASK_CHECKLIST.MY_TASKS',
+        name: 'My tasks',
+        description: 'See and complete the tasks assigned to me',
+        grant: 'admins',
+      },
+      {
+        key: 'TASK_CHECKLIST.DASHBOARD',
+        name: 'Task dashboard',
+        description:
+          "Completion, overdue and missed tasks of the admin's own department, and passing tasks on to staff",
+        grant: 'admins',
+      },
+    ],
+  },
+  {
     key: 'REPORTS',
     name: 'Reports',
     description: 'Excel reports of the property: preview and download',
