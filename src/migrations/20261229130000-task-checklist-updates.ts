@@ -177,6 +177,8 @@ async function addListColumns(context: QueryInterface) {
   for (const { table, column, from } of LISTS) {
     const existing = await context.describeTable(table)
     if (!existing[column]) await context.addColumn(table, column, { type: DataTypes.JSON, allowNull: true })
+    // Absent when sequelize.sync() created the table from a later model: nothing to copy
+    if (!existing[from]) continue
     await context.sequelize.query(
       `UPDATE ${table} SET ${column} = JSON_ARRAY(${from}), updatedAt = updatedAt
        WHERE ${column} IS NULL AND ${from} IS NOT NULL`,

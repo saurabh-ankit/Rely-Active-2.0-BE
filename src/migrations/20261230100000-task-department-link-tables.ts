@@ -25,12 +25,16 @@ async function create(context: QueryInterface, { table, key, source }: (typeof L
     await context.createTable(table, { [key]: fk(source), departmentId: fk('departments') })
     await context.addIndex(table, ['departmentId'], { name: `${table}_department_idx` })
   }
+  // departmentId is absent when sequelize.sync() created the source table from a later model
+  const hasSingle = Boolean((await context.describeTable(source)).departmentId)
+  const departments = hasSingle
+    ? 'IF(JSON_LENGTH(s.departmentIds) > 0, s.departmentIds, JSON_ARRAY(s.departmentId))'
+    : 's.departmentIds'
   // IDs of departments that no longer exist are left out by the join
   await context.sequelize.query(
     `INSERT IGNORE INTO ${table} (${key}, departmentId)
      SELECT s.id, d.id FROM ${source} s
-     JOIN departments d ON JSON_CONTAINS(
-       IF(JSON_LENGTH(s.departmentIds) > 0, s.departmentIds, JSON_ARRAY(s.departmentId)), JSON_QUOTE(d.id))`,
+     JOIN departments d ON JSON_CONTAINS(${departments}, JSON_QUOTE(d.id))`,
   )
 }
 
@@ -41,10 +45,14 @@ export const up: Migration = async ({ context }) => {
 /** Departments changed since `up` are written back to the old columns before the link tables go. */
 export const down: Migration = async ({ context }) => {
   for (const { table, key, source } of LINKS) {
+    const hasSingle = Boolean((await context.describeTable(source)).departmentId)
+    const single = hasSingle
+      ? `s.departmentId = (SELECT MIN(l.departmentId) FROM ${table} l WHERE l.${key} = s.id),`
+      : ''
     await context.sequelize.query(
       `UPDATE ${source} s SET
          s.departmentIds = (SELECT JSON_ARRAYAGG(l.departmentId) FROM ${table} l WHERE l.${key} = s.id),
-         s.departmentId = (SELECT MIN(l.departmentId) FROM ${table} l WHERE l.${key} = s.id),
+         ${single}
          s.updatedAt = s.updatedAt`,
     )
     await context.dropTable(table)
