@@ -338,9 +338,9 @@ Classify the resident's voice/text request into the **exact hierarchy provided b
 
 2. **Department: "Repair & Maintenance"**
    - **serviceType: "Rely Advantage Service"** (always areaType: "IN_FLAT" for in-flat issues)
-     - **category**: "Electrical Maintenance" | "Plumbing Maintenance" | "Carpentry Maintenance" | "Miscellaneous Maintenance" (subCategory: null)
+     - **category**: "Electrical Maintenance" | "Plumbing Maintenance" | "Carpentry Maintenance" | "Information Technology" | "Miscellaneous Maintenance" (subCategory: null)
    - **serviceType: "Common Area Maintenance"** (always areaType: "COMMON_AREA" for shared community spaces: lift, clubhouse, pool, garden, corridor, lobby, parking)
-     - **category**: "Electrical Maintenance" | "Plumbing Maintenance" | "Carpentry Maintenance" | "Miscellaneous Maintenance" (subCategory: null)
+     - **category**: "Electrical Maintenance" | "Plumbing Maintenance" | "Carpentry Maintenance" | "Information Technology" | "Miscellaneous Maintenance" (subCategory: null)
 
 ### Rules & Disambiguation
 1. **Area Type**:
@@ -357,6 +357,7 @@ Classify the resident's voice/text request into the **exact hierarchy provided b
    - "Mere bathroom ka tap leak ho raha hai", "paani leak" -> Plumbing Maintenance
    - "Mere room ka AC nahi chal raha", "Flat ka light kharab hai" -> Electrical Maintenance
    - "Mera cupboard ka door toot gaya hai" -> Carpentry Maintenance
+   - "Wi-Fi nahi chal raha", "Internet is slow", "Mera computer / printer kharab hai", "CCTV or intercom not working" -> Information Technology (broken network or devices; help with using online services such as bank or passport stays under Help with online services)
    - "Mujhe laundry pickup chahiye" -> Laundry pickup
    - "Mere ghar ki cleaning karwani hai" -> House Keeping
    - "Mujhe cab book karna hai" -> Book Me A Cab

@@ -29,6 +29,7 @@ async function ensureStandardDepartmentsAndJobCategories() {
         { code: 'RNM_ELEC', name: 'Electrical', description: 'Electrical maintenance & repairs' },
         { code: 'RNM_CARP', name: 'Carpentry', description: 'Carpentry & woodwork maintenance' },
         { code: 'RNM_PLUM', name: 'Plumbing', description: 'Plumbing maintenance & repairs' },
+        { code: 'RNM_IT', name: 'Information Technology', description: 'Wi-Fi, internet, computer & other IT support' },
         { code: 'RNM_MISC', name: 'Miscellaneous', description: 'General & miscellaneous repairs' },
       ],
     },
@@ -179,7 +180,7 @@ export async function getAllDepartments(req: Request, res: Response): Promise<vo
       ],
     })
 
-    const RNM_CATS = ['Electrical', 'Carpentry', 'Plumbing', 'Miscellaneous']
+    const RNM_CATS = ['Electrical', 'Carpentry', 'Plumbing', 'Information Technology', 'Miscellaneous']
     const CON_CATS = ['Housekeeping', 'Laundry', 'Customer Support', 'Transportation', 'Others']
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any

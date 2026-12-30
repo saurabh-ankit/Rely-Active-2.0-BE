@@ -187,7 +187,7 @@ export async function getResidentTicketDepartments(req: AuthenticatedRequest, re
     const resident = household ? await Resident.findByPk(household.residentId, { attributes: ['id', 'locId'] }) : null
     const termsOfCategory = resident ? await residentTermsLookup(resident.locId) : () => null
 
-    const RNM_CATS = ['Electrical', 'Carpentry', 'Plumbing', 'Miscellaneous']
+    const RNM_CATS = ['Electrical', 'Carpentry', 'Plumbing', 'Information Technology', 'Miscellaneous']
     const CON_CATS = ['Housekeeping', 'Laundry', 'Customer Support', 'Transportation', 'Others']
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -620,6 +620,10 @@ export async function createResidentTicket(req: AuthenticatedRequest, res: Respo
             ...(catLower.includes('electric') ? [{ name: 'Electrical' }] : []),
             ...(catLower.includes('plumb') ? [{ name: 'Plumbing' }] : []),
             ...(catLower.includes('carpent') ? [{ name: 'Carpentry' }] : []),
+            // "IT" only as the whole name: "electricity" contains it too.
+            ...(catLower.trim() === 'it' || catLower.includes('information tech')
+              ? [{ name: 'Information Technology' }]
+              : []),
             ...(catLower.includes('misc') ? [{ name: 'Miscellaneous' }] : []),
             ...(catLower.includes('house') ? [{ name: 'Housekeeping' }] : []),
             ...(catLower.includes('laund') ? [{ name: 'Laundry' }] : []),

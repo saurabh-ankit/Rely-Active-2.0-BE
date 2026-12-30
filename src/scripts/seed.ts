@@ -129,6 +129,12 @@ export async function seedRbacData() {
     { departmentCode: 'RNM', code: 'RNM_ELEC', name: 'Electrical', description: 'Electrical maintenance & repairs' },
     { departmentCode: 'RNM', code: 'RNM_CARP', name: 'Carpentry', description: 'Carpentry & woodwork maintenance' },
     { departmentCode: 'RNM', code: 'RNM_PLUM', name: 'Plumbing', description: 'Plumbing maintenance & repairs' },
+    {
+      departmentCode: 'RNM',
+      code: 'RNM_IT',
+      name: 'Information Technology',
+      description: 'Wi-Fi, internet, computer & other IT support',
+    },
     { departmentCode: 'RNM', code: 'RNM_MISC', name: 'Miscellaneous', description: 'General & miscellaneous repairs' },
 
     // Concierge (CON)
