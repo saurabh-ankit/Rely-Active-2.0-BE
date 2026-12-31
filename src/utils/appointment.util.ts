@@ -1,4 +1,4 @@
-import { parseTimeToMinutes } from './roster.util.js'
+import { businessClock, parseTimeToMinutes } from './roster.util.js'
 
 const minutesToHHmm = (totalMinutes: number): string => {
   const normalized = ((totalMinutes % 1440) + 1440) % 1440
@@ -67,23 +67,15 @@ export function resolveEffectiveWindow(
   return null
 }
 
-/** Local YYYY-MM-DD for a Date. */
-export function toLocalDateStr(date = new Date()): string {
-  const y = date.getFullYear()
-  const m = String(date.getMonth() + 1).padStart(2, '0')
-  const d = String(date.getDate()).padStart(2, '0')
-  return `${y}-${m}-${d}`
-}
-
 /**
- * True when a slot's start time on appointmentDate is already in the past (local time).
+ * True when a slot's start time on appointmentDate is already in the past, in Indian time.
  * Past calendar days: all slots past. Future days: none past.
  */
 export function isSlotInPast(appointmentDate: string, slotTimeRange: string, now = new Date()): boolean {
   const dateOnly = String(appointmentDate || '').split('T')[0] || ''
   if (!dateOnly) return true
 
-  const today = toLocalDateStr(now)
+  const { ymd: today, minutes: nowMinutes } = businessClock(now)
   if (dateOnly < today) return true
   if (dateOnly > today) return false
 
@@ -91,7 +83,6 @@ export function isSlotInPast(appointmentDate: string, slotTimeRange: string, now
   const startMinutes = parseTimeToMinutes(startStr)
   if (startMinutes === null) return true
 
-  const nowMinutes = now.getHours() * 60 + now.getMinutes()
   return startMinutes <= nowMinutes
 }
 

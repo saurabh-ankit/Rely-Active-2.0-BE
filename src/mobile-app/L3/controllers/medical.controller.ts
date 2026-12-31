@@ -1,4 +1,5 @@
 import { HttpError } from '../../../middlewares/error/http-error.js'
+import { todayYmdLocal } from '../../../utils/roster.util.js'
 import { familyMemberOf } from '../../../utils/clinicalSubject.util.js'
 import type { Request, Response } from 'express'
 import { Op, Sequelize, type WhereOptions } from 'sequelize'
@@ -54,14 +55,10 @@ export interface EmployeeShiftScope {
 }
 
 /**
- * Returns today's date in YYYY-MM-DD format using local time.
+ * Today's date (YYYY-MM-DD) in Indian time; the server's own clock may be in UTC.
  */
 export function getTodayDateStr(): string {
-  const now = new Date()
-  const year = now.getFullYear()
-  const month = String(now.getMonth() + 1).padStart(2, '0')
-  const day = String(now.getDate()).padStart(2, '0')
-  return `${year}-${month}-${day}`
+  return todayYmdLocal()
 }
 
 /**
@@ -1600,7 +1597,7 @@ export async function assignDoctorCareTask(req: Request, res: Response): Promise
     }
 
     const propertyId = resident.locId || null
-    const fallbackToday = new Date().toISOString().split('T')[0] as string
+    const fallbackToday = todayYmdLocal()
     const startDateFormatted = (startDate ? String(startDate).split('T')[0] : fallbackToday) || fallbackToday
     const endDateFormatted = endDate ? String(endDate).split('T')[0] : null
 

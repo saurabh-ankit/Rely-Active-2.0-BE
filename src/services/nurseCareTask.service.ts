@@ -176,7 +176,13 @@ export async function listNurseCareTasks(params: {
   const activeShifts = params.scope.shifts
   const todayStr = getTodayDateStr()
   const completedDayCondition: WhereOptions | null = params.dateScopeDay
-    ? Sequelize.where(Sequelize.fn('DATE', Sequelize.col('ResidentCareTaskCompletion.completedAt')), targetDateStr)
+    ? Sequelize.where(
+        Sequelize.fn(
+          'DATE',
+          Sequelize.fn('CONVERT_TZ', Sequelize.col('ResidentCareTaskCompletion.completedAt'), '+00:00', '+05:30'),
+        ),
+        targetDateStr,
+      )
     : null
 
   // 1. Ensure any bundled care package tasks are auto-synced
@@ -226,11 +232,11 @@ export async function listNurseCareTasks(params: {
     `),
     Sequelize.literal(`
       (
-        (CareTaskAssignment.completedAt IS NULL OR DATE(CareTaskAssignment.completedAt) != ${sequelize.escape(targetDateStr)})
+        (CareTaskAssignment.completedAt IS NULL OR DATE(CONVERT_TZ(CareTaskAssignment.completedAt, '+00:00', '+05:30')) != ${sequelize.escape(targetDateStr)})
         AND NOT EXISTS (
           SELECT 1 FROM resident_care_task_completions rctc 
           WHERE rctc.residentCareTaskAssignmentId = CareTaskAssignment.id 
-            AND DATE(rctc.completedAt) = ${sequelize.escape(targetDateStr)} 
+            AND DATE(CONVERT_TZ(rctc.completedAt, '+00:00', '+05:30')) = ${sequelize.escape(targetDateStr)} 
             AND rctc.status = 'COMPLETED' 
             AND rctc.isDeleted = false
         )

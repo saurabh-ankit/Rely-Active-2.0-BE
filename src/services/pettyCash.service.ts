@@ -37,6 +37,7 @@ import type {
   PettyCashListQuery,
   UpdatePettyCashInput,
 } from '../validations/pettyCash.validation.js'
+import { renameBookedCategory } from './pettyCashCategoryRename.js'
 
 const round2 = (value: number) => parseFloat(value.toFixed(2))
 
@@ -170,11 +171,18 @@ export async function updateCategory(
     throw new HttpError(400, 'Category name already exists in this department')
   }
 
-  await category.update({
-    name: nextName,
-    departmentId: nextDepartmentId,
-    isActive: input.isActive ?? category.isActive,
-    updatedBy: userId,
+  const renamed = nextName !== category.name
+  await sequelize.transaction(async (transaction) => {
+    await category.update(
+      {
+        name: nextName,
+        departmentId: nextDepartmentId,
+        isActive: input.isActive ?? category.isActive,
+        updatedBy: userId,
+      },
+      { transaction },
+    )
+    if (renamed) await renameBookedCategory(category.id, nextName, transaction)
   })
   return category
 }

@@ -7,6 +7,7 @@ import type { AuthenticatedRequest } from '../../middlewares/authenticate.js'
 import { HttpError } from '../../middlewares/error/http-error.js'
 import { AuthorizationService } from '../../services/authorization.service.js'
 import { CUSTOM_DEPARTMENT_FLOWS, DEPARTMENT_FLOWS, flowOf, isDepartmentFlow } from '../../utils/departmentFlow.util.js'
+import { renameDepartmentCategories } from '../../services/pettyCashCategoryRename.js'
 
 /**
  * Ensure standard operational departments and their job categories exist.
@@ -640,7 +641,8 @@ async function applyDepartmentChange(
     )
   }
 
-  const renamed = name !== dept.name
+  const previousName = dept.name
+  const renamed = name !== previousName
   await dept.update(
     {
       name,
@@ -654,6 +656,7 @@ async function applyDepartmentChange(
   )
   // Admin rows show their designation's department by name: keep it in step.
   if (renamed) await syncAdminDepartmentLabels(dept.id, name, transaction)
+  if (renamed) await renameDepartmentCategories(dept.id, previousName, name, transaction)
   return departmentJson(dept, transaction)
 }
 
