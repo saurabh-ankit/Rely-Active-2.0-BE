@@ -27,7 +27,8 @@ export function getCareTaskSlotDurationMinutes(slot: {
 
 /**
  * Pending slot is overdue when Asia/Kolkata now is past scheduled time + durationMinutes.
- * Pending APIs already scope to the target day; compare against business-clock minutes on that day.
+ * Pending APIs already scope to the target day (`day`, YYYY-MM-DD; default today): every slot of a
+ * past day is overdue, none of a future day is, and today's compare against business-clock minutes.
  */
 export function isCareTaskSlotOverdue(
   slot: {
@@ -36,11 +37,13 @@ export function isCareTaskSlotOverdue(
     rawAssignment?: { durationMinutes?: number | null } | null
   },
   now = new Date(),
+  day?: string,
 ): boolean {
+  const clock = businessClock(now)
+  if (day && day !== clock.ymd) return day < clock.ymd
   const scheduledMins = careTaskTimeToMinutes(slot.time)
   const deadlineMins = scheduledMins + getCareTaskSlotDurationMinutes(slot)
-  const nowMins = businessClock(now).minutes
-  return nowMins > deadlineMins
+  return clock.minutes > deadlineMins
 }
 
 /**
@@ -85,11 +88,11 @@ type SlotLike = {
  */
 export function partitionGroupedCareTasksByOverdue<
   TGroup extends { slots: SlotLike[]; totalSlots?: number | undefined },
->(groups: TGroup[], overdue: boolean, now = new Date()): TGroup[] {
+>(groups: TGroup[], overdue: boolean, now = new Date(), day?: string): TGroup[] {
   const result: TGroup[] = []
   for (const group of groups) {
     const slots = (group.slots || []).filter(
-      (slot) => (!slot.availability && isCareTaskSlotOverdue(slot, now)) === overdue,
+      (slot) => (!slot.availability && isCareTaskSlotOverdue(slot, now, day)) === overdue,
     )
     if (slots.length === 0) continue
     result.push({ ...group, slots, totalSlots: slots.length })

@@ -442,6 +442,8 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
     }
 
     const isPending = pendingOnly === 'true' || pendingOnly === '1'
+    // The day (IST) the pending / overdue lists are for.
+    const targetDateStr = typeof targetDate === 'string' && targetDate ? targetDate : todayYmdLocal()
     // Stopped tasks are asked for as a record, so those of an ended care package count too.
     const wantsStopped = !isPending && status === 'STOPPED'
 
@@ -449,12 +451,9 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
       andConditions.push({ status: 'ACTIVE' })
       andConditions.push({ isStopped: false })
 
-      // Task must not have expired (endDate is null represents Lifetime, or endDate >= today)
-      const todayStr = new Date().toISOString().split('T')[0] as string
-      const targetDateStr = typeof targetDate === 'string' && targetDate ? targetDate : todayStr
-
+      // Task must not have expired by the target date (a null endDate is Lifetime)
       andConditions.push({
-        [Op.or]: [{ endDate: null }, { endDate: { [Op.gte]: todayStr } }],
+        [Op.or]: [{ endDate: null }, { endDate: { [Op.gte]: targetDateStr } }],
       })
 
       // Task must have started on or before target date
@@ -462,16 +461,16 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
         startDate: { [Op.lte]: targetDateStr },
       })
 
-      // If this specific scheduled task was completed today, hide it from today's pending list.
-      // On the next day, targetDate is tomorrow, so it automatically reappears for the new day!
+      // A task completed on the target date is hidden from that day's pending list, and reappears
+      // for the next day. completedAt is stored in UTC, so it is compared as an IST day.
       andConditions.push(
         Sequelize.literal(`
           (
-            (CareTaskAssignment.completedAt IS NULL OR DATE(CareTaskAssignment.completedAt) != ${sequelize.escape(targetDateStr)})
+            (CareTaskAssignment.completedAt IS NULL OR DATE(CONVERT_TZ(CareTaskAssignment.completedAt, '+00:00', '+05:30')) != ${sequelize.escape(targetDateStr)})
             AND NOT EXISTS (
               SELECT 1 FROM resident_care_task_completions rctc 
               WHERE rctc.residentCareTaskAssignmentId = CareTaskAssignment.id 
-                AND DATE(rctc.completedAt) = ${sequelize.escape(targetDateStr)} 
+                AND DATE(CONVERT_TZ(rctc.completedAt, '+00:00', '+05:30')) = ${sequelize.escape(targetDateStr)} 
                 AND rctc.status = 'COMPLETED' 
                 AND rctc.isDeleted = false
             )
@@ -941,7 +940,7 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
           familyMemberId: (item.familyMemberId as string | null) || null,
           packageSubscriptionId: (item.packageSubscriptionId as string | null) || null,
         },
-        dueMoment(todayYmdLocal(), slotTime),
+        dueMoment(targetDateStr, slotTime),
       )
 
       const slotData: AssignmentSlotData = {
@@ -1013,10 +1012,13 @@ export async function getAllCareTaskAssignments(req: Request, res: Response): Pr
       return group
     })
 
+    const now = new Date()
     const pendingGrouped = isPending
-      ? actionableFirst(partitionGroupedCareTasksByOverdue(groupedAssignments, false))
+      ? actionableFirst(partitionGroupedCareTasksByOverdue(groupedAssignments, false, now, targetDateStr))
       : groupedAssignments
-    const overdueGrouped = isPending ? partitionGroupedCareTasksByOverdue(groupedAssignments, true) : []
+    const overdueGrouped = isPending
+      ? partitionGroupedCareTasksByOverdue(groupedAssignments, true, now, targetDateStr)
+      : []
 
     res.status(200).json({
       success: true,
