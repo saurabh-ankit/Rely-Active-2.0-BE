@@ -19,6 +19,8 @@ export type AmenityBookingStatusType = (typeof AmenityBookingStatus)[keyof typeo
 
 export interface AmenitySlotBookingAttributes extends BaseAttributes {
   slotConfigId: string
+  vehicleId?: string | null
+  driverUserId?: string | null
   date: string
   /** Last date occupied (inclusive) for a multi-day or overnight booking; null = `date` only. */
   endDate?: string | null
@@ -41,6 +43,9 @@ export interface AmenitySlotBookingAttributes extends BaseAttributes {
   arrivedAt?: Date | null
   arrivedBy?: string | null
   arrivalMethod?: AmenityArrivalMethodType | null
+  /** Transportation rides can be completed after they are started. */
+  rideCompletedAt?: Date | null
+  rideCompletedBy?: string | null
   /** The amenity's price when booked (null or 0 when free); billed on the flat's invoice. */
   chargeAmount?: number | null
   notes?: string | null
@@ -55,6 +60,8 @@ export type AmenitySlotBookingCreationAttributes = Optional<
   | 'endMinutes'
   | 'unitCount'
   | 'unitPrice'
+  | 'vehicleId'
+  | 'driverUserId'
   | 'familyMemberId'
   | 'status'
   | 'bookingRef'
@@ -62,6 +69,8 @@ export type AmenitySlotBookingCreationAttributes = Optional<
   | 'arrivedAt'
   | 'arrivedBy'
   | 'arrivalMethod'
+  | 'rideCompletedAt'
+  | 'rideCompletedBy'
   | 'chargeAmount'
   | 'notes'
   | 'isActive'
@@ -77,6 +86,8 @@ export class AmenitySlotBooking
   implements AmenitySlotBookingAttributes
 {
   declare slotConfigId: string
+  declare vehicleId: string | null
+  declare driverUserId: string | null
   declare date: string
   declare endDate: string | null
   declare startMinutes: number
@@ -91,6 +102,8 @@ export class AmenitySlotBooking
   declare arrivedAt: Date | null
   declare arrivedBy: string | null
   declare arrivalMethod: AmenityArrivalMethodType | null
+  declare rideCompletedAt: Date | null
+  declare rideCompletedBy: string | null
   declare chargeAmount: number | null
   declare notes: string | null
   declare isActive: boolean
@@ -103,6 +116,14 @@ AmenitySlotBooking.init(
     slotConfigId: {
       type: DataTypes.UUID,
       allowNull: false,
+    },
+    vehicleId: {
+      type: DataTypes.UUID,
+      allowNull: true,
+    },
+    driverUserId: {
+      type: DataTypes.UUID,
+      allowNull: true,
     },
     date: {
       type: DataTypes.DATEONLY,
@@ -163,6 +184,14 @@ AmenitySlotBooking.init(
       type: DataTypes.ENUM(...Object.values(AmenityArrivalMethod)),
       allowNull: true,
     },
+    rideCompletedAt: {
+      type: DataTypes.DATE,
+      allowNull: true,
+    },
+    rideCompletedBy: {
+      type: DataTypes.UUID,
+      allowNull: true,
+    },
     chargeAmount: {
       type: DataTypes.DECIMAL(10, 2),
       allowNull: true,
@@ -191,6 +220,9 @@ AmenitySlotBooking.init(
         fields: ['slotConfigId', 'date', 'startMinutes', 'status', 'isDeleted'],
         name: 'amenity_slot_bookings_lookup_idx',
       },
+      { fields: ['vehicleId'], name: 'amenity_slot_bookings_vehicle_idx' },
+      { fields: ['driverUserId'], name: 'amenity_slot_bookings_driver_idx' },
+      { fields: ['rideCompletedAt'], name: 'amenity_slot_bookings_ride_completed_at_idx' },
       { fields: ['residentId', 'date', 'isDeleted'], name: 'amenity_slot_bookings_resident_idx' },
       { fields: ['familyMemberId', 'date', 'isDeleted'], name: 'amenity_slot_bookings_family_member_idx' },
     ],

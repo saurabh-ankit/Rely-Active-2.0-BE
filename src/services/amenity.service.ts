@@ -20,6 +20,7 @@ export interface PropertyAmenityView {
   amenityId: string
   name: string
   description: string | null
+  amenityKind: 'STANDARD' | 'TRANSPORTATION'
   slotBookable: boolean
   isPayable: boolean
   /** Price per booked slot; null when the amenity is free. */
@@ -51,6 +52,7 @@ function toView(row: PropertyAmenityWithAmenity): PropertyAmenityView | null {
     amenityId: amenity.id,
     name: amenity.name,
     description: amenity.description ?? null,
+    amenityKind: amenity.amenityKind,
     slotBookable: Boolean(row.slotBookable),
     isPayable: Boolean(row.isPayable),
     price: row.isPayable && row.price != null ? Number(row.price) : null,

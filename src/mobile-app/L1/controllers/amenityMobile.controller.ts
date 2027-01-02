@@ -31,13 +31,17 @@ import {
   type BookingHolder,
   bookingRangeView,
   bookingCodesView,
+  bookingTransportView,
   createAmenityBooking,
   familyMemberIdsOf,
   formatTimeLabel,
   householdBookingWhere,
   isSameHolder,
+  loadBookingTransportLookups,
   occupyingWhere,
   personName,
+  rideStatusOf,
+  resolveBookingTransportSelection,
   resolveBookingHolder,
   slotEndLabel,
   slotEndMinutes,
@@ -46,6 +50,7 @@ import {
 } from '../../../services/amenityBooking.service.js'
 import { HttpError } from '../../../middlewares/error/http-error.js'
 import { AmenityBookingUnit } from '../../../models/amenitySlotConfig.model.js'
+import { listAmenityVehicles } from '../../../services/amenityVehicle.service.js'
 
 interface ResidentContext {
   /** The household's resident (for a family member, the resident they belong to). */
@@ -63,6 +68,7 @@ type PropertyAmenityWithConfig = PropertyAmenity & {
 }
 
 const YMD_REGEX = /^\d{4}-\d{2}-\d{2}$/
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
 const sendError = (res: Response, message: string, status = 400) => res.status(status).json({ success: false, message })
 
@@ -70,6 +76,12 @@ const normalizeYmd = (value: unknown): string | null => {
   if (typeof value !== 'string') return null
   const trimmed = value.trim()
   return YMD_REGEX.test(trimmed) ? trimmed : null
+}
+
+const normalizeUuid = (value: unknown): string | null => {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return UUID_REGEX.test(trimmed) ? trimmed : null
 }
 
 const normalizeQueryString = (value: unknown): string | null => {
@@ -214,6 +226,7 @@ export const listResidentAmenities = async (req: AuthenticatedRequest, res: Resp
       return {
         amenityId: row.amenityId,
         name: row.amenity?.name || 'Amenity',
+        amenityKind: row.amenity?.amenityKind || 'STANDARD',
         description: row.amenity?.description || null,
         slotBookable: Boolean(row.slotBookable),
         // Payable amenities add `price` per slot / day / night booked to the flat's monthly bill.
@@ -421,6 +434,39 @@ export const getResidentAmenitySlotsByDate = async (req: AuthenticatedRequest, r
   }
 }
 
+export const getResidentAmenityVehicles = async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const ctx = await loadResidentContext(req)
+    if (!ctx) return sendError(res, 'Unable to resolve resident context', 401)
+
+    const amenityId = String(req.params.amenityId || '').trim()
+    if (!amenityId) return sendError(res, 'Amenity id is required', 400)
+
+    const context = await loadAmenityContext(ctx.locationId, amenityId)
+    if (!context) return sendError(res, 'Amenity not found for this location', 404)
+    if (!context.slotBookable) return sendError(res, 'This amenity is not slot-bookable', 400)
+
+    if (context.amenity?.amenityKind !== 'TRANSPORTATION') {
+      return res.status(200).json({
+        success: true,
+        message: 'Vehicles retrieved successfully',
+        data: { vehicles: [] },
+      })
+    }
+
+    const vehicles = (await listAmenityVehicles(ctx.locationId, amenityId)).filter((vehicle) => vehicle.isActive)
+    return res.status(200).json({
+      success: true,
+      message: 'Vehicles retrieved successfully',
+      data: { vehicles },
+    })
+  } catch (error) {
+    if (error instanceof HttpError) return sendError(res, error.message, error.status)
+    console.error('Get Resident Amenity Vehicles Error:', error)
+    return sendError(res, 'Failed to load vehicles', 500)
+  }
+}
+
 export const createResidentAmenityBooking = async (req: AuthenticatedRequest, res: Response) => {
   const transaction = await sequelize.transaction()
   try {
@@ -437,6 +483,14 @@ export const createResidentAmenityBooking = async (req: AuthenticatedRequest, re
     // Full day: last day booked; overnight stay: the check-out date.
     const endDate = normalizeYmd(req.body?.endDate)
     const checkOutDate = normalizeYmd(req.body?.checkOutDate)
+    const vehicleId =
+      req.body?.vehicleId === undefined || req.body?.vehicleId === null || req.body?.vehicleId === ''
+        ? null
+        : normalizeUuid(req.body?.vehicleId)
+    const driverUserId =
+      req.body?.driverUserId === undefined || req.body?.driverUserId === null || req.body?.driverUserId === ''
+        ? null
+        : normalizeUuid(req.body?.driverUserId)
     const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : ''
 
     if (!amenityId) {
@@ -451,6 +505,14 @@ export const createResidentAmenityBooking = async (req: AuthenticatedRequest, re
       await transaction.rollback()
       return sendError(res, 'Valid startMinutes is required', 400)
     }
+    if (req.body?.vehicleId && !vehicleId) {
+      await transaction.rollback()
+      return sendError(res, 'Valid vehicleId is required', 400)
+    }
+    if (req.body?.driverUserId && !driverUserId) {
+      await transaction.rollback()
+      return sendError(res, 'Valid driverUserId is required', 400)
+    }
 
     const context = await loadAmenityContext(ctx.locationId, amenityId)
     if (!context) {
@@ -461,7 +523,20 @@ export const createResidentAmenityBooking = async (req: AuthenticatedRequest, re
       await transaction.rollback()
       return sendError(res, 'Slot setup not found for this amenity', 400)
     }
+    if (context.amenity?.amenityKind === 'TRANSPORTATION' && !vehicleId) {
+      await transaction.rollback()
+      return sendError(res, 'Vehicle is required for transportation bookings', 400)
+    }
     const config = context.slotConfig
+
+    const transport = await resolveBookingTransportSelection({
+      propertyAmenityId: context.id,
+      locationId: ctx.locationId,
+      amenityKind: context.amenity?.amenityKind,
+      vehicleId,
+      driverUserId,
+      transaction,
+    })
 
     // A family member books as themselves (residentId stays null); they must be residing.
     const booker = await resolveBookingHolder({
@@ -476,12 +551,20 @@ export const createResidentAmenityBooking = async (req: AuthenticatedRequest, re
       config,
       holder: booker.holder,
       input: { date, startMinutes, endDate, checkOutDate },
+      vehicleId: transport.vehicleId,
+      driverUserId: transport.driverUserId,
       notes,
       userId: resolveAuditUserId(req),
       transaction,
     })
 
     await transaction.commit()
+
+    const transportLookups = await loadBookingTransportLookups({
+      propertyAmenityId: context.id,
+      locationId: ctx.locationId,
+      bookings: [booking],
+    })
 
     return res.status(201).json({
       success: true,
@@ -495,11 +578,20 @@ export const createResidentAmenityBooking = async (req: AuthenticatedRequest, re
           startMinutes: booking.startMinutes,
           startLabel: formatMinutesToAmPm(booking.startMinutes),
           status: booking.status,
+          rideStatus: rideStatusOf({
+            amenityKind: context.amenity?.amenityKind ?? null,
+            status: booking.status,
+            arrivedAt: booking.arrivedAt,
+            rideCompletedAt: booking.rideCompletedAt,
+          }),
+          rideStartedAt: booking.arrivedAt,
+          rideCompletedAt: booking.rideCompletedAt,
           residentId: booking.residentId,
           familyMemberId: booking.familyMemberId,
           notes: booking.notes,
           ...bookingRangeView(booking, config),
           ...bookingCodesView(booking),
+          ...bookingTransportView(booking, transportLookups),
         },
       },
     })
@@ -530,6 +622,8 @@ export const cancelResidentAmenityBooking = async (req: AuthenticatedRequest, re
       await transaction.rollback()
       return sendError(res, 'Booking id is required', 400)
     }
+    const noteRaw = typeof req.body?.note === 'string' ? req.body.note.trim() : ''
+    const note = noteRaw ? noteRaw.slice(0, 200) : null
 
     const context = await loadAmenityContext(ctx.locationId, amenityId)
     if (!context || !context.slotConfig) {
@@ -578,6 +672,9 @@ export const cancelResidentAmenityBooking = async (req: AuthenticatedRequest, re
     await booking.update(
       {
         status: AmenityBookingStatus.CANCELLED,
+        notes: note
+          ? `${booking.notes ? `${booking.notes.trim()}\n` : ''}Resident cancellation note: ${note}`.slice(0, 500)
+          : booking.notes,
         updatedBy: auditUserId,
       },
       { transaction },
@@ -591,6 +688,7 @@ export const cancelResidentAmenityBooking = async (req: AuthenticatedRequest, re
         booking: {
           id: booking.id,
           status: booking.status,
+          notes: booking.notes,
         },
       },
     })
@@ -702,6 +800,16 @@ export const listResidentAmenityBookings = async (req: AuthenticatedRequest, res
         startMinutes: booking.startMinutes,
         startLabel: formatMinutesToAmPm(booking.startMinutes),
         status: booking.status,
+        rideStatus: rideStatusOf({
+          amenityKind: amenity?.amenityKind ?? null,
+          status: booking.status,
+          arrivedAt: booking.arrivedAt,
+          rideCompletedAt: booking.rideCompletedAt,
+        }),
+        rideStartedAt: booking.arrivedAt ?? null,
+        rideCompletedAt: booking.rideCompletedAt ?? null,
+        vehicleId: booking.vehicleId ?? null,
+        driverUserId: booking.driverUserId ?? null,
         notes: booking.notes,
         ...bookingRangeView(booking, config),
         ...bookingCodesView(booking),

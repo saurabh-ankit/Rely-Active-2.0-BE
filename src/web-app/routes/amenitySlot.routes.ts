@@ -8,10 +8,13 @@ import {
   amenitySlotBlockParamsSchema,
   amenitySlotBookingParamsSchema,
   amenitySlotParamsSchema,
+  amenityVehicleParamsSchema,
   amenitySlotQuerySchema,
   createAmenitySlotBlockSchema,
   createAmenitySlotBookingSchema,
+  createAmenityVehicleSchema,
   updateAmenitySlotConfigSchema,
+  updateAmenityVehicleSchema,
 } from '../../validations/amenitySlot.validation.js'
 import {
   blockAmenitySlot,
@@ -25,6 +28,13 @@ import {
   unblockAmenitySlot,
   updateAmenitySlotConfig,
 } from '../controllers/amenitySlot.controller.js'
+import {
+  createAmenityVehicleForProperty,
+  deleteAmenityVehicleForProperty,
+  getAmenityVehicleAssignees,
+  getAmenityVehicles,
+  updateAmenityVehicleForProperty,
+} from '../controllers/amenityVehicle.controller.js'
 import { resourceGuard } from '../../middlewares/authorizeResource.js'
 
 const router = Router({ mergeParams: true })
@@ -40,6 +50,7 @@ router.use(
       { match: /^\/[^/]+\/bookable-people$/, keys: 'AMENITIES.BOOKINGS' },
       { match: /^\/[^/]+\/slots$/, keys: ['AMENITIES.BOOKINGS', 'AMENITIES.SLOTS'] },
       { match: /^\/[^/]+\/slot-config$/, keys: 'AMENITIES.SLOTS', readKeys: 'AMENITIES' },
+      { match: /^\/[^/]+\/vehicles(\/|$)/, keys: 'AMENITIES.SLOTS', readKeys: 'AMENITIES' },
       { match: /^\/[^/]+\/blocks(\/|$)/, keys: 'AMENITIES.SLOTS' },
     ],
     'AMENITIES',
@@ -74,6 +85,26 @@ router.put(
   validateParams(amenitySlotParamsSchema),
   validateBody(updateAmenitySlotConfigSchema),
   updateAmenitySlotConfig,
+)
+
+router.get('/:amenityId/vehicles', validateParams(amenitySlotParamsSchema), getAmenityVehicles)
+router.post(
+  '/:amenityId/vehicles',
+  validateParams(amenitySlotParamsSchema),
+  validateBody(createAmenityVehicleSchema),
+  createAmenityVehicleForProperty,
+)
+router.get('/:amenityId/vehicles/assignees', validateParams(amenitySlotParamsSchema), getAmenityVehicleAssignees)
+router.put(
+  '/:amenityId/vehicles/:vehicleId',
+  validateParams(amenityVehicleParamsSchema),
+  validateBody(updateAmenityVehicleSchema),
+  updateAmenityVehicleForProperty,
+)
+router.delete(
+  '/:amenityId/vehicles/:vehicleId',
+  validateParams(amenityVehicleParamsSchema),
+  deleteAmenityVehicleForProperty,
 )
 
 router.get(

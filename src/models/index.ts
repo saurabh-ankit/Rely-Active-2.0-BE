@@ -14,6 +14,7 @@ import { CompanyCustomField } from './companyCustomField.model.js'
 import { Property } from './property.model.js'
 import { Amenity } from './amenity.model.js'
 import { PropertyAmenity } from './propertyAmenity.model.js'
+import { AmenityVehicle } from './amenityVehicle.model.js'
 import { AmenitySlotConfig } from './amenitySlotConfig.model.js'
 import { AmenitySlotBooking } from './amenitySlotBooking.model.js'
 import { AmenitySlotBlock } from './amenitySlotBlock.model.js'
@@ -353,6 +354,9 @@ PropertyAmenity.belongsTo(Property, { foreignKey: 'propertyId', as: 'property' }
 Amenity.hasMany(PropertyAmenity, { foreignKey: 'amenityId', as: 'propertyAmenities' })
 PropertyAmenity.belongsTo(Amenity, { foreignKey: 'amenityId', as: 'amenity' })
 
+PropertyAmenity.hasMany(AmenityVehicle, { foreignKey: 'propertyAmenityId', as: 'vehicles' })
+AmenityVehicle.belongsTo(PropertyAmenity, { foreignKey: 'propertyAmenityId', as: 'propertyAmenity' })
+
 PropertyAmenity.hasOne(AmenitySlotConfig, { foreignKey: 'propertyAmenityId', as: 'slotConfig' })
 AmenitySlotConfig.belongsTo(PropertyAmenity, { foreignKey: 'propertyAmenityId', as: 'propertyAmenity' })
 
@@ -367,6 +371,7 @@ AmenitySlotBooking.belongsTo(Resident, { foreignKey: 'residentId', as: 'resident
 ResidentFamilyMember.hasMany(AmenitySlotBooking, { foreignKey: 'familyMemberId', as: 'amenitySlotBookings' })
 AmenitySlotBooking.belongsTo(ResidentFamilyMember, { foreignKey: 'familyMemberId', as: 'familyMember' })
 AmenitySlotBooking.belongsTo(User, { foreignKey: 'arrivedBy', as: 'arrivedByUser', constraints: false })
+AmenitySlotBooking.belongsTo(User, { foreignKey: 'rideCompletedBy', as: 'completedByUser', constraints: false })
 
 // ── Amenities Staff: the amenities each role looks after, and arrival checks ──
 PropertyAmenity.hasMany(StaffAmenityAssignment, { foreignKey: 'propertyAmenityId', as: 'staffAssignments' })
@@ -1295,6 +1300,7 @@ export {
   Property,
   Amenity,
   PropertyAmenity,
+  AmenityVehicle,
   AmenitySlotConfig,
   AmenitySlotBooking,
   AmenitySlotBlock,

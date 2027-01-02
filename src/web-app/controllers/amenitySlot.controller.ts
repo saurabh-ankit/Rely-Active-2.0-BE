@@ -18,12 +18,16 @@ import {
   bookedMessage,
   bookingRangeView,
   bookingCodesView,
+  bookingTransportView,
   createAmenityBooking,
+  loadBookingTransportLookups,
   occupyingWhere,
   personName,
+  resolveBookingTransportSelection,
   resolveBookingHolder,
   slotEndLabel,
   slotEndMinutes,
+  type AmenityBookingTransportLookups,
   unitOf,
 } from '../../services/amenityBooking.service.js'
 import { HttpError } from '../../middlewares/error/http-error.js'
@@ -132,6 +136,7 @@ export const bookingResidentInclude = () => [
 export const formatBooking = (
   booking: AmenitySlotBooking,
   config?: AmenitySlotConfig | null,
+  transportLookups?: AmenityBookingTransportLookups | null,
 ): ReturnType<typeof bookingRangeView> & {
   id: string
   date: string
@@ -146,6 +151,10 @@ export const formatBooking = (
   householdResidentName: string | null
   floorNumber: number | null
   unitNumber: string | null
+  vehicleId: string | null
+  vehicle: ReturnType<typeof bookingTransportView>['vehicle']
+  driverUserId: string | null
+  driver: ReturnType<typeof bookingTransportView>['driver']
   status: AmenitySlotBookingAttributes['status']
   createdAt?: Date
 } => {
@@ -170,6 +179,7 @@ export const formatBooking = (
     householdResidentName: familyMember ? personName(household, 'Resident') : null,
     floorNumber,
     unitNumber,
+    ...bookingTransportView(raw, transportLookups),
     status: raw.status,
     ...bookingRangeView(raw, config),
     ...bookingCodesView(raw),
@@ -466,6 +476,12 @@ export const getAmenitySlotsForDate = async (req: AuthenticatedRequest, res: Res
       order: [['createdAt', 'ASC']],
     })) as AmenitySlotBooking[]
 
+    const transportLookups = await loadBookingTransportLookups({
+      propertyAmenityId: context.id,
+      locationId,
+      bookings,
+    })
+
     const blocks = await AmenitySlotBlock.findAll({
       where: {
         slotConfigId: config.id,
@@ -512,7 +528,7 @@ export const getAmenitySlotsForDate = async (req: AuthenticatedRequest, res: Res
         isPast: past,
         isBlocked: Boolean(blocked),
         blockId: blocked?.id || null,
-        bookings: slotBookings.map((booking) => formatBooking(booking, config)),
+        bookings: slotBookings.map((booking) => formatBooking(booking, config, transportLookups)),
       }
     })
 
@@ -531,7 +547,7 @@ export const getAmenitySlotsForDate = async (req: AuthenticatedRequest, res: Res
       isPast: isPastSlot(date, booking.startMinutes),
       isBlocked: false,
       blockId: null,
-      bookings: [formatBooking(booking, config)],
+      bookings: [formatBooking(booking, config, transportLookups)],
       isLegacy: true,
     }))
 
@@ -675,15 +691,18 @@ export const createAmenitySlotBooking = async (req: AuthenticatedRequest, res: R
   try {
     const locationId = req.params.locationId as string
     const amenityId = req.params.amenityId as string
-    const { date, startMinutes, endDate, checkOutDate, residentId, familyMemberId, notes } = req.body as {
-      date: string
-      startMinutes?: number
-      endDate?: string
-      checkOutDate?: string
-      residentId?: string
-      familyMemberId?: string
-      notes?: string
-    }
+    const { date, startMinutes, endDate, checkOutDate, residentId, familyMemberId, vehicleId, driverUserId, notes } =
+      req.body as {
+        date: string
+        startMinutes?: number
+        endDate?: string
+        checkOutDate?: string
+        residentId?: string
+        familyMemberId?: string
+        vehicleId?: string | null
+        driverUserId?: string | null
+        notes?: string
+      }
 
     const context = await loadAmenityContext(locationId, amenityId)
     if (!context) {
@@ -694,6 +713,10 @@ export const createAmenitySlotBooking = async (req: AuthenticatedRequest, res: R
       await transaction.rollback()
       return sendError(res, 'This amenity is not slot-bookable', 400)
     }
+    if (context.amenity?.amenityKind === 'TRANSPORTATION' && !vehicleId) {
+      await transaction.rollback()
+      return sendError(res, 'Vehicle is required for transportation bookings', 400)
+    }
 
     const config = context.slotConfig
     if (!config) {
@@ -703,18 +726,34 @@ export const createAmenitySlotBooking = async (req: AuthenticatedRequest, res: R
 
     // A resident, or a residing family member (then residentId is stored as null).
     const booker = await resolveBookingHolder({ residentId, familyMemberId, locationId, transaction })
+    const transport = await resolveBookingTransportSelection({
+      propertyAmenityId: context.id,
+      locationId,
+      amenityKind: context.amenity?.amenityKind,
+      vehicleId,
+      driverUserId,
+      transaction,
+    })
 
     const booking = await createAmenityBooking({
       propertyAmenity: context,
       config,
       holder: booker.holder,
       input: { date, startMinutes, endDate, checkOutDate },
+      vehicleId: transport.vehicleId,
+      driverUserId: transport.driverUserId,
       notes,
       userId: req.user?.id || null,
       transaction,
     })
 
     await transaction.commit()
+
+    const transportLookups = await loadBookingTransportLookups({
+      propertyAmenityId: context.id,
+      locationId,
+      bookings: [booking],
+    })
 
     const amenityName = context.amenity?.name || 'Amenity'
     await publishAmenitySlotBookedNotificationSafe({
@@ -743,6 +782,7 @@ export const createAmenitySlotBooking = async (req: AuthenticatedRequest, res: R
           status: booking.status,
           ...bookingRangeView(booking, config),
           ...bookingCodesView(booking),
+          ...bookingTransportView(booking, transportLookups),
         },
       },
     })
@@ -961,7 +1001,7 @@ export const unblockAmenitySlot = async (req: AuthenticatedRequest, res: Respons
 /**
  * GET /location/:locationId/amenities/bookings (all amenities)
  * GET /location/:locationId/amenities/:amenityId/bookings (one amenity)
- * ?from&to (YYYY-MM-DD) [&status=UPCOMING|COMPLETED|CANCELLED] [&search] [&page] [&pageSize]
+ * ?from&to (YYYY-MM-DD) [&status=UPCOMING|IN_RIDE|COMPLETED|CANCELLED] [&search] [&page] [&pageSize]
  */
 export const getAmenityBookingHistory = async (req: AuthenticatedRequest, res: Response) => {
   try {
@@ -979,12 +1019,13 @@ export const getAmenityBookingHistory = async (req: AuthenticatedRequest, res: R
     }
 
     const q = parsed.data
+    const historyStatus = q.status === 'ARRIVED' ? 'IN_RIDE' : (q.status ?? null)
     const data = await loadBookingHistory({
       locationId,
       amenityId,
       from: q.from,
       to: q.to,
-      status: q.status ?? null,
+      status: historyStatus,
       search: q.search || null,
       page: q.page,
       pageSize: q.pageSize,

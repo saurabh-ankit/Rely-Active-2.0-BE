@@ -6,6 +6,8 @@ const nameSchema = z
   .min(2, 'Amenity name must be at least 2 characters')
   .max(150, 'Amenity name must be 150 characters or fewer')
 
+const amenityKindSchema = z.enum(['STANDARD', 'TRANSPORTATION'])
+
 const descriptionSchema = z
   .string()
   .trim()
@@ -42,6 +44,7 @@ export const propertyIdByIdParamSchema = z.object({
 export const createAmenitySchema = z.object({
   name: nameSchema,
   description: descriptionSchema,
+  amenityKind: amenityKindSchema.optional(),
   isActive: z.coerce.boolean().optional(),
 })
 
@@ -49,6 +52,7 @@ export const updateAmenitySchema = z
   .object({
     name: nameSchema.optional(),
     description: descriptionSchema,
+    amenityKind: amenityKindSchema.optional(),
     isActive: z.coerce.boolean().optional(),
   })
   .refine((data) => Object.values(data).some((value) => value !== undefined), {

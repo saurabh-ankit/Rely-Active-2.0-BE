@@ -32,6 +32,7 @@ function formatAmenity(amenity: Amenity): Record<string, unknown> {
     id: amenity.id,
     name: amenity.name,
     description: amenity.description,
+    amenityKind: amenity.amenityKind,
     isActive: amenity.isActive,
     createdAt: amenity.createdAt,
     updatedAt: amenity.updatedAt,
@@ -103,7 +104,7 @@ export async function getAmenityById(req: AuthenticatedRequest, res: Response): 
 /** POST /api/v1/amenities */
 export async function createAmenity(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
-    const { name, description, isActive } = req.body as CreateAmenityInput
+    const { name, description, amenityKind, isActive } = req.body as CreateAmenityInput
     const finalName = name.trim()
 
     const deleted = await Amenity.findOne({ where: { name: finalName, isDeleted: true } })
@@ -111,6 +112,7 @@ export async function createAmenity(req: AuthenticatedRequest, res: Response): P
     if (deleted) {
       deleted.name = finalName
       deleted.description = description ?? null
+      deleted.amenityKind = amenityKind ?? deleted.amenityKind
       deleted.isActive = isActive ?? true
       deleted.isDeleted = false
       deleted.updatedBy = req.user?.id || null
@@ -121,6 +123,7 @@ export async function createAmenity(req: AuthenticatedRequest, res: Response): P
       amenity = await Amenity.create({
         name: finalName,
         description: description ?? null,
+        amenityKind: amenityKind ?? 'STANDARD',
         isActive: isActive ?? true,
         createdBy: req.user?.id || null,
         updatedBy: req.user?.id || null,
@@ -141,13 +144,14 @@ export async function createAmenity(req: AuthenticatedRequest, res: Response): P
 export async function updateAmenity(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const amenity = await findVisibleAmenity(req.params.id as string)
-    const { name, description, isActive } = req.body as UpdateAmenityInput
+    const { name, description, amenityKind, isActive } = req.body as UpdateAmenityInput
 
     if (name !== undefined && name.trim() !== amenity.name) {
       await assertNameIsFree(name.trim(), amenity.id)
       amenity.name = name.trim()
     }
     if (description !== undefined) amenity.description = description ?? null
+    if (amenityKind !== undefined) amenity.amenityKind = amenityKind
     if (isActive !== undefined) amenity.isActive = isActive
     amenity.updatedBy = req.user?.id || null
 

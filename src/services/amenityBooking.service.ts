@@ -1,6 +1,7 @@
 import { Op, UniqueConstraintError, type Transaction, type WhereOptions } from 'sequelize'
 import { HttpError } from '../middlewares/error/http-error.js'
 import {
+  AmenityVehicle,
   AmenitySlotBlock,
   AmenitySlotBooking,
   type AmenitySlotConfig,
@@ -8,7 +9,12 @@ import {
   Resident,
   ResidentFamilyMember,
 } from '../models/index.js'
-import { AmenityBookingStatus, type AmenitySlotBookingAttributes } from '../models/amenitySlotBooking.model.js'
+import { AmenityKind } from '../models/amenity.model.js'
+import {
+  AmenityBookingStatus,
+  type AmenityBookingStatusType,
+  type AmenitySlotBookingAttributes,
+} from '../models/amenitySlotBooking.model.js'
 import { AmenityBookingUnit, type AmenityBookingUnitType } from '../models/amenitySlotConfig.model.js'
 import {
   formatMinutesToAmPm,
@@ -20,6 +26,12 @@ import {
 import { addDaysYmd, parseTimeToMinutes } from '../utils/roster.util.js'
 import { bookingChargeFor } from './amenityBookingCharge.js'
 import { newBookingRef, newQrToken, qrPayloadOf } from '../utils/amenityBookingCode.util.js'
+import {
+  assertAmenityVehicleDriverAssignable,
+  loadAmenityVehicleDriversMap,
+  type AmenityVehicleDriverView,
+  resolveAmenityVehicleById,
+} from './amenityVehicle.service.js'
 
 const MINUTES_PER_DAY = 24 * 60
 /** Longest day / stay booking, in days or nights. */
@@ -71,6 +83,168 @@ export const occupyingWhere = (from: string, to: string): WhereOptions =>
 const prettyDate = (ymd: string): string => {
   const day = ymdToDayOfWeekMon0(ymd)
   return `${day === null ? '' : `${DAY_NAMES[day]} `}${ymd}`
+}
+
+const normalizeOptionalId = (value: string | null | undefined): string | null | undefined => {
+  if (value === undefined) return undefined
+  if (value === null) return null
+  const trimmed = value.trim()
+  return trimmed || null
+}
+
+export interface ResolvedBookingTransportSelection {
+  vehicleId: string | null
+  driverUserId: string | null
+}
+
+export async function resolveBookingTransportSelection(params: {
+  propertyAmenityId: string
+  locationId: string
+  amenityKind?: string | null | undefined
+  vehicleId?: string | null | undefined
+  driverUserId?: string | null | undefined
+  transaction?: Transaction | null
+}): Promise<ResolvedBookingTransportSelection> {
+  const { propertyAmenityId, locationId } = params
+  const transaction = params.transaction ?? null
+  const requestedVehicleId = normalizeOptionalId(params.vehicleId)
+  const requestedDriverUserId = normalizeOptionalId(params.driverUserId)
+
+  if (!requestedVehicleId && !requestedDriverUserId) {
+    return { vehicleId: null, driverUserId: null }
+  }
+
+  if (params.amenityKind !== AmenityKind.TRANSPORTATION) {
+    throw new HttpError(400, 'Vehicle and driver can be set only for Transportation amenities')
+  }
+
+  let selectedVehicle: AmenityVehicle | null = null
+  if (requestedVehicleId) {
+    selectedVehicle = await resolveAmenityVehicleById({
+      propertyAmenityId,
+      vehicleId: requestedVehicleId,
+      requireActive: true,
+      transaction,
+    })
+    if (!selectedVehicle) {
+      throw new HttpError(400, 'Selected vehicle is not active for this amenity')
+    }
+  }
+
+  const resolvedDriverUserId = requestedDriverUserId || selectedVehicle?.driverUserId || null
+  if (resolvedDriverUserId) {
+    await assertAmenityVehicleDriverAssignable({
+      propertyAmenityId,
+      locationId,
+      driverUserId: resolvedDriverUserId,
+      transaction,
+    })
+  }
+
+  return {
+    vehicleId: selectedVehicle?.id || null,
+    driverUserId: resolvedDriverUserId,
+  }
+}
+
+export interface AmenityBookingVehicleView {
+  id: string
+  name: string
+  vehicleNumber: string
+  seatCapacity: number
+  isActive: boolean
+  driverUserId: string | null
+  driver: AmenityVehicleDriverView | null
+}
+
+export interface AmenityBookingTransportLookups {
+  vehiclesById: Map<string, AmenityBookingVehicleView>
+  driversById: Map<string, AmenityVehicleDriverView>
+}
+
+export const RideStatus = {
+  BOOKED: 'BOOKED',
+  IN_RIDE: 'IN_RIDE',
+  COMPLETED: 'COMPLETED',
+  CANCELLED: 'CANCELLED',
+} as const
+
+export type RideStatusType = (typeof RideStatus)[keyof typeof RideStatus]
+
+export function rideStatusOf(params: {
+  amenityKind?: string | null
+  status: AmenityBookingStatusType
+  arrivedAt?: Date | string | null
+  rideCompletedAt?: Date | string | null
+}): RideStatusType | null {
+  if (params.amenityKind !== AmenityKind.TRANSPORTATION) return null
+  if (params.status === AmenityBookingStatus.CANCELLED) return RideStatus.CANCELLED
+  if (params.rideCompletedAt) return RideStatus.COMPLETED
+  if (params.arrivedAt) return RideStatus.IN_RIDE
+  return RideStatus.BOOKED
+}
+
+export async function loadBookingTransportLookups(params: {
+  propertyAmenityId: string
+  locationId: string
+  bookings: Array<Pick<AmenitySlotBookingAttributes, 'vehicleId' | 'driverUserId'>>
+  transaction?: Transaction | null
+}): Promise<AmenityBookingTransportLookups> {
+  const { propertyAmenityId, locationId, bookings } = params
+  const transaction = params.transaction ?? null
+  const vehicleIds = Array.from(new Set(bookings.map((b) => b.vehicleId).filter(Boolean))) as string[]
+  const bookingDriverIds = Array.from(new Set(bookings.map((b) => b.driverUserId).filter(Boolean))) as string[]
+
+  const vehicleRows = vehicleIds.length
+    ? await AmenityVehicle.findAll({
+        where: {
+          id: { [Op.in]: vehicleIds },
+          propertyAmenityId,
+          isDeleted: false,
+        },
+        transaction,
+      })
+    : []
+
+  const driverIds = Array.from(
+    new Set([...bookingDriverIds, ...vehicleRows.map((row) => row.driverUserId).filter(Boolean)]),
+  ) as string[]
+  const driversById = await loadAmenityVehicleDriversMap({
+    propertyAmenityId,
+    locationId,
+    driverUserIds: driverIds,
+    transaction,
+  })
+
+  const vehiclesById = new Map<string, AmenityBookingVehicleView>()
+  for (const row of vehicleRows) {
+    vehiclesById.set(row.id, {
+      id: row.id,
+      name: row.name,
+      vehicleNumber: row.vehicleNumber,
+      seatCapacity: row.seatCapacity,
+      isActive: row.isActive,
+      driverUserId: row.driverUserId ?? null,
+      driver: row.driverUserId ? driversById.get(row.driverUserId) || null : null,
+    })
+  }
+
+  return { vehiclesById, driversById }
+}
+
+export const bookingTransportView = (
+  booking: Pick<AmenitySlotBookingAttributes, 'vehicleId' | 'driverUserId'>,
+  lookups?: AmenityBookingTransportLookups | null,
+) => {
+  const vehicle = booking.vehicleId && lookups ? lookups.vehiclesById.get(booking.vehicleId) || null : null
+  const driverUserId = booking.driverUserId ?? null
+  const driver = driverUserId && lookups ? lookups.driversById.get(driverUserId) || null : null
+  return {
+    vehicleId: booking.vehicleId ?? null,
+    vehicle,
+    driverUserId,
+    driver,
+  }
 }
 
 export interface BookingRangeInput {
@@ -279,11 +453,15 @@ export async function createAmenityBooking(params: {
   config: AmenitySlotConfig
   holder: BookingHolder
   input: BookingRangeInput
+  vehicleId?: string | null | undefined
+  driverUserId?: string | null | undefined
   notes?: string | null | undefined
   userId: string | null
   transaction: Transaction
 }): Promise<AmenitySlotBooking> {
   const { propertyAmenity, config, holder, input, notes, userId, transaction } = params
+  const vehicleId = normalizeOptionalId(params.vehicleId) ?? null
+  const driverUserId = normalizeOptionalId(params.driverUserId) ?? null
   if (!!holder.residentId === !!holder.familyMemberId) {
     throw new HttpError(400, 'A booking must be for either a resident or a family member')
   }
@@ -310,6 +488,8 @@ export async function createAmenityBooking(params: {
         bookingRef,
         qrToken: newQrToken(),
         slotConfigId: config.id,
+        vehicleId,
+        driverUserId,
         date: range.date,
         endDate: range.endDate,
         startMinutes: range.startMinutes,

@@ -1,6 +1,8 @@
 import { Router } from 'express'
 import { authenticate } from '../../../middlewares/authenticate.js'
 import {
+  cancelAmenityRide,
+  completeAmenityRide,
   listAmenityBookings,
   listMyAmenities,
   markAmenityArrival,
@@ -19,5 +21,9 @@ router.get('/:propertyAmenityId/bookings', listAmenityBookings)
 router.post('/verify', verifyAmenityBooking)
 // Mark the resident arrived
 router.post('/bookings/:bookingId/arrive', markAmenityArrival)
+// Driver completes a started ride
+router.post('/bookings/:bookingId/complete', completeAmenityRide)
+// Driver cancels a ride before it starts
+router.post('/bookings/:bookingId/cancel', cancelAmenityRide)
 
 export default router
